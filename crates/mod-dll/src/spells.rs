@@ -13,8 +13,10 @@ pub struct AttunedSpellInfo {
     pub compact_index: usize,
     /// True index inside `EquipMagicData.entries[14]` (written to `selected_slot`).
     pub raw_slot_index: usize,
-    /// `MAGIC_PARAM_ST` row ID.
+    /// `MAGIC_PARAM_ST` / `EQUIP_PARAM_GOODS_ST` row ID.
     pub param_id: i32,
+    /// Native menu icon ID (`EQUIP_PARAM_GOODS_ST::icon_id`, matching `MENU_Knowledge_XXXXX`).
+    pub icon_id: Option<u16>,
     /// Display name for the overlay.
     pub name: String,
     /// Sorcery vs. Incantation (from `MAGIC_PARAM_ST::ez_state_behavior_type`).

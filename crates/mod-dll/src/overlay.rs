@@ -1,6 +1,7 @@
 //! DirectX 12 ImGui radial / grid spell wheel overlay and F9 settings window.
 
 use std::f32::consts::PI;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,26 +11,29 @@ use er_sc_core::{
     pad_spell_slice, resolve_cast_button, rounded_square_sector_samples, select_shared_overlay_pad,
     wedge_anchor_from_samples,
 };
-use hudhook::ImguiRenderLoop;
 use hudhook::imgui::{Condition, Context, DrawListMut, ImColor32, TreeNodeFlags, Ui};
+use hudhook::{ImguiRenderLoop, RenderContext};
 use tracing::{info, warn};
 use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
 use crate::config::ModConfig;
+use crate::icons::IconTextureManager;
 use crate::spells::{AttunedSpellInfo, SpellSchool};
 use crate::state::{HudSnapshot, SharedState};
 
 pub struct SpellWheelOverlay {
     shared: Arc<SharedState>,
+    icons: IconTextureManager,
     prev_toggle_down: bool,
     save_status: Option<String>,
 }
 
 impl SpellWheelOverlay {
-    pub fn new(shared: Arc<SharedState>) -> Self {
+    pub fn new(shared: Arc<SharedState>, dll_dir: PathBuf) -> Self {
         Self {
             shared,
+            icons: IconTextureManager::new(dll_dir),
             prev_toggle_down: false,
             save_status: None,
         }
@@ -54,9 +58,31 @@ impl SpellWheelOverlay {
 }
 
 impl ImguiRenderLoop for SpellWheelOverlay {
-    fn initialize(&mut self, ctx: &mut Context, _render_context: &mut dyn hudhook::RenderContext) {
+    fn initialize(&mut self, ctx: &mut Context, _render_context: &mut dyn RenderContext) {
         ctx.set_ini_filename(None);
         style_elden_ring_theme(ctx);
+        // `hudhook` destroys and recreates its DX12 TextureHeap whenever `initialize` runs
+        // (initial setup, swapchain resize, HDR toggle, or device reset).
+        self.icons.on_renderer_reset();
+    }
+
+    fn before_render<'a>(
+        &'a mut self,
+        _ctx: &mut Context,
+        render_context: &'a mut dyn RenderContext,
+    ) {
+        let icon_ids: Vec<u16> = self
+            .shared
+            .hud
+            .lock()
+            .map(|hud| {
+                hud.attuned_spells
+                    .iter()
+                    .filter_map(|s| s.icon_id)
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.icons.sync(&icon_ids, render_context);
     }
 
     fn render(&mut self, ui: &mut Ui) {
@@ -148,6 +174,7 @@ impl SpellWheelOverlay {
                     draw_pad_overlay(
                         &draw_list,
                         ui,
+                        &self.icons,
                         side,
                         start_spell,
                         spell_count,
@@ -235,6 +262,7 @@ impl SpellWheelOverlay {
             draw_pad_overlay(
                 &draw_list,
                 ui,
+                &self.icons,
                 side,
                 start_spell,
                 spell_count,
@@ -522,6 +550,14 @@ impl SpellWheelOverlay {
                         snap.diag.skill_vidx,
                     ));
                     ui.text(format!("Last Cast: {}", snap.diag.last_cast_summary));
+                    let icon_stats = self.icons.stats();
+                    ui.text(format!(
+                        "Spell Icons: {} GPU / {} decoded / {} queued / {} missing",
+                        icon_stats.gpu_loaded,
+                        icon_stats.cpu_decoded,
+                        icon_stats.pending_upload,
+                        icon_stats.missing,
+                    ));
 
                     ui.separator();
                     for spell in &snap.attuned_spells {
@@ -531,9 +567,10 @@ impl SpellWheelOverlay {
                             SpellSchool::Other => "Mag",
                         };
                         let label = format!(
-                            "#{:02} [raw {}] {} ({}, {} FP)",
+                            "#{:02} [raw {}, icon {:?}] {} ({}, {} FP)",
                             spell.compact_index + 1,
                             spell.raw_slot_index,
+                            spell.icon_id,
                             spell.name,
                             school_tag,
                             spell.fp_cost
@@ -577,6 +614,7 @@ fn compute_pad_alpha(
 fn draw_pad_overlay(
     draw: &DrawListMut<'_>,
     ui: &Ui,
+    icons: &IconTextureManager,
     side: PadSide,
     start_spell: usize,
     spell_count: usize,
@@ -600,6 +638,7 @@ fn draw_pad_overlay(
     draw_trackpad_overlay(
         draw,
         ui,
+        icons,
         side,
         start_spell,
         &zones,
@@ -618,6 +657,7 @@ fn draw_pad_overlay(
 fn draw_trackpad_overlay(
     draw: &DrawListMut<'_>,
     ui: &Ui,
+    icons: &IconTextureManager,
     side: PadSide,
     start_spell: usize,
     zones: &[PadZoneSpec],
@@ -704,15 +744,19 @@ fn draw_trackpad_overlay(
                     .rounding((corner_px - 1.5).max(0.0))
                     .build();
                 }
-                draw_spell_label(
+                draw_spell_content(
                     draw,
                     ui,
+                    icons,
                     center,
+                    half,
+                    zones.len(),
                     spell,
                     spell_idx,
                     spec.short_dir,
                     cfg,
                     is_hovered,
+                    is_casting,
                     alpha,
                 );
             }
@@ -761,15 +805,19 @@ fn draw_trackpad_overlay(
                     center[0] + anchor_norm[0] * half,
                     center[1] + anchor_norm[1] * half,
                 ];
-                draw_spell_label(
+                draw_spell_content(
                     draw,
                     ui,
+                    icons,
                     anchor,
+                    half,
+                    zones.len(),
                     spell,
                     spell_idx,
                     spec.short_dir,
                     cfg,
                     is_hovered,
+                    is_casting,
                     alpha,
                 );
             }
@@ -931,6 +979,77 @@ fn draw_trackpad_overlay(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn draw_spell_content(
+    draw: &DrawListMut<'_>,
+    ui: &Ui,
+    icons: &IconTextureManager,
+    anchor: [f32; 2],
+    half: f32,
+    zone_count: usize,
+    spell: Option<&AttunedSpellInfo>,
+    spell_idx: Option<usize>,
+    short_dir: &str,
+    cfg: &ModConfig,
+    is_hovered: bool,
+    is_casting: bool,
+    alpha: f32,
+) {
+    if let Some(spell) = spell
+        && let Some(tex_id) = icons.texture_for(spell.icon_id)
+    {
+        let size_ratio = match zone_count {
+            0..=1 => 0.88,
+            2..=4 => 0.56,
+            5..=8 => 0.40,
+            _ => 0.30,
+        };
+        let icon_side = (half * size_ratio).clamp(24.0, 220.0);
+        let has_caption = cfg.overlay.show_fp_cost || cfg.overlay.show_slot_badges;
+        let y_shift = if has_caption { -6.0 } else { 0.0 };
+        let icon_center = [anchor[0], anchor[1] + y_shift];
+        let half_icon = icon_side * 0.5;
+        let img_min = [icon_center[0] - half_icon, icon_center[1] - half_icon];
+        let img_max = [icon_center[0] + half_icon, icon_center[1] + half_icon];
+
+        let tint = if !spell.has_enough_fp {
+            rgba(0.45, 0.42, 0.42, 0.65 * alpha)
+        } else if is_casting {
+            rgba(1.0, 0.96, 0.80, alpha)
+        } else if is_hovered {
+            rgba(1.0, 1.0, 1.0, alpha)
+        } else {
+            rgba(0.92, 0.90, 0.86, 0.94 * alpha)
+        };
+
+        draw.add_image(tex_id, img_min, img_max).col(tint).build();
+
+        if has_caption {
+            draw_spell_sub_caption(
+                draw,
+                ui,
+                [icon_center[0], img_max[1] + 7.0],
+                spell,
+                cfg,
+                alpha,
+            );
+        }
+        return;
+    }
+
+    draw_spell_label(
+        draw,
+        ui,
+        anchor,
+        spell,
+        spell_idx,
+        short_dir,
+        cfg,
+        is_hovered,
+        alpha,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_spell_label(
     draw: &DrawListMut<'_>,
     ui: &Ui,
@@ -964,23 +1083,41 @@ fn draw_spell_label(
     draw_centered_text(draw, ui, [anchor[0], anchor[1] - 7.0], &short_name, name_col);
 
     if cfg.overlay.show_fp_cost || cfg.overlay.show_slot_badges {
-        let mut sub = String::new();
-        if cfg.overlay.show_slot_badges {
-            sub.push_str(&format!("#{}", spell.compact_index + 1));
+        draw_spell_sub_caption(draw, ui, [anchor[0], anchor[1] + 9.0], spell, cfg, alpha);
+    }
+}
+
+fn draw_spell_sub_caption(
+    draw: &DrawListMut<'_>,
+    ui: &Ui,
+    pos: [f32; 2],
+    spell: &AttunedSpellInfo,
+    cfg: &ModConfig,
+    alpha: f32,
+) {
+    let mut sub = String::new();
+    if cfg.overlay.show_slot_badges {
+        sub.push_str(&format!("#{}", spell.compact_index + 1));
+    }
+    if cfg.overlay.show_fp_cost && spell.fp_cost > 0 {
+        if !sub.is_empty() {
+            sub.push(' ');
         }
-        if cfg.overlay.show_fp_cost && spell.fp_cost > 0 {
-            if !sub.is_empty() {
-                sub.push(' ');
-            }
-            sub.push_str(&format!("{}FP", spell.fp_cost));
-        }
-        let sub_col = match spell.school {
+        sub.push_str(&format!("{}FP", spell.fp_cost));
+    }
+    if sub.is_empty() {
+        return;
+    }
+    let sub_col = if !spell.has_enough_fp {
+        rgba(0.95, 0.45, 0.40, 0.90 * alpha)
+    } else {
+        match spell.school {
             SpellSchool::Sorcery => rgba(0.55, 0.82, 1.0, 0.88 * alpha),
             SpellSchool::Incantation => rgba(0.98, 0.84, 0.48, 0.88 * alpha),
             SpellSchool::Other => rgba(0.78, 0.75, 0.70, 0.80 * alpha),
-        };
-        draw_centered_text(draw, ui, [anchor[0], anchor[1] + 9.0], &sub, sub_col);
-    }
+        }
+    };
+    draw_centered_text(draw, ui, pos, &sub, sub_col);
 }
 
 fn slice_fill_color(
