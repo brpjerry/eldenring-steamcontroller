@@ -184,25 +184,33 @@ impl SpellWheelOverlay {
             has_spells: r_count > 0,
             touched: snap.right_sample.touched,
             casting: snap.active_cast.is_some_and(|(p, _)| p == PadSide::Right),
-            fade_alpha: compute_pad_alpha(
-                snap.right_sample.touched,
-                snap.last_right_touch,
-                fade_dur,
-                false,
-                base_opacity,
-            ),
+            fade_alpha: if force_preview {
+                0.0
+            } else {
+                compute_pad_alpha(
+                    snap.right_sample.touched,
+                    snap.last_right_touch,
+                    fade_dur,
+                    false,
+                    base_opacity,
+                )
+            },
         };
         let left_activity = PadOverlayActivity {
             has_spells: l_count > 0,
             touched: snap.left_sample.touched,
             casting: snap.active_cast.is_some_and(|(p, _)| p == PadSide::Left),
-            fade_alpha: compute_pad_alpha(
-                snap.left_sample.touched,
-                snap.last_left_touch,
-                fade_dur,
-                false,
-                base_opacity,
-            ),
+            fade_alpha: if force_preview {
+                0.0
+            } else {
+                compute_pad_alpha(
+                    snap.left_sample.touched,
+                    snap.last_left_touch,
+                    fade_dur,
+                    false,
+                    base_opacity,
+                )
+            },
         };
 
         let chosen = select_shared_overlay_pad(
