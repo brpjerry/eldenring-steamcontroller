@@ -5,9 +5,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use er_sc_core::{
-    CastHand, MAX_PRIMARY_PAD_SPELLS, PadSample, PadSide, PadSplitOrder, PadZoneSpec, TriggerMode,
-    ZoneGeometry, clamp_to_rounded_square, dynamic_zones, pad_spell_slice, resolve_cast_button,
-    rounded_square_sector_samples, wedge_anchor_from_samples,
+    CastHand, MAX_PRIMARY_PAD_SPELLS, PadOverlayActivity, PadSample, PadSide, PadSplitOrder,
+    PadZoneSpec, TriggerMode, ZoneGeometry, clamp_to_rounded_square, dynamic_zones,
+    pad_spell_slice, resolve_cast_button, rounded_square_sector_samples, select_shared_overlay_pad,
+    wedge_anchor_from_samples,
 };
 use hudhook::ImguiRenderLoop;
 use hudhook::imgui::{Condition, Context, DrawListMut, ImColor32, TreeNodeFlags, Ui};
@@ -122,56 +123,120 @@ impl SpellWheelOverlay {
 
         let draw_list = ui.get_background_draw_list();
 
-        for side in [PadSide::Right, PadSide::Left] {
-            let (start_spell, spell_count) = pad_spell_slice(
-                side,
-                snap.attuned_spells.len(),
-                cfg.primary_pad_max_spells,
-                cfg.split_order,
-                cfg.secondary_pad_enabled,
-            );
-            let is_secondary = side != cfg.split_order.primary_pad();
-            if (is_secondary && !cfg.secondary_pad_enabled)
-                || (spell_count == 0 && !force_preview)
-            {
-                continue;
-            }
-            let (touched, last_touch, anchor_x, anchor_y) = match side {
-                PadSide::Right => (
-                    snap.right_sample.touched,
-                    snap.last_right_touch,
-                    cfg.overlay.right_anchor_x,
-                    cfg.overlay.right_anchor_y,
-                ),
-                PadSide::Left => (
-                    snap.left_sample.touched,
-                    snap.last_left_touch,
-                    cfg.overlay.left_anchor_x,
-                    cfg.overlay.left_anchor_y,
-                ),
-            };
-            let alpha = compute_pad_alpha(
-                touched,
-                last_touch,
-                fade_dur,
-                cfg.overlay.always_show || force_preview,
-                cfg.overlay.opacity,
-            );
-            if alpha > 0.01 {
-                let center = [disp_w * anchor_x, disp_h * anchor_y];
-                draw_pad_overlay(
-                    &draw_list,
-                    ui,
+        if cfg.overlay.always_show {
+            for side in [PadSide::Right, PadSide::Left] {
+                let (start_spell, spell_count) = pad_spell_slice(
                     side,
-                    start_spell,
-                    spell_count,
-                    cfg,
-                    snap,
-                    center,
-                    radius,
-                    alpha,
+                    snap.attuned_spells.len(),
+                    cfg.primary_pad_max_spells,
+                    cfg.split_order,
+                    cfg.secondary_pad_enabled,
                 );
+                let is_secondary = side != cfg.split_order.primary_pad();
+                if (is_secondary && !cfg.secondary_pad_enabled)
+                    || (spell_count == 0 && !force_preview)
+                {
+                    continue;
+                }
+                let (anchor_x, anchor_y) = match side {
+                    PadSide::Right => (cfg.overlay.right_anchor_x, cfg.overlay.right_anchor_y),
+                    PadSide::Left => (cfg.overlay.left_anchor_x, cfg.overlay.left_anchor_y),
+                };
+                let alpha = cfg.overlay.opacity.clamp(0.0, 1.0);
+                if alpha > 0.01 {
+                    let center = [disp_w * anchor_x, disp_h * anchor_y];
+                    draw_pad_overlay(
+                        &draw_list,
+                        ui,
+                        side,
+                        start_spell,
+                        spell_count,
+                        cfg,
+                        snap,
+                        center,
+                        radius,
+                        alpha,
+                        false,
+                    );
+                }
             }
+            return;
+        }
+
+        // Tap-to-show mode: render at most one pad in the shared bottom-left HUD area,
+        // giving primary-pad precedence when both trackpads are held simultaneously.
+        let (r_start, r_count) = pad_spell_slice(
+            PadSide::Right,
+            snap.attuned_spells.len(),
+            cfg.primary_pad_max_spells,
+            cfg.split_order,
+            cfg.secondary_pad_enabled,
+        );
+        let (l_start, l_count) = pad_spell_slice(
+            PadSide::Left,
+            snap.attuned_spells.len(),
+            cfg.primary_pad_max_spells,
+            cfg.split_order,
+            cfg.secondary_pad_enabled,
+        );
+        let base_opacity = cfg.overlay.opacity.clamp(0.0, 1.0);
+        let right_activity = PadOverlayActivity {
+            has_spells: r_count > 0,
+            touched: snap.right_sample.touched,
+            casting: snap.active_cast.is_some_and(|(p, _)| p == PadSide::Right),
+            fade_alpha: compute_pad_alpha(
+                snap.right_sample.touched,
+                snap.last_right_touch,
+                fade_dur,
+                false,
+                base_opacity,
+            ),
+        };
+        let left_activity = PadOverlayActivity {
+            has_spells: l_count > 0,
+            touched: snap.left_sample.touched,
+            casting: snap.active_cast.is_some_and(|(p, _)| p == PadSide::Left),
+            fade_alpha: compute_pad_alpha(
+                snap.left_sample.touched,
+                snap.last_left_touch,
+                fade_dur,
+                false,
+                base_opacity,
+            ),
+        };
+
+        let chosen = select_shared_overlay_pad(
+            cfg.split_order,
+            right_activity,
+            left_activity,
+            base_opacity,
+        )
+        .or_else(|| force_preview.then_some((cfg.split_order.primary_pad(), base_opacity)));
+
+        if let Some((side, alpha)) = chosen
+            && alpha > 0.01
+        {
+            let (start_spell, spell_count) = match side {
+                PadSide::Right => (r_start, r_count),
+                PadSide::Left => (l_start, l_count),
+            };
+            let center = [
+                disp_w * cfg.overlay.shared_anchor_x,
+                disp_h * cfg.overlay.shared_anchor_y,
+            ];
+            draw_pad_overlay(
+                &draw_list,
+                ui,
+                side,
+                start_spell,
+                spell_count,
+                cfg,
+                snap,
+                center,
+                radius,
+                alpha,
+                true,
+            );
         }
     }
 
@@ -322,33 +387,50 @@ impl SpellWheelOverlay {
                 {
                     *dirty = true;
                 }
-                if ui
-                    .slider_config("Right Anchor X", 0.10, 0.90)
-                    .display_format("%.2f")
-                    .build(&mut cfg.overlay.right_anchor_x)
-                {
-                    *dirty = true;
-                }
-                if ui
-                    .slider_config("Right Anchor Y", 0.15, 0.85)
-                    .display_format("%.2f")
-                    .build(&mut cfg.overlay.right_anchor_y)
-                {
-                    *dirty = true;
-                }
-                if ui
-                    .slider_config("Left Anchor X", 0.10, 0.90)
-                    .display_format("%.2f")
-                    .build(&mut cfg.overlay.left_anchor_x)
-                {
-                    *dirty = true;
-                }
-                if ui
-                    .slider_config("Left Anchor Y", 0.15, 0.85)
-                    .display_format("%.2f")
-                    .build(&mut cfg.overlay.left_anchor_y)
-                {
-                    *dirty = true;
+                if cfg.overlay.always_show {
+                    if ui
+                        .slider_config("Right Anchor X", 0.10, 0.90)
+                        .display_format("%.2f")
+                        .build(&mut cfg.overlay.right_anchor_x)
+                    {
+                        *dirty = true;
+                    }
+                    if ui
+                        .slider_config("Right Anchor Y", 0.15, 0.85)
+                        .display_format("%.2f")
+                        .build(&mut cfg.overlay.right_anchor_y)
+                    {
+                        *dirty = true;
+                    }
+                    if ui
+                        .slider_config("Left Anchor X", 0.10, 0.90)
+                        .display_format("%.2f")
+                        .build(&mut cfg.overlay.left_anchor_x)
+                    {
+                        *dirty = true;
+                    }
+                    if ui
+                        .slider_config("Left Anchor Y", 0.15, 0.85)
+                        .display_format("%.2f")
+                        .build(&mut cfg.overlay.left_anchor_y)
+                    {
+                        *dirty = true;
+                    }
+                } else {
+                    if ui
+                        .slider_config("Shared Anchor X", 0.08, 0.92)
+                        .display_format("%.2f")
+                        .build(&mut cfg.overlay.shared_anchor_x)
+                    {
+                        *dirty = true;
+                    }
+                    if ui
+                        .slider_config("Shared Anchor Y", 0.12, 0.88)
+                        .display_format("%.2f")
+                        .build(&mut cfg.overlay.shared_anchor_y)
+                    {
+                        *dirty = true;
+                    }
                 }
 
                 ui.separator();
@@ -495,6 +577,7 @@ fn draw_pad_overlay(
     center: [f32; 2],
     radius: f32,
     alpha: f32,
+    show_top_pad_badge: bool,
 ) {
     let sample = match side {
         PadSide::Left => snap.left_sample,
@@ -519,6 +602,7 @@ fn draw_pad_overlay(
         center,
         radius,
         alpha,
+        show_top_pad_badge,
     );
 }
 
@@ -536,6 +620,7 @@ fn draw_trackpad_overlay(
     center: [f32; 2],
     half: f32,
     alpha: f32,
+    show_top_pad_badge: bool,
 ) {
     let corner_ratio = cfg.overlay.pad_corner_ratio.clamp(0.0, 0.5);
     let corner_px = half * 2.0 * corner_ratio;
@@ -724,6 +809,40 @@ fn draw_trackpad_overlay(
         .thickness(2.0)
         .rounding(corner_px)
         .build();
+
+    if show_top_pad_badge {
+        let badge = match side {
+            PadSide::Right => "R PAD",
+            PadSide::Left => "L PAD",
+        };
+        let [tw, th] = ui.calc_text_size(badge);
+        let pill_w = tw + 14.0;
+        let pill_h = th + 6.0;
+        let pill_center = [center[0], pad_min[1] - pill_h * 0.5 - 6.0];
+        let p0 = [
+            pill_center[0] - pill_w * 0.5,
+            pill_center[1] - pill_h * 0.5,
+        ];
+        let p1 = [
+            pill_center[0] + pill_w * 0.5,
+            pill_center[1] + pill_h * 0.5,
+        ];
+        draw.add_rect(p0, p1, rgba(0.08, 0.075, 0.065, 0.88 * alpha))
+            .filled(true)
+            .rounding(4.0)
+            .build();
+        draw.add_rect(p0, p1, rgba(0.76, 0.63, 0.38, 0.75 * alpha))
+            .thickness(1.2)
+            .rounding(4.0)
+            .build();
+        draw_centered_text(
+            draw,
+            ui,
+            pill_center,
+            badge,
+            rgba(0.95, 0.88, 0.72, 0.95 * alpha),
+        );
+    }
 
     if sample.touched {
         let effective_clicked = match side {

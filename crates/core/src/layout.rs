@@ -434,6 +434,55 @@ pub fn zone_anchor_normalized(
     }
 }
 
+/// Input activity for one touchpad when deciding which pad occupies the shared tap-to-show overlay.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PadOverlayActivity {
+    pub has_spells: bool,
+    pub touched: bool,
+    pub casting: bool,
+    /// Pre-computed fade alpha (`0.0..=base_opacity`) from the pad's most recent touch.
+    pub fade_alpha: f32,
+}
+
+/// Selects at most one `(pad, alpha)` to render in the shared bottom-left tap-to-show area
+/// when `always_show` is disabled.
+///
+/// Precedence:
+/// 1. Primary pad (per `split_order`) if it has spells and is touched or actively casting.
+/// 2. Secondary pad if it has spells and is touched or actively casting.
+/// 3. During post-release fade-out, whichever active pad has the higher remaining `fade_alpha`
+///    (breaking ties in favor of the primary pad).
+pub fn select_shared_overlay_pad(
+    split_order: PadSplitOrder,
+    right: PadOverlayActivity,
+    left: PadOverlayActivity,
+    base_opacity: f32,
+) -> Option<(PadSide, f32)> {
+    let primary = split_order.primary_pad();
+    let secondary = split_order.secondary_pad();
+    let (p, s) = match primary {
+        PadSide::Right => (right, left),
+        PadSide::Left => (left, right),
+    };
+
+    if p.has_spells && (p.touched || p.casting) {
+        return Some((primary, base_opacity));
+    }
+    if s.has_spells && (s.touched || s.casting) {
+        return Some((secondary, base_opacity));
+    }
+
+    let p_fade = (p.has_spells && p.fade_alpha > 0.01).then_some(p.fade_alpha);
+    let s_fade = (s.has_spells && s.fade_alpha > 0.01).then_some(s.fade_alpha);
+    match (p_fade, s_fade) {
+        (Some(pa), Some(sa)) if pa >= sa => Some((primary, pa)),
+        (Some(_), Some(sa)) => Some((secondary, sa)),
+        (Some(pa), None) => Some((primary, pa)),
+        (None, Some(sa)) => Some((secondary, sa)),
+        (None, None) => None,
+    }
+}
+
 /// A single non-empty attuned spell entry compacted from `EquipMagicData.entries[14]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SpellSlotRef {
@@ -762,5 +811,105 @@ mod tests {
                 Some(spec.zone_index)
             );
         }
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn shared_overlay_prefers_primary_on_simultaneous_hold_and_handles_fade_ties() {
+        let active = |touched: bool, fade_alpha: f32| PadOverlayActivity {
+            has_spells: true,
+            touched,
+            casting: false,
+            fade_alpha,
+        };
+        let empty = PadOverlayActivity::default();
+
+        // Both held simultaneously under RightFirst -> Right takes precedence.
+        assert_eq!(
+            select_shared_overlay_pad(
+                PadSplitOrder::RightFirst,
+                active(true, 0.9),
+                active(true, 0.9),
+                0.92
+            ),
+            Some((PadSide::Right, 0.92))
+        );
+        // Same under LeftFirst -> Left takes precedence.
+        assert_eq!(
+            select_shared_overlay_pad(
+                PadSplitOrder::LeftFirst,
+                active(true, 0.9),
+                active(true, 0.9),
+                0.92
+            ),
+            Some((PadSide::Left, 0.92))
+        );
+
+        // Releasing primary while still holding secondary switches cleanly to secondary.
+        assert_eq!(
+            select_shared_overlay_pad(
+                PadSplitOrder::RightFirst,
+                active(false, 0.85),
+                active(true, 0.92),
+                0.92
+            ),
+            Some((PadSide::Left, 0.92))
+        );
+
+        // Fade-out picks more recently touched pad (higher fade_alpha), ties go to primary.
+        assert_eq!(
+            select_shared_overlay_pad(
+                PadSplitOrder::RightFirst,
+                active(false, 0.40),
+                active(false, 0.75),
+                0.92
+            ),
+            Some((PadSide::Left, 0.75))
+        );
+        assert_eq!(
+            select_shared_overlay_pad(
+                PadSplitOrder::RightFirst,
+                active(false, 0.60),
+                active(false, 0.60),
+                0.92
+            ),
+            Some((PadSide::Right, 0.60))
+        );
+
+        // Pad without assigned spells is never selected even if touched.
+        assert_eq!(
+            select_shared_overlay_pad(
+                PadSplitOrder::RightFirst,
+                active(false, 0.0),
+                PadOverlayActivity {
+                    has_spells: false,
+                    touched: true,
+                    casting: false,
+                    fade_alpha: 0.92
+                },
+                0.92
+            ),
+            None
+        );
+        assert_eq!(
+            select_shared_overlay_pad(PadSplitOrder::RightFirst, empty, empty, 0.92),
+            None
+        );
+
+        // Active casting pulse keeps pad visible even right after touch lift.
+        assert_eq!(
+            select_shared_overlay_pad(
+                PadSplitOrder::RightFirst,
+                PadOverlayActivity {
+                    has_spells: true,
+                    touched: false,
+                    casting: true,
+                    fade_alpha: 0.0
+                },
+                active(true, 0.92),
+                0.92
+            ),
+            Some((PadSide::Right, 0.92))
+        );
     }
 }
