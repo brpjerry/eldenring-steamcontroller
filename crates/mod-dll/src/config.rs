@@ -112,10 +112,14 @@ pub struct OverlayConfig {
     pub pad_corner_ratio: f32,
     /// Overall alpha multiplier (0.2..1.0).
     pub opacity: f32,
-    /// Normalized screen anchor `(x, y)` in `0.0..1.0` for the Right pad wheel.
+    /// Shared normalized screen anchor `(x, y)` in `0.0..1.0` used when `always_show == false`.
+    /// Defaults to the bottom-left HUD area near Elden Ring's native spell slot.
+    pub shared_anchor_x: f32,
+    pub shared_anchor_y: f32,
+    /// Normalized screen anchor `(x, y)` in `0.0..1.0` for the Right pad when `always_show == true`.
     pub right_anchor_x: f32,
     pub right_anchor_y: f32,
-    /// Normalized screen anchor `(x, y)` in `0.0..1.0` for the Left pad wheel.
+    /// Normalized screen anchor `(x, y)` in `0.0..1.0` for the Left pad when `always_show == true`.
     pub left_anchor_x: f32,
     pub left_anchor_y: f32,
     /// Show FP cost pill on each spell slice.
@@ -133,6 +137,8 @@ impl Default for OverlayConfig {
             wheel_radius_px: 155.0,
             pad_corner_ratio: DEFAULT_TRACKPAD_CORNER_RATIO,
             opacity: 0.92,
+            shared_anchor_x: 0.20,
+            shared_anchor_y: 0.74,
             right_anchor_x: 0.78,
             right_anchor_y: 0.62,
             left_anchor_x: 0.22,
