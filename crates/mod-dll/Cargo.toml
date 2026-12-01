@@ -9,7 +9,13 @@ name = "er_steamcontroller"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+aes = "0.8"
+base64 = "0.22"
+dds = { version = "0.2", default-features = false }
 er-sc-core = { path = "../core" }
+flate2 = "1"
+num-bigint = "0.4"
+png = "0.17"
 serde.workspace = true
 toml.workspace = true
 

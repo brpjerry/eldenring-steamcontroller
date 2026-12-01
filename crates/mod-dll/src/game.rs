@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use eldenring::cs::{
-    CSInGamePad, CSTaskGroupIndex, CSTaskImp, ChrAsmArmStyle, EquipParamWeapon, GameDataMan, Magic,
-    SoloParamRepository, UserInputKey, WorldChrMan,
+    CSInGamePad, CSTaskGroupIndex, CSTaskImp, ChrAsmArmStyle, EquipParamGoods, EquipParamWeapon,
+    GameDataMan, Magic, SoloParamRepository, UserInputKey, WorldChrMan,
 };
 use eldenring::fd4::{FD4PadManager, FD4TaskData, InputType};
 use er_sc_core::{
@@ -179,6 +179,18 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         .iter()
         .map(|slot_ref| {
             let param = solo_param.and_then(|sp| sp.get::<Magic>(slot_ref.param_id as u32));
+            // Elden Ring stores active spell menu icon IDs (`06000..`) on the matching
+            // `EquipParamGoods` row (same row ID as `Magic`); `Magic::icon_id` holds legacy data.
+            let icon_id = solo_param
+                .and_then(|sp| sp.get::<EquipParamGoods>(slot_ref.param_id as u32))
+                .map(|g| g.icon_id())
+                .filter(|&id| id != u16::MAX)
+                .or_else(|| {
+                    param
+                        .map(|p| p.icon_id())
+                        .filter(|&id| id >= 0)
+                        .map(|id| id as u16)
+                });
             let fp_cost = param.map(|p| p.mp()).unwrap_or(0);
             let chargeable = param.is_some_and(|p| p.mp_charge() > 0);
             let slot_length = param.map(|p| p.slot_length().max(1)).unwrap_or(1);
@@ -191,6 +203,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
                 compact_index: slot_ref.compact_index,
                 raw_slot_index: slot_ref.raw_slot_index,
                 param_id: slot_ref.param_id,
+                icon_id,
                 name,
                 school,
                 fp_cost,

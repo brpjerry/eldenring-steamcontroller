@@ -1,4 +1,6 @@
+pub mod bhd;
 pub mod config;
+pub mod icons;
 pub mod spells;
 pub mod state;
 
@@ -109,7 +111,7 @@ mod entrypoint {
             register_game_task(cs_task, shared.clone());
 
             // Attach DX12 ImGui overlay via hudhook.
-            let overlay = SpellWheelOverlay::new(shared);
+            let overlay = SpellWheelOverlay::new(shared, dll_dir);
             if let Err(e) = Hudhook::builder()
                 .with::<ImguiDx12Hooks>(overlay)
                 .with_hmodule(HudHinstance(module_raw as *mut c_void))
