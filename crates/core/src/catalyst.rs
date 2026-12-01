@@ -63,10 +63,6 @@ impl CatalystCapabilities {
             SpellSchool::Other => self.can_sorcery || self.can_incantation,
         }
     }
-
-    pub fn is_catalyst(self) -> bool {
-        self.can_sorcery || self.can_incantation
-    }
 }
 
 /// Active weapon grip stance (maps directly from `ChrAsmArmStyle`).
@@ -117,6 +113,18 @@ fn right_hand_button(cap: CatalystCapabilities) -> CastButton {
         CastButton::RightHeavy
     } else {
         CastButton::RightLight
+    }
+}
+
+fn right_button_for_stance(
+    stance: WeaponStance,
+    right: CatalystCapabilities,
+    left: CatalystCapabilities,
+) -> CastButton {
+    match stance {
+        // While two-handing the left weapon, R1/R2 act on the left weapon.
+        WeaponStance::TwoHandLeft => right_hand_button(left),
+        WeaponStance::OneHanded | WeaponStance::TwoHandRight => right_hand_button(right),
     }
 }
 
@@ -175,10 +183,10 @@ pub fn resolve_cast_button(
                 }
             }
         },
-        CastHand::Right => Some(right_hand_button(right)),
+        CastHand::Right => Some(right_button_for_stance(stance, right, left)),
         CastHand::Left => Some(left_hand_button(left, stance)),
         CastHand::PerPad => match source_pad {
-            PadSide::Right => Some(right_hand_button(right)),
+            PadSide::Right => Some(right_button_for_stance(stance, right, left)),
             PadSide::Left => Some(left_hand_button(left, stance)),
         },
     }
@@ -457,7 +465,98 @@ mod tests {
 
         // Non-catalyst weapon never flagged as weapon catalyst
         let non_cat = CatalystCapabilities::from_weapon_param(false, false, true, 15);
-        assert!(!non_cat.is_catalyst());
+        assert!(!non_cat.can_cast(SpellSchool::Other));
         assert!(!non_cat.is_weapon_catalyst);
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn explicit_overrides_respect_two_handed_left_stance_and_other_school() {
+        let css = carian_sorcery_sword();
+
+        // While two-handing a left-hand seal with a sheathed right weapon catalyst,
+        // Right and PerPad(Right) must choose R1 (not R2 from the sheathed sword).
+        assert_eq!(
+            resolve_cast_button(
+                CastHand::Right,
+                PadSide::Right,
+                SpellSchool::Incantation,
+                WeaponStance::TwoHandLeft,
+                css,
+                seal(),
+            ),
+            Some(CastButton::RightLight)
+        );
+        assert_eq!(
+            resolve_cast_button(
+                CastHand::PerPad,
+                PadSide::Right,
+                SpellSchool::Incantation,
+                WeaponStance::TwoHandLeft,
+                css,
+                seal(),
+            ),
+            Some(CastButton::RightLight)
+        );
+        // Conversely, two-handing a left weapon catalyst with a sheathed right staff -> R2.
+        assert_eq!(
+            resolve_cast_button(
+                CastHand::Right,
+                PadSide::Right,
+                SpellSchool::Sorcery,
+                WeaponStance::TwoHandLeft,
+                staff(),
+                css,
+            ),
+            Some(CastButton::RightHeavy)
+        );
+
+        // Explicit Left / PerPad(Left) overrides in 1H vs 2H-Left.
+        assert_eq!(
+            resolve_cast_button(
+                CastHand::Left,
+                PadSide::Right,
+                SpellSchool::Incantation,
+                WeaponStance::OneHanded,
+                staff(),
+                seal(),
+            ),
+            Some(CastButton::LeftLight)
+        );
+        assert_eq!(
+            resolve_cast_button(
+                CastHand::PerPad,
+                PadSide::Left,
+                SpellSchool::Sorcery,
+                WeaponStance::OneHanded,
+                staff(),
+                css,
+            ),
+            Some(CastButton::LeftSkill)
+        );
+        assert_eq!(
+            resolve_cast_button(
+                CastHand::Left,
+                PadSide::Right,
+                SpellSchool::Sorcery,
+                WeaponStance::TwoHandLeft,
+                staff(),
+                css,
+            ),
+            Some(CastButton::RightHeavy)
+        );
+
+        // SpellSchool::Other in Auto mode matches any active catalyst (prefers Right).
+        assert_eq!(
+            resolve_cast_button(
+                CastHand::Auto,
+                PadSide::Right,
+                SpellSchool::Other,
+                WeaponStance::OneHanded,
+                plain_sword(),
+                seal(),
+            ),
+            Some(CastButton::LeftLight)
+        );
     }
 }
