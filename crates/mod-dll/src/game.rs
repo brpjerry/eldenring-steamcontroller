@@ -12,8 +12,8 @@ use eldenring::cs::{
     SoloParamRepository, UserInputKey, WorldChrMan,
 };
 use eldenring::fd4::{FD4PadManager, FD4TaskData, InputType};
-use er_sc_protocol::{
-    CastAction, CastHand, CastStateMachine, PadSide, TouchpadPacket, compact_attuned_spells,
+use er_sc_core::{
+    CastAction, CastHand, CastStateMachine, PadSide, TouchpadState, compact_attuned_spells,
 };
 use fromsoftware_shared::{FromStatic, SharedTaskImpExt};
 use tracing::{debug, info};
@@ -22,7 +22,7 @@ use crate::config::ModConfig;
 use crate::spells::{AttunedSpellInfo, SpellSchool, lookup_spell_name};
 use crate::state::{DiagnosticsInfo, SharedState};
 
-const BRIDGE_TIMEOUT: Duration = Duration::from_millis(1500);
+const STALE_HID_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct GameTickState {
     sm: CastStateMachine,
@@ -72,32 +72,48 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         .map(|g| g.clone())
         .unwrap_or_default();
 
-    let (packet, bridge_alive, total_packets) = match shared.udp.lock() {
-        Ok(u) => {
-            let alive = u
-                .received_at
-                .is_some_and(|t| t.elapsed() <= BRIDGE_TIMEOUT);
-            let pkt = if alive {
-                u.packet
-            } else {
-                TouchpadPacket::default()
-            };
-            (pkt, alive, u.total_packets)
-        }
-        Err(_) => (TouchpadPacket::default(), false, 0),
-    };
+    let (input, hid_attached, hid_backend, hid_open_devices, hid_reports_rx, hid_last_report_id, hid_last_error) =
+        match shared.hid.lock() {
+            Ok(h) => {
+                let fresh = h
+                    .last_report_at
+                    .is_some_and(|t| t.elapsed() <= STALE_HID_TIMEOUT);
+                let state = if fresh {
+                    h.state
+                } else {
+                    TouchpadState::default()
+                };
+                (
+                    state,
+                    h.open_device_count > 0,
+                    h.backend.clone(),
+                    h.open_device_count,
+                    h.total_reports,
+                    h.last_report_id,
+                    h.last_error.clone(),
+                )
+            }
+            Err(_) => (
+                TouchpadState::default(),
+                false,
+                "Lock error".to_string(),
+                0,
+                0,
+                None,
+                None,
+            ),
+        };
 
     let now = Instant::now();
-    if packet.connected && packet.left.touched {
+    if input.connected && input.left.touched {
         local.last_left_touch = Some(now);
     }
-    if packet.connected && packet.right.touched {
+    if input.connected && input.right.touched {
         local.last_right_touch = Some(now);
     }
 
     let settings_open = shared.settings_open.lock().map(|g| *g).unwrap_or(false);
 
-    // Check if the player is loaded into the world.
     let in_game = unsafe { WorldChrMan::instance() }
         .ok()
         .is_some_and(|w| w.main_player.is_some());
@@ -108,13 +124,17 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         local.manual_pulse_spell = None;
         if let Ok(mut hud) = shared.hud.lock() {
             hud.in_game = false;
-            hud.bridge_alive = bridge_alive;
-            hud.controller_connected = packet.connected;
-            hud.left_sample = packet.left;
-            hud.right_sample = packet.right;
+            hud.hid_attached = hid_attached;
+            hud.controller_connected = input.connected;
+            hud.left_sample = input.left;
+            hud.right_sample = input.right;
             hud.active_cast = None;
             hud.diag.in_game = false;
-            hud.diag.bridge_packets_rx = total_packets;
+            hud.diag.hid_backend = hid_backend;
+            hud.diag.hid_open_devices = hid_open_devices;
+            hud.diag.hid_reports_rx = hid_reports_rx;
+            hud.diag.hid_last_report_id = hid_last_report_id;
+            hud.diag.hid_last_error = hid_last_error;
         }
         return;
     }
@@ -129,19 +149,15 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
 
     let solo_param = unsafe { SoloParamRepository::instance() }.ok();
 
-    // Read active right & left weapons to determine catalyst capabilities.
     let chr_asm = &player_data.equipment.chr_asm;
     let right_slot = chr_asm.equipment.active_weapon_slot(ChrAsmHand::Right);
     let left_slot = chr_asm.equipment.active_weapon_slot(ChrAsmHand::Left);
     let right_weapon_id = chr_asm.equipment_param_ids[right_slot as usize];
     let left_weapon_id = chr_asm.equipment_param_ids[left_slot as usize];
 
-    let (right_can_sorcery, right_can_incantation) =
-        inspect_catalyst(solo_param, right_weapon_id);
-    let (left_can_sorcery, left_can_incantation) =
-        inspect_catalyst(solo_param, left_weapon_id);
+    let (right_can_sorcery, right_can_incantation) = inspect_catalyst(solo_param, right_weapon_id);
+    let (left_can_sorcery, left_can_incantation) = inspect_catalyst(solo_param, left_weapon_id);
 
-    // Read and compact attuned spells from EquipMagicData.
     let equip_magic = &mut *player_data.equipment.equip_magic_data;
     let raw_ids: [i32; 14] = std::array::from_fn(|i| equip_magic.entries[i].param_id);
     let compacted = compact_attuned_spells(&raw_ids);
@@ -172,7 +188,6 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         })
         .collect();
 
-    // Inspect FD4PadManager / CSInGamePad for polling state and virtual input indices.
     let pad_man = unsafe { FD4PadManager::instance_mut() }.ok();
     let (allow_polling, attack_vidx, guard_vidx) = match pad_man.as_deref() {
         Some(pm) if !pm.is_back_ground_window => match pm.get_in_game_pad() {
@@ -195,7 +210,6 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         local.logged_vidx = true;
     }
 
-    // Check for manual test cast button click from the F9 diagnostics panel.
     if let Ok(mut manual) = shared.manual_test_cast.lock()
         && let Some(idx) = manual.take()
     {
@@ -205,16 +219,14 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
 
     let state_cfg = cfg.to_state_config();
     let cast_action = if allow_polling && !settings_open {
-        local.sm.step(&packet, &state_cfg, attuned_spells.len())
+        local.sm.step(&input, &state_cfg, attuned_spells.len())
     } else {
-        // Still update hover state for previewing in settings, but never cast while in menus.
         local.sm.cancel_active_cast();
-        let _ = local.sm.step(&packet, &state_cfg, attuned_spells.len());
+        let _ = local.sm.step(&input, &state_cfg, attuned_spells.len());
         local.sm.cancel_active_cast();
         CastAction::None
     };
 
-    // Determine effective cast request (touchpad cast OR manual test cast from F9 panel).
     let effective_cast: Option<(PadSide, usize, bool)> = match cast_action {
         CastAction::Inject(intent) => Some((intent.source_pad, intent.spell_index, intent.is_new_press)),
         CastAction::None => {
@@ -233,10 +245,8 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
     if let Some((source_pad, compact_idx, is_new_press)) = effective_cast
         && let Some(spell) = attuned_spells.get(compact_idx)
     {
-        // 1. Switch active spell slot directly in EquipMagicData.
         equip_magic.selected_slot = spell.raw_slot_index as i32;
 
-        // 2. Resolve cast hand (Right default, Left, Auto catalyst detection, or PerPad).
         let input_key = resolve_cast_key(
             cfg.cast_hand,
             source_pad,
@@ -247,7 +257,6 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
             left_can_incantation,
         );
 
-        // 3. Inject digital button press into CSInGamePad's VirtualMultiDevice.
         if let Some(pm) = pad_man
             && let Some(in_game_pad) = pm.get_in_game_pad_mut()
             && inject_digital_key(in_game_pad, input_key)
@@ -277,11 +286,10 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
 
     let active_raw_slot = equip_magic.selected_slot;
 
-    // Publish clean snapshot to the DX12 overlay thread.
     if let Ok(mut hud) = shared.hud.lock() {
         hud.in_game = true;
-        hud.bridge_alive = bridge_alive;
-        hud.controller_connected = packet.connected;
+        hud.hid_attached = hid_attached;
+        hud.controller_connected = input.connected;
         hud.current_fp = current_fp;
         hud.max_fp = max_fp;
         hud.unlocked_magic_slots = unlocked_slots;
@@ -310,7 +318,11 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
             attack_vidx,
             guard_vidx,
             last_cast_summary: local.last_cast_summary.clone(),
-            bridge_packets_rx: total_packets,
+            hid_backend,
+            hid_open_devices,
+            hid_reports_rx,
+            hid_last_report_id,
+            hid_last_error,
         };
     }
 }
@@ -322,12 +334,10 @@ fn inspect_catalyst(solo_param: Option<&SoloParamRepository>, raw_weapon_id: i32
     let Some(sp) = solo_param else {
         return (false, false);
     };
-    // Upgraded weapons add +1..+25 to the base param ID; round down to base 100.
     let base_id = ((raw_weapon_id as u32) / 100) * 100;
     let Some(wep) = sp.get::<EquipParamWeapon>(base_id) else {
         return (false, false);
     };
-    // In FromSoftware param naming: enable_magic = Sorceries, enable_miracle = Incantations.
     (wep.enable_magic(), wep.enable_miracle())
 }
 
@@ -363,14 +373,12 @@ fn resolve_cast_key(
             } else if left_ok {
                 UserInputKey::Guard
             } else {
-                // Default fallback is Right hand (R1).
                 UserInputKey::Attack
             }
         }
     }
 }
 
-/// Finds a valid in-bounds `DLVirtualInputData` digital bit index for `key` on `CSInGamePad`.
 fn resolve_digital_vidx(pad: &CSInGamePad, key: UserInputKey) -> Option<i32> {
     let group_map = unsafe { pad.input_type_group.as_ref() };
     let group = group_map.find(&key)?;
@@ -396,7 +404,6 @@ fn resolve_digital_vidx(pad: &CSInGamePad, key: UserInputKey) -> Option<i32> {
         if vidx < 0 || (vidx as usize) >= bit_cap {
             continue;
         }
-        // Prefer non-mouse virtual digital indices (gamepad / keyboard bindings).
         let is_mouse_mapped = key_assign
             .mouse_button_states_map
             .find(&vidx)
@@ -412,7 +419,6 @@ fn resolve_digital_vidx(pad: &CSInGamePad, key: UserInputKey) -> Option<i32> {
     fallback_vidx
 }
 
-/// Sets the digital bit for `key` on `CSInGamePad`'s `VirtualMultiDevice` for the current frame.
 fn inject_digital_key(pad: &mut CSInGamePad, key: UserInputKey) -> bool {
     let Some(vidx) = resolve_digital_vidx(pad, key) else {
         return false;

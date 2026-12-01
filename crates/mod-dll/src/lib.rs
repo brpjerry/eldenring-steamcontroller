@@ -5,9 +5,9 @@ pub mod state;
 #[cfg(windows)]
 mod game;
 #[cfg(windows)]
-mod overlay;
+mod hid;
 #[cfg(windows)]
-mod udp;
+mod overlay;
 
 #[cfg(windows)]
 mod entrypoint {
@@ -19,9 +19,9 @@ mod entrypoint {
     use eldenring::cs::CSTaskImp;
     use eldenring::util::system::wait_for_system_init;
     use fromsoftware_shared::program::Program;
+    use hudhook::Hudhook;
     use hudhook::hooks::dx12::ImguiDx12Hooks;
     use hudhook::windows::Win32::Foundation::HINSTANCE as HudHinstance;
-    use hudhook::Hudhook;
     use tracing::{error, info};
     use tracing_panic::panic_hook;
     use windows::Win32::Foundation::HMODULE;
@@ -30,9 +30,9 @@ mod entrypoint {
 
     use crate::config::ModConfig;
     use crate::game::register_game_task;
+    use crate::hid::spawn_hid_reader;
     use crate::overlay::SpellWheelOverlay;
     use crate::state::SharedState;
-    use crate::udp::spawn_udp_listener;
 
     /// # Safety
     /// Standard Windows DLL entrypoint called by the OS loader / `me3`.
@@ -63,8 +63,11 @@ mod entrypoint {
 
             let config_path = dll_dir.join("er-steamcontroller.toml");
             let config = ModConfig::load_or_create(&config_path);
-            let udp_port = config.udp_port;
             let shared = SharedState::new(config_path, config);
+
+            // Start the in-process read-only HID reader immediately (works on native
+            // Windows via SetupAPI/HidD and under Proton via Z:\dev\hidraw*).
+            spawn_hid_reader(shared.clone());
 
             // Wait for Elden Ring's core engine singletons and task scheduler.
             if let Err(e) = wait_for_system_init(&Program::current(), Duration::from_secs(60)) {
@@ -79,8 +82,6 @@ mod entrypoint {
                 }
             };
 
-            // Start UDP touchpad receiver + game-thread casting task independently of overlay.
-            spawn_udp_listener(shared.clone(), udp_port);
             register_game_task(cs_task, shared.clone());
 
             // Attach DX12 ImGui overlay via hudhook.

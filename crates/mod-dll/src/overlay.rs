@@ -4,12 +4,12 @@ use std::f32::consts::PI;
 use std::sync::Arc;
 use std::time::Duration;
 
-use er_sc_protocol::{
-    CastHand, PadLayout, PadSide, PadSplitOrder, TriggerMode, ZoneGeometry,
-    layout::layout_zones, spell_index_for_zone,
+use er_sc_core::{
+    CastHand, PadLayout, PadSample, PadSide, PadSplitOrder, PadZoneSpec, TriggerMode,
+    ZoneGeometry, layout_zones, spell_index_for_zone,
 };
 use hudhook::ImguiRenderLoop;
-use hudhook::imgui::{Condition, Context, DrawListMut, ImColor32, Ui};
+use hudhook::imgui::{Condition, Context, DrawListMut, ImColor32, TreeNodeFlags, Ui};
 use tracing::{info, warn};
 use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 
@@ -114,7 +114,6 @@ impl SpellWheelOverlay {
 
         let draw_list = ui.get_foreground_draw_list();
 
-        // Right touchpad wheel
         if cfg.right_pad_layout != PadLayout::Disabled {
             let alpha = compute_pad_alpha(
                 snap.right_sample.touched,
@@ -142,7 +141,6 @@ impl SpellWheelOverlay {
             }
         }
 
-        // Left touchpad wheel
         if cfg.left_pad_layout != PadLayout::Disabled {
             let alpha = compute_pad_alpha(
                 snap.left_sample.touched,
@@ -181,30 +179,32 @@ impl SpellWheelOverlay {
     ) {
         ui.window("Steam Controller Spells (F9)")
             .opened(settings_open)
-            .size([430.0, 560.0], Condition::FirstUseEver)
+            .size([440.0, 580.0], Condition::FirstUseEver)
             .position([40.0, 40.0], Condition::FirstUseEver)
             .build(|| {
-                // Status header
-                let bridge_col = if snap.bridge_alive {
+                let status_col = if snap.controller_connected {
                     [0.35, 0.90, 0.45, 1.0]
+                } else if snap.hid_attached {
+                    [0.95, 0.80, 0.30, 1.0]
                 } else {
                     [0.95, 0.35, 0.30, 1.0]
                 };
-                ui.text_colored(
-                    bridge_col,
-                    if snap.bridge_alive {
-                        if snap.controller_connected {
-                            "Bridge: Connected | Steam Controller: Active"
-                        } else {
-                            "Bridge: Running | Waiting for Steam Controller..."
-                        }
-                    } else {
-                        "Bridge: Not detected (start er-sc-bridge on Linux)"
-                    },
-                );
+                let status_text = if snap.controller_connected {
+                    format!(
+                        "HID: {} ({} iface) | Steam Controller: Active",
+                        snap.diag.hid_backend, snap.diag.hid_open_devices
+                    )
+                } else if snap.hid_attached {
+                    format!(
+                        "HID: {} ({} iface) | Waiting for controller wake...",
+                        snap.diag.hid_backend, snap.diag.hid_open_devices
+                    )
+                } else {
+                    format!("HID: {} (no Steam Controller open)", snap.diag.hid_backend)
+                };
+                ui.text_colored(status_col, status_text);
                 ui.separator();
 
-                // Cast Hand selector
                 if let Some(_combo) = ui.begin_combo("Cast Hand", cfg.cast_hand.label()) {
                     for hand in CastHand::ALL {
                         let selected = cfg.cast_hand == hand;
@@ -215,7 +215,6 @@ impl SpellWheelOverlay {
                     }
                 }
 
-                // Trigger Mode selector
                 if let Some(_combo) = ui.begin_combo("Trigger Mode", cfg.trigger_mode.label()) {
                     for mode in TriggerMode::ALL {
                         let selected = cfg.trigger_mode == mode;
@@ -226,7 +225,6 @@ impl SpellWheelOverlay {
                     }
                 }
 
-                // Right Pad Layout
                 if let Some(_combo) = ui.begin_combo("Right Pad", cfg.right_pad_layout.label()) {
                     for layout in PadLayout::ALL {
                         let selected = cfg.right_pad_layout == layout;
@@ -241,7 +239,6 @@ impl SpellWheelOverlay {
                     }
                 }
 
-                // Left Pad Layout
                 if let Some(_combo) = ui.begin_combo("Left Pad", cfg.left_pad_layout.label()) {
                     for layout in PadLayout::ALL {
                         let selected = cfg.left_pad_layout == layout;
@@ -256,7 +253,6 @@ impl SpellWheelOverlay {
                     }
                 }
 
-                // Split Order
                 if let Some(_combo) = ui.begin_combo("Slot Split", cfg.split_order.label()) {
                     for order in PadSplitOrder::ALL {
                         let selected = cfg.split_order == order;
@@ -379,11 +375,20 @@ impl SpellWheelOverlay {
                 }
 
                 ui.separator();
-                if ui.collapsing_header("Live Diagnostics & Attuned Spells", hudhook::imgui::TreeNodeFlags::empty()) {
+                if ui.collapsing_header("Live Diagnostics & Attuned Spells", TreeNodeFlags::empty()) {
                     ui.text(format!(
-                        "In-Game: {} | Polling: {} | UDP Pkts: {}",
-                        snap.diag.in_game, snap.diag.allow_polling, snap.diag.bridge_packets_rx
+                        "In-Game: {} | Polling: {} | HID Reports: {}",
+                        snap.diag.in_game, snap.diag.allow_polling, snap.diag.hid_reports_rx
                     ));
+                    ui.text(format!(
+                        "HID Backend: {} | Open: {} | Last Report ID: {:?}",
+                        snap.diag.hid_backend,
+                        snap.diag.hid_open_devices,
+                        snap.diag.hid_last_report_id.map(|id| format!("0x{id:02x}")),
+                    ));
+                    if let Some(ref err) = snap.diag.hid_last_error {
+                        ui.text_colored([0.95, 0.45, 0.40, 1.0], format!("Last HID Err: {err}"));
+                    }
                     ui.text(format!(
                         "FP: {}/{} | Memory Slots: {} | Active Raw Slot: {}",
                         snap.current_fp, snap.max_fp, snap.unlocked_magic_slots, snap.active_raw_slot
@@ -456,10 +461,7 @@ fn compute_pad_alpha(
     always_show: bool,
     base_opacity: f32,
 ) -> f32 {
-    if always_show {
-        return base_opacity;
-    }
-    if currently_touched {
+    if always_show || currently_touched {
         return base_opacity;
     }
     let Some(t) = last_touch else {
@@ -536,10 +538,10 @@ fn draw_radial_overlay(
     ui: &Ui,
     side: PadSide,
     layout: PadLayout,
-    zones: &[er_sc_protocol::PadZoneSpec],
+    zones: &[PadZoneSpec],
     cfg: &ModConfig,
     snap: &HudSnapshot,
-    sample: er_sc_protocol::PadSample,
+    sample: PadSample,
     hovered_zone: Option<usize>,
     center: [f32; 2],
     radius: f32,
@@ -547,13 +549,11 @@ fn draw_radial_overlay(
 ) {
     let inner_r = radius * cfg.center_deadzone.clamp(0.18, 0.45);
 
-    // Outer obsidian backing disc
     draw.add_circle(center, radius + 6.0, rgba(0.06, 0.055, 0.05, 0.80 * alpha))
         .filled(true)
         .num_segments(64)
         .build();
 
-    // Draw each wedge sector
     for spec in zones {
         let spell_idx = spell_index_for_zone(
             side,
@@ -589,7 +589,6 @@ fn draw_radial_overlay(
                     fill_col,
                 );
 
-                // Subtle spoke divider
                 let p0 = polar_point(center, inner_r + 2.0, start_deg);
                 let p1 = polar_point(center, radius, start_deg);
                 draw.add_line(p0, p1, rgba(0.72, 0.60, 0.36, 0.42 * alpha))
@@ -615,7 +614,6 @@ fn draw_radial_overlay(
                     );
                 }
 
-                // Label positioned at mid-radius of the wedge
                 let label_r = inner_r + (radius - inner_r) * 0.58;
                 let anchor = polar_point(center, label_r, center_deg);
                 draw_spell_label(
@@ -652,7 +650,6 @@ fn draw_radial_overlay(
         }
     }
 
-    // Center deadzone circle (when layout does not have a center slot)
     if !layout.has_center_slot() {
         let dead_fill = if sample.touched && hovered_zone.is_none() {
             rgba(0.18, 0.16, 0.13, 0.92 * alpha)
@@ -668,7 +665,6 @@ fn draw_radial_overlay(
             .num_segments(36)
             .build();
 
-        // Show hovered spell full name or pad title in the center hub!
         let hovered_spell = hovered_zone
             .and_then(|z| {
                 spell_index_for_zone(
@@ -698,13 +694,11 @@ fn draw_radial_overlay(
         );
     }
 
-    // Outer tarnished-gold border ring
     draw.add_circle(center, radius, rgba(0.78, 0.65, 0.38, 0.75 * alpha))
         .thickness(2.0)
         .num_segments(64)
         .build();
 
-    // Live thumb indicator dot
     if sample.touched {
         let dot = [
             center[0] + sample.x * radius * 0.92,
@@ -725,7 +719,6 @@ fn draw_radial_overlay(
             .build();
     }
 
-    // Compact pad title caption under the wheel
     let hand_hint = match cfg.cast_hand {
         CastHand::Right => "R1",
         CastHand::Left => "L1",
@@ -760,10 +753,10 @@ fn draw_grid_overlay(
     ui: &Ui,
     side: PadSide,
     _layout: PadLayout,
-    zones: &[er_sc_protocol::PadZoneSpec],
+    zones: &[PadZoneSpec],
     cfg: &ModConfig,
     snap: &HudSnapshot,
-    sample: er_sc_protocol::PadSample,
+    sample: PadSample,
     hovered_zone: Option<usize>,
     center: [f32; 2],
     radius: f32,
@@ -799,8 +792,14 @@ fn draw_grid_overlay(
             .active_cast
             .is_some_and(|(p, si)| p == side && spell_idx == Some(si));
 
-        let p0 = [origin[0] + col as f32 * cell + 3.0, origin[1] + row as f32 * cell + 3.0];
-        let p1 = [origin[0] + (col + 1) as f32 * cell - 3.0, origin[1] + (row + 1) as f32 * cell - 3.0];
+        let p0 = [
+            origin[0] + col as f32 * cell + 3.0,
+            origin[1] + row as f32 * cell + 3.0,
+        ];
+        let p1 = [
+            origin[0] + (col + 1) as f32 * cell - 3.0,
+            origin[1] + (row + 1) as f32 * cell - 3.0,
+        ];
 
         draw.add_rect(p0, p1, slice_fill_color(spell, is_hovered, is_casting, alpha))
             .filled(true)
@@ -941,7 +940,6 @@ fn draw_annular_wedge(
     end_deg: f32,
     color: ImColor32,
 ) {
-    // Subdivide annular wedge into convex quads (imgui convex poly only supports convex shapes!).
     const STEPS: usize = 8;
     for i in 0..STEPS {
         let t0 = i as f32 / STEPS as f32;
@@ -982,7 +980,6 @@ fn draw_arc_outline(
         .build();
 }
 
-/// Converts clockwise angle from North (0° = straight up) to screen-space pixel coords.
 fn polar_point(center: [f32; 2], radius: f32, angle_deg: f32) -> [f32; 2] {
     let rad = angle_deg * (PI / 180.0);
     [center[0] + radius * rad.sin(), center[1] - radius * rad.cos()]
@@ -997,7 +994,6 @@ fn draw_centered_text(
 ) {
     let [tw, th] = ui.calc_text_size(text);
     let top_left = [pos[0] - tw * 0.5, pos[1] - th * 0.5];
-    // Subtle dark drop shadow for crisp readability over bright HDR scenes.
     draw.add_text(
         [top_left[0] + 1.0, top_left[1] + 1.0],
         rgba(0.0, 0.0, 0.0, 0.78),

@@ -9,7 +9,7 @@ name = "er_steamcontroller"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-er-sc-protocol = { path = "../protocol" }
+er-sc-core = { path = "../core" }
 serde.workspace = true
 toml.workspace = true
 
@@ -20,10 +20,16 @@ hudhook = { version = "0.9.3", features = ["imgui-tables-api"] }
 tracing.workspace = true
 tracing-appender = "0.2"
 tracing-panic = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-subscriber.workspace = true
 windows = { version = "0.61", features = [
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Devices_HumanInterfaceDevice",
     "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
     "Win32_System_LibraryLoader",
     "Win32_System_SystemServices",
+    "Win32_System_Threading",
     "Win32_UI_Input_KeyboardAndMouse",
 ] }

@@ -2,14 +2,12 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-use er_sc_protocol::{CastHand, DEFAULT_UDP_PORT, PadLayout, PadSplitOrder, StateConfig, TriggerMode};
+use er_sc_core::{CastHand, PadLayout, PadSplitOrder, StateConfig, TriggerMode};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ModConfig {
-    /// Localhost UDP port listening for packets from `er-sc-bridge`.
-    pub udp_port: u16,
     /// Which hand casts spells triggered from the touchpads. Default: Right (R1).
     pub cast_hand: CastHand,
     /// Layout for the Right touchpad (default: 8-way radial using diagonals + center deadzone).
@@ -39,7 +37,6 @@ pub struct ModConfig {
 impl Default for ModConfig {
     fn default() -> Self {
         Self {
-            udp_port: DEFAULT_UDP_PORT,
             cast_hand: CastHand::Right,
             right_pad_layout: PadLayout::Radial8,
             left_pad_layout: PadLayout::Radial4,
@@ -112,7 +109,7 @@ pub struct OverlayConfig {
     pub left_anchor_y: f32,
     /// Show FP cost pill on each spell slice.
     pub show_fp_cost: bool,
-    /// Show slot numbers and direction labels (`1 N`, `2 NE`, etc.).
+    /// Show slot numbers and direction labels (`#1`, etc.).
     pub show_slot_badges: bool,
 }
 
@@ -152,6 +149,5 @@ mod tests {
         let parsed: ModConfig = toml::from_str(&serialized).expect("serialized config should parse");
         assert_eq!(parsed.cast_hand, CastHand::Right);
         assert_eq!(parsed.right_pad_layout, PadLayout::Radial8);
-        assert_eq!(parsed.udp_port, DEFAULT_UDP_PORT);
     }
 }

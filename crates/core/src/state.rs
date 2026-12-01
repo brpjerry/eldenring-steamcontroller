@@ -1,7 +1,57 @@
-//! Stateful touchpad-to-spell-cast machine shared across tests and the mod DLL.
+//! Touchpad samples and stateful touchpad-to-spell-cast machine.
 
 use crate::layout::{PadLayout, PadSide, PadSplitOrder, TriggerMode, resolve_zone, spell_index_for_zone};
-use crate::packet::{PadSample, TouchpadPacket};
+
+/// Single touchpad contact sample in screen-space normalized coordinates.
+///
+/// - `x`: `-1.0` (left / West) to `+1.0` (right / East)
+/// - `y`: `-1.0` (top / North) to `+1.0` (bottom / South)
+/// - `pressure`: `0.0` (no force) to `~1.0+` (firm press)
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct PadSample {
+    pub touched: bool,
+    pub clicked: bool,
+    pub x: f32,
+    pub y: f32,
+    pub pressure: f32,
+}
+
+impl PadSample {
+    /// Converts raw Triton HID signed 16-bit pad coordinates (Y-up on hardware)
+    /// and unsigned 16-bit pressure into screen-space `[-1.0, 1.0]` coordinates (Y-down).
+    pub fn from_triton_raw(
+        touched: bool,
+        clicked: bool,
+        raw_x: i16,
+        raw_y: i16,
+        raw_pressure: u16,
+    ) -> Self {
+        let x = (raw_x as f32 / 32768.0).clamp(-1.0, 1.0);
+        let y = (-(raw_y as f32) / 32768.0).clamp(-1.0, 1.0);
+        let pressure = (raw_pressure as f32 / 32768.0).clamp(0.0, 2.0);
+        Self {
+            touched,
+            clicked,
+            x,
+            y,
+            pressure,
+        }
+    }
+
+    pub fn radius(&self) -> f32 {
+        (self.x * self.x + self.y * self.y).sqrt()
+    }
+}
+
+/// Complete Steam Controller touchpad state sampled in-process from HID.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct TouchpadState {
+    pub connected: bool,
+    pub left_grip_touched: bool,
+    pub right_grip_touched: bool,
+    pub left: PadSample,
+    pub right: PadSample,
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct StateConfig {
@@ -12,7 +62,6 @@ pub struct StateConfig {
     pub center_deadzone: f32,
     pub hysteresis_deg: f32,
     /// Optional pressure threshold (0.0 = disabled, use hardware click bit only).
-    /// When > 0.0, pressing harder than this also counts as a click.
     pub pressure_click_threshold: f32,
     /// Minimum number of game ticks to hold the injected cast input after triggering.
     pub min_cast_pulse_frames: u8,
@@ -41,26 +90,20 @@ pub struct PadRuntimeState {
     pub effective_clicked: bool,
     prev_touched: bool,
     prev_clicked: bool,
-    /// Prevents repeated TouchImmediate casts without releasing or moving to another zone.
     last_immediate_zone: Option<usize>,
 }
 
 /// Active cast command emitted by [`CastStateMachine::step`] on each game frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CastIntent {
-    /// Which pad triggered this cast (used by `CastHand::PerPad`).
     pub source_pad: PadSide,
-    /// Compacted spell index (`0..num_attuned_spells`).
     pub spell_index: usize,
-    /// True on the very first frame of a new cast request.
     pub is_new_press: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CastAction {
-    /// No cast input should be injected this frame.
     None,
-    /// Inject cast button for `intent` on this frame.
     Inject(CastIntent),
 }
 
@@ -69,8 +112,6 @@ pub struct CastStateMachine {
     pub left: PadRuntimeState,
     pub right: PadRuntimeState,
     active_cast: Option<ActiveCast>,
-    /// Enforces a 1-frame unpressed gap before starting a brand-new cast while another was held,
-    /// guaranteeing a clean rising edge in `CSChrActionRequestModule::new_action_presses`.
     pending_cast: Option<(PadSide, usize, bool)>,
 }
 
@@ -88,21 +129,18 @@ impl CastStateMachine {
         Self::default()
     }
 
-    /// Resets transient cast state (e.g., when menus open or controller disconnects).
     pub fn cancel_active_cast(&mut self) {
         self.active_cast = None;
         self.pending_cast = None;
     }
 
-    /// Advances the state machine by one game tick given the latest touchpad packet
-    /// and the current count of attuned spells.
     pub fn step(
         &mut self,
-        packet: &TouchpadPacket,
+        input: &TouchpadState,
         cfg: &StateConfig,
         attuned_spell_count: usize,
     ) -> CastAction {
-        if !packet.connected {
+        if !input.connected {
             self.left = PadRuntimeState::default();
             self.right = PadRuntimeState::default();
             self.cancel_active_cast();
@@ -112,7 +150,7 @@ impl CastStateMachine {
         let right_trigger = Self::update_pad(
             &mut self.right,
             PadSide::Right,
-            packet.right,
+            input.right,
             cfg.right_layout,
             cfg,
             attuned_spell_count,
@@ -120,18 +158,16 @@ impl CastStateMachine {
         let left_trigger = Self::update_pad(
             &mut self.left,
             PadSide::Left,
-            packet.left,
+            input.left,
             cfg.left_layout,
             cfg,
             attuned_spell_count,
         );
 
-        // Right pad wins tie-breaks if both somehow trigger on the exact same frame.
         let new_trigger = right_trigger.or(left_trigger);
 
         if let Some((pad, spell_index, hold_while_clicked)) = new_trigger {
             if self.active_cast.is_some() {
-                // Release for 1 frame so the game sees a clean rising edge on the next frame.
                 self.active_cast = None;
                 self.pending_cast = Some((pad, spell_index, hold_while_clicked));
                 return CastAction::None;
@@ -164,8 +200,6 @@ impl CastStateMachine {
             PadSide::Right => self.right.effective_clicked,
         };
 
-        // If the minimum pulse has already been emitted and the click was released,
-        // stop immediately on the release frame rather than injecting one extra stale frame.
         if active.emitted_first_frame
             && active.remaining_min_frames == 0
             && !(active.hold_while_clicked && pad_still_clicked)
@@ -270,8 +304,8 @@ impl CastStateMachine {
 mod tests {
     use super::*;
 
-    fn packet_right(touched: bool, clicked: bool, x: f32, y: f32) -> TouchpadPacket {
-        TouchpadPacket {
+    fn state_right(touched: bool, clicked: bool, x: f32, y: f32) -> TouchpadState {
+        TouchpadState {
             connected: true,
             right: PadSample {
                 touched,
@@ -284,6 +318,20 @@ mod tests {
         }
     }
 
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn triton_raw_flips_y_axis_to_screen_space() {
+        let top = PadSample::from_triton_raw(true, false, 0, 32767, 16384);
+        assert!(top.y < -0.99);
+        assert!(top.x.abs() < 0.001);
+        assert!((top.pressure - 0.5).abs() < 0.001);
+
+        let bottom_right = PadSample::from_triton_raw(true, true, 32767, -32768, 32768);
+        assert!(bottom_right.x > 0.99);
+        assert!(bottom_right.y > 0.99);
+        assert!(bottom_right.clicked);
+    }
+
     // Bugs caught: 1, False positives: 0
     #[test]
     fn click_mode_previews_on_touch_casts_on_click_and_holds_for_charge() {
@@ -293,15 +341,13 @@ mod tests {
             ..Default::default()
         };
 
-        // Touch North: previews slot 0, does not cast.
-        let p_hover = packet_right(true, false, 0.0, -0.8);
-        assert_eq!(sm.step(&p_hover, &cfg, 10), CastAction::None);
+        let s_hover = state_right(true, false, 0.0, -0.8);
+        assert_eq!(sm.step(&s_hover, &cfg, 10), CastAction::None);
         assert_eq!(sm.right.hovered_spell_index, Some(0));
 
-        // Click North: starts casting slot 0 and keeps holding while clicked (chargeable spells!).
-        let p_click = packet_right(true, true, 0.0, -0.8);
+        let s_click = state_right(true, true, 0.0, -0.8);
         assert_eq!(
-            sm.step(&p_click, &cfg, 10),
+            sm.step(&s_click, &cfg, 10),
             CastAction::Inject(CastIntent {
                 source_pad: PadSide::Right,
                 spell_index: 0,
@@ -310,7 +356,7 @@ mod tests {
         );
         for _ in 0..5 {
             assert_eq!(
-                sm.step(&p_click, &cfg, 10),
+                sm.step(&s_click, &cfg, 10),
                 CastAction::Inject(CastIntent {
                     source_pad: PadSide::Right,
                     spell_index: 0,
@@ -319,8 +365,7 @@ mod tests {
             );
         }
 
-        // Release click: stops injecting on the next frame since min_cast_pulse_frames elapsed.
-        assert_eq!(sm.step(&p_hover, &cfg, 10), CastAction::None);
+        assert_eq!(sm.step(&s_hover, &cfg, 10), CastAction::None);
     }
 
     // Bugs caught: 0, False positives: 0
@@ -332,23 +377,26 @@ mod tests {
             ..Default::default()
         };
 
-        let p_click = packet_right(true, true, 0.8, 0.0); // East = slot 2
-        let p_release = packet_right(false, false, 0.0, 0.0);
+        let s_click = state_right(true, true, 0.8, 0.0);
+        let s_release = state_right(false, false, 0.0, 0.0);
 
-        // Frame 1: click
         assert_eq!(
-            sm.step(&p_click, &cfg, 10),
+            sm.step(&s_click, &cfg, 10),
             CastAction::Inject(CastIntent {
                 source_pad: PadSide::Right,
                 spell_index: 2,
                 is_new_press: true,
             })
         );
-        // Frame 2 & 3: released immediately, still holds cast for pulse guarantee
-        assert!(matches!(sm.step(&p_release, &cfg, 10), CastAction::Inject(i) if i.spell_index == 2 && !i.is_new_press));
-        assert!(matches!(sm.step(&p_release, &cfg, 10), CastAction::Inject(i) if i.spell_index == 2 && !i.is_new_press));
-        // Frame 4: pulse finished
-        assert_eq!(sm.step(&p_release, &cfg, 10), CastAction::None);
+        assert!(matches!(
+            sm.step(&s_release, &cfg, 10),
+            CastAction::Inject(i) if i.spell_index == 2 && !i.is_new_press
+        ));
+        assert!(matches!(
+            sm.step(&s_release, &cfg, 10),
+            CastAction::Inject(i) if i.spell_index == 2 && !i.is_new_press
+        ));
+        assert_eq!(sm.step(&s_release, &cfg, 10), CastAction::None);
     }
 
     // Bugs caught: 0, False positives: 0
@@ -361,24 +409,39 @@ mod tests {
             ..Default::default()
         };
 
-        // Slide to SE (zone 3) then release -> casts spell 3.
-        assert_eq!(sm.step(&packet_right(true, false, 0.6, 0.6), &cfg, 10), CastAction::None);
         assert_eq!(
-            sm.step(&packet_right(false, false, 0.0, 0.0), &cfg, 10),
+            sm.step(&state_right(true, false, 0.6, 0.6), &cfg, 10),
+            CastAction::None
+        );
+        assert_eq!(
+            sm.step(&state_right(false, false, 0.0, 0.0), &cfg, 10),
             CastAction::Inject(CastIntent {
                 source_pad: PadSide::Right,
                 spell_index: 3,
                 is_new_press: true,
             })
         );
-        // Drain second pulse frame.
-        assert!(matches!(sm.step(&packet_right(false, false, 0.0, 0.0), &cfg, 10), CastAction::Inject(_)));
-        assert_eq!(sm.step(&packet_right(false, false, 0.0, 0.0), &cfg, 10), CastAction::None);
+        assert!(matches!(
+            sm.step(&state_right(false, false, 0.0, 0.0), &cfg, 10),
+            CastAction::Inject(_)
+        ));
+        assert_eq!(
+            sm.step(&state_right(false, false, 0.0, 0.0), &cfg, 10),
+            CastAction::None
+        );
 
-        // Slide to SE, return to center deadzone, then release -> canceled!
-        assert_eq!(sm.step(&packet_right(true, false, 0.6, 0.6), &cfg, 10), CastAction::None);
-        assert_eq!(sm.step(&packet_right(true, false, 0.0, 0.0), &cfg, 10), CastAction::None);
-        assert_eq!(sm.step(&packet_right(false, false, 0.0, 0.0), &cfg, 10), CastAction::None);
+        assert_eq!(
+            sm.step(&state_right(true, false, 0.6, 0.6), &cfg, 10),
+            CastAction::None
+        );
+        assert_eq!(
+            sm.step(&state_right(true, false, 0.0, 0.0), &cfg, 10),
+            CastAction::None
+        );
+        assert_eq!(
+            sm.step(&state_right(false, false, 0.0, 0.0), &cfg, 10),
+            CastAction::None
+        );
     }
 
     // Bugs caught: 0, False positives: 0
@@ -391,19 +454,20 @@ mod tests {
             ..Default::default()
         };
 
-        // Touch North -> casts slot 0
         assert_eq!(
-            sm.step(&packet_right(true, false, 0.0, -0.8), &cfg, 10),
+            sm.step(&state_right(true, false, 0.0, -0.8), &cfg, 10),
             CastAction::Inject(CastIntent {
                 source_pad: PadSide::Right,
                 spell_index: 0,
                 is_new_press: true,
             })
         );
-        // Immediately slide to East -> 1 frame release gap, then casts slot 2 with is_new_press = true
-        assert_eq!(sm.step(&packet_right(true, false, 0.8, 0.0), &cfg, 10), CastAction::None);
         assert_eq!(
-            sm.step(&packet_right(true, false, 0.8, 0.0), &cfg, 10),
+            sm.step(&state_right(true, false, 0.8, 0.0), &cfg, 10),
+            CastAction::None
+        );
+        assert_eq!(
+            sm.step(&state_right(true, false, 0.8, 0.0), &cfg, 10),
             CastAction::Inject(CastIntent {
                 source_pad: PadSide::Right,
                 spell_index: 2,

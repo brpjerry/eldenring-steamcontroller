@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::packet::PadSample;
+use crate::state::PadSample;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PadSide {
@@ -168,7 +168,7 @@ impl PadSplitOrder {
 pub enum ZoneGeometry {
     /// Center circle with normalized radius `0..=deadzone`.
     Center,
-    /// Angular wedge centered at `center_deg` (0° = North, clockwise) spanning `span_deg`.
+    /// Angular wedge centered at `center_deg` (0 deg = North, clockwise) spanning `span_deg`.
     Wedge { center_deg: f32, span_deg: f32 },
     /// Cell `(col, row)` in a 3x3 grid (`0..3`, left-to-right, top-to-bottom).
     GridCell { col: usize, row: usize },
@@ -337,7 +337,6 @@ pub fn resolve_zone(
     let deadzone = center_deadzone.clamp(0.05, 0.75);
     let radial_hyst = 0.03;
 
-    // Determine whether thumb is in the center region (with radial hysteresis).
     let prev_is_center = layout.has_center_slot() && previous_zone == Some(0);
     let in_center = if prev_is_center {
         radius < deadzone + radial_hyst
@@ -360,7 +359,6 @@ pub fn resolve_zone(
     // Screen-space clockwise angle from North (0, -1).
     let angle_deg = sample.x.atan2(-sample.y).to_degrees().rem_euclid(360.0);
 
-    // Apply angular hysteresis if the previous zone was a wedge on this same layout.
     if let Some(prev) = previous_zone
         && prev >= offset
         && prev < offset + wedges
@@ -436,11 +434,8 @@ pub fn spell_index_for_zone(
 /// A single non-empty attuned spell entry compacted from `EquipMagicData.entries[14]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SpellSlotRef {
-    /// 0-based compacted index across currently attuned spells.
     pub compact_index: usize,
-    /// True slot index (`0..14`) inside `EquipMagicData.entries` to write into `selected_slot`.
     pub raw_slot_index: usize,
-    /// `MAGIC_PARAM_ST` row ID.
     pub param_id: i32,
 }
 
@@ -477,50 +472,93 @@ mod tests {
     // Bugs caught: 0, False positives: 0
     #[test]
     fn radial8_resolves_cardinals_diagonals_and_center_deadzone() {
-        // Center falls inside deadzone -> None
-        assert_eq!(resolve_zone(PadLayout::Radial8, touch(0.0, 0.0), 0.25, 5.0, None), None);
-        assert_eq!(resolve_zone(PadLayout::Radial8, touch(0.1, -0.1), 0.25, 5.0, None), None);
+        assert_eq!(
+            resolve_zone(PadLayout::Radial8, touch(0.0, 0.0), 0.25, 5.0, None),
+            None
+        );
+        assert_eq!(
+            resolve_zone(PadLayout::Radial8, touch(0.1, -0.1), 0.25, 5.0, None),
+            None
+        );
 
-        // 8 directions clockwise starting at North (0, -1)
-        assert_eq!(resolve_zone(PadLayout::Radial8, touch(0.0, -0.8), 0.25, 5.0, None), Some(0)); // N
-        assert_eq!(resolve_zone(PadLayout::Radial8, touch(0.6, -0.6), 0.25, 5.0, None), Some(1)); // NE
-        assert_eq!(resolve_zone(PadLayout::Radial8, touch(0.8, 0.0), 0.25, 5.0, None), Some(2)); // E
-        assert_eq!(resolve_zone(PadLayout::Radial8, touch(0.6, 0.6), 0.25, 5.0, None), Some(3)); // SE
-        assert_eq!(resolve_zone(PadLayout::Radial8, touch(0.0, 0.8), 0.25, 5.0, None), Some(4)); // S
-        assert_eq!(resolve_zone(PadLayout::Radial8, touch(-0.6, 0.6), 0.25, 5.0, None), Some(5)); // SW
-        assert_eq!(resolve_zone(PadLayout::Radial8, touch(-0.8, 0.0), 0.25, 5.0, None), Some(6)); // W
-        assert_eq!(resolve_zone(PadLayout::Radial8, touch(-0.6, -0.6), 0.25, 5.0, None), Some(7)); // NW
+        assert_eq!(
+            resolve_zone(PadLayout::Radial8, touch(0.0, -0.8), 0.25, 5.0, None),
+            Some(0)
+        );
+        assert_eq!(
+            resolve_zone(PadLayout::Radial8, touch(0.6, -0.6), 0.25, 5.0, None),
+            Some(1)
+        );
+        assert_eq!(
+            resolve_zone(PadLayout::Radial8, touch(0.8, 0.0), 0.25, 5.0, None),
+            Some(2)
+        );
+        assert_eq!(
+            resolve_zone(PadLayout::Radial8, touch(0.6, 0.6), 0.25, 5.0, None),
+            Some(3)
+        );
+        assert_eq!(
+            resolve_zone(PadLayout::Radial8, touch(0.0, 0.8), 0.25, 5.0, None),
+            Some(4)
+        );
+        assert_eq!(
+            resolve_zone(PadLayout::Radial8, touch(-0.6, 0.6), 0.25, 5.0, None),
+            Some(5)
+        );
+        assert_eq!(
+            resolve_zone(PadLayout::Radial8, touch(-0.8, 0.0), 0.25, 5.0, None),
+            Some(6)
+        );
+        assert_eq!(
+            resolve_zone(PadLayout::Radial8, touch(-0.6, -0.6), 0.25, 5.0, None),
+            Some(7)
+        );
     }
 
     // Bugs caught: 0, False positives: 0
     #[test]
     fn radial8_with_center_maps_center_to_zero_and_shifts_wedges() {
         assert_eq!(
-            resolve_zone(PadLayout::Radial8WithCenter, touch(0.0, 0.0), 0.25, 5.0, None),
+            resolve_zone(
+                PadLayout::Radial8WithCenter,
+                touch(0.0, 0.0),
+                0.25,
+                5.0,
+                None
+            ),
             Some(0)
         );
         assert_eq!(
-            resolve_zone(PadLayout::Radial8WithCenter, touch(0.0, -0.8), 0.25, 5.0, None),
-            Some(1) // N
+            resolve_zone(
+                PadLayout::Radial8WithCenter,
+                touch(0.0, -0.8),
+                0.25,
+                5.0,
+                None
+            ),
+            Some(1)
         );
         assert_eq!(
-            resolve_zone(PadLayout::Radial8WithCenter, touch(-0.6, -0.6), 0.25, 5.0, None),
-            Some(8) // NW
+            resolve_zone(
+                PadLayout::Radial8WithCenter,
+                touch(-0.6, -0.6),
+                0.25,
+                5.0,
+                None
+            ),
+            Some(8)
         );
     }
 
     // Bugs caught: 0, False positives: 0
     #[test]
     fn hysteresis_prevents_flicker_near_diagonal_boundary() {
-        // Boundary between N (0°) and NE (45°) is 22.5°.
-        // Angle 25° (slightly past 22.5°) should stay in N (0) when previous_zone was N and hysteresis is 6°.
         let angle_rad = 25.0_f32.to_radians();
         let sample = touch(angle_rad.sin() * 0.8, -angle_rad.cos() * 0.8);
         assert_eq!(
             resolve_zone(PadLayout::Radial8, sample, 0.25, 6.0, Some(0)),
             Some(0)
         );
-        // Without prior zone, 25° cleanly lands in NE (1).
         assert_eq!(
             resolve_zone(PadLayout::Radial8, sample, 0.25, 6.0, None),
             Some(1)
@@ -530,21 +568,47 @@ mod tests {
     // Bugs caught: 0, False positives: 0
     #[test]
     fn grid3x3_maps_all_nine_cells_in_reading_order() {
-        assert_eq!(resolve_zone(PadLayout::Grid3x3, touch(-0.8, -0.8), 0.2, 4.0, None), Some(0));
-        assert_eq!(resolve_zone(PadLayout::Grid3x3, touch(0.0, -0.8), 0.2, 4.0, None), Some(1));
-        assert_eq!(resolve_zone(PadLayout::Grid3x3, touch(0.8, -0.8), 0.2, 4.0, None), Some(2));
-        assert_eq!(resolve_zone(PadLayout::Grid3x3, touch(-0.8, 0.0), 0.2, 4.0, None), Some(3));
-        assert_eq!(resolve_zone(PadLayout::Grid3x3, touch(0.0, 0.0), 0.2, 4.0, None), Some(4));
-        assert_eq!(resolve_zone(PadLayout::Grid3x3, touch(0.8, 0.0), 0.2, 4.0, None), Some(5));
-        assert_eq!(resolve_zone(PadLayout::Grid3x3, touch(-0.8, 0.8), 0.2, 4.0, None), Some(6));
-        assert_eq!(resolve_zone(PadLayout::Grid3x3, touch(0.0, 0.8), 0.2, 4.0, None), Some(7));
-        assert_eq!(resolve_zone(PadLayout::Grid3x3, touch(0.8, 0.8), 0.2, 4.0, None), Some(8));
+        assert_eq!(
+            resolve_zone(PadLayout::Grid3x3, touch(-0.8, -0.8), 0.2, 4.0, None),
+            Some(0)
+        );
+        assert_eq!(
+            resolve_zone(PadLayout::Grid3x3, touch(0.0, -0.8), 0.2, 4.0, None),
+            Some(1)
+        );
+        assert_eq!(
+            resolve_zone(PadLayout::Grid3x3, touch(0.8, -0.8), 0.2, 4.0, None),
+            Some(2)
+        );
+        assert_eq!(
+            resolve_zone(PadLayout::Grid3x3, touch(-0.8, 0.0), 0.2, 4.0, None),
+            Some(3)
+        );
+        assert_eq!(
+            resolve_zone(PadLayout::Grid3x3, touch(0.0, 0.0), 0.2, 4.0, None),
+            Some(4)
+        );
+        assert_eq!(
+            resolve_zone(PadLayout::Grid3x3, touch(0.8, 0.0), 0.2, 4.0, None),
+            Some(5)
+        );
+        assert_eq!(
+            resolve_zone(PadLayout::Grid3x3, touch(-0.8, 0.8), 0.2, 4.0, None),
+            Some(6)
+        );
+        assert_eq!(
+            resolve_zone(PadLayout::Grid3x3, touch(0.0, 0.8), 0.2, 4.0, None),
+            Some(7)
+        );
+        assert_eq!(
+            resolve_zone(PadLayout::Grid3x3, touch(0.8, 0.8), 0.2, 4.0, None),
+            Some(8)
+        );
     }
 
     // Bugs caught: 0, False positives: 0
     #[test]
     fn split_order_assigns_right_pad_first_and_overflows_to_left() {
-        // Default: 8 zones on right pad (0..8), 4 zones on left pad (8..12).
         assert_eq!(
             spell_index_for_zone(
                 PadSide::Right,
@@ -600,14 +664,40 @@ mod tests {
     // Bugs caught: 0, False positives: 0
     #[test]
     fn compact_attuned_spells_skips_multislot_continuation_holes() {
-        // Suppose slot 0 is a 1-slot spell, slot 1 is a 2-slot spell (leaving slot 2 = -1),
-        // slot 3 is a 3-slot spell (leaving slots 4,5 = -1), slot 6 is a 1-slot spell.
         let raw = [4000, 4361, -1, 4200, -1, -1, 6700, -1, -1, -1, -1, -1, -1, -1];
         let compacted = compact_attuned_spells(&raw);
         assert_eq!(compacted.len(), 4);
-        assert_eq!(compacted[0], SpellSlotRef { compact_index: 0, raw_slot_index: 0, param_id: 4000 });
-        assert_eq!(compacted[1], SpellSlotRef { compact_index: 1, raw_slot_index: 1, param_id: 4361 });
-        assert_eq!(compacted[2], SpellSlotRef { compact_index: 2, raw_slot_index: 3, param_id: 4200 });
-        assert_eq!(compacted[3], SpellSlotRef { compact_index: 3, raw_slot_index: 6, param_id: 6700 });
+        assert_eq!(
+            compacted[0],
+            SpellSlotRef {
+                compact_index: 0,
+                raw_slot_index: 0,
+                param_id: 4000
+            }
+        );
+        assert_eq!(
+            compacted[1],
+            SpellSlotRef {
+                compact_index: 1,
+                raw_slot_index: 1,
+                param_id: 4361
+            }
+        );
+        assert_eq!(
+            compacted[2],
+            SpellSlotRef {
+                compact_index: 2,
+                raw_slot_index: 3,
+                param_id: 4200
+            }
+        );
+        assert_eq!(
+            compacted[3],
+            SpellSlotRef {
+                compact_index: 3,
+                raw_slot_index: 6,
+                param_id: 6700
+            }
+        );
     }
 }

@@ -1,13 +1,11 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/protocol",
-    "crates/bridge",
+    "crates/core",
     "crates/mod-dll",
 ]
 default-members = [
-    "crates/protocol",
-    "crates/bridge",
+    "crates/core",
 ]
 
 [workspace.package]

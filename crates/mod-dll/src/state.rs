@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use er_sc_protocol::{PadSample, PadSide, TouchpadPacket};
+use er_sc_core::{PadSample, PadSide, TouchpadState};
 
 use crate::config::ModConfig;
 use crate::spells::AttunedSpellInfo;
@@ -21,7 +21,11 @@ pub struct DiagnosticsInfo {
     pub attack_vidx: Option<i32>,
     pub guard_vidx: Option<i32>,
     pub last_cast_summary: String,
-    pub bridge_packets_rx: u64,
+    pub hid_backend: String,
+    pub hid_open_devices: usize,
+    pub hid_reports_rx: u64,
+    pub hid_last_report_id: Option<u8>,
+    pub hid_last_error: Option<String>,
 }
 
 /// Read-only snapshot published each game tick for the DX12 ImGui overlay thread.
@@ -30,7 +34,7 @@ pub struct DiagnosticsInfo {
 #[derive(Debug, Clone, Default)]
 pub struct HudSnapshot {
     pub in_game: bool,
-    pub bridge_alive: bool,
+    pub hid_attached: bool,
     pub controller_connected: bool,
     pub current_fp: u32,
     pub max_fp: u32,
@@ -55,19 +59,37 @@ pub struct HudSnapshot {
     pub diag: DiagnosticsInfo,
 }
 
-/// Latest raw packet received from the UDP listener thread.
-#[derive(Debug, Clone, Default)]
-pub struct LatestUdpPacket {
-    pub packet: TouchpadPacket,
-    pub received_at: Option<Instant>,
-    pub total_packets: u64,
+/// Live in-process HID reader state updated by the background HID reader threads.
+#[derive(Debug, Clone)]
+pub struct LiveHidState {
+    pub backend: String,
+    pub open_device_count: usize,
+    pub state: TouchpadState,
+    pub last_report_at: Option<Instant>,
+    pub total_reports: u64,
+    pub last_report_id: Option<u8>,
+    pub last_error: Option<String>,
 }
 
-/// Shared state coordinated across the UDP thread, game tick thread, and ImGui render thread.
+impl Default for LiveHidState {
+    fn default() -> Self {
+        Self {
+            backend: "Scanning...".to_string(),
+            open_device_count: 0,
+            state: TouchpadState::default(),
+            last_report_at: None,
+            total_reports: 0,
+            last_report_id: None,
+            last_error: None,
+        }
+    }
+}
+
+/// Shared state coordinated across the HID threads, game tick thread, and ImGui render thread.
 pub struct SharedState {
     pub config_path: PathBuf,
     pub config: Mutex<ModConfig>,
-    pub udp: Mutex<LatestUdpPacket>,
+    pub hid: Mutex<LiveHidState>,
     pub hud: Mutex<HudSnapshot>,
     /// True while the user has the interactive F9 settings window open.
     pub settings_open: Mutex<bool>,
@@ -80,7 +102,7 @@ impl SharedState {
         Arc::new(Self {
             config_path,
             config: Mutex::new(config),
-            udp: Mutex::new(LatestUdpPacket::default()),
+            hid: Mutex::new(LiveHidState::default()),
             hud: Mutex::new(HudSnapshot::default()),
             settings_open: Mutex::new(false),
             manual_test_cast: Mutex::new(None),
