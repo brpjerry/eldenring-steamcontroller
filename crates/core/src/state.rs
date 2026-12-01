@@ -164,7 +164,8 @@ impl CastStateMachine {
             attuned_spell_count,
         );
 
-        let new_trigger = right_trigger.or(left_trigger);
+        let pending = self.pending_cast.take();
+        let new_trigger = right_trigger.or(left_trigger).or(pending);
 
         if let Some((pad, spell_index, hold_while_clicked)) = new_trigger {
             if self.active_cast.is_some() {
@@ -172,16 +173,6 @@ impl CastStateMachine {
                 self.pending_cast = Some((pad, spell_index, hold_while_clicked));
                 return CastAction::None;
             }
-            self.active_cast = Some(ActiveCast {
-                source_pad: pad,
-                spell_index,
-                remaining_min_frames: cfg.min_cast_pulse_frames.max(1),
-                hold_while_clicked,
-                emitted_first_frame: false,
-            });
-        } else if self.active_cast.is_none()
-            && let Some((pad, spell_index, hold_while_clicked)) = self.pending_cast.take()
-        {
             self.active_cast = Some(ActiveCast {
                 source_pad: pad,
                 spell_index,
@@ -218,12 +209,7 @@ impl CastStateMachine {
         };
 
         active.remaining_min_frames = active.remaining_min_frames.saturating_sub(1);
-
-        if active.remaining_min_frames > 0 || (active.hold_while_clicked && pad_still_clicked) {
-            self.active_cast = Some(active);
-        } else {
-            self.active_cast = None;
-        }
+        self.active_cast = Some(active);
 
         CastAction::Inject(intent)
     }
@@ -473,6 +459,75 @@ mod tests {
                 spell_index: 2,
                 is_new_press: true,
             })
+        );
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn rapid_three_zone_sweep_does_not_replay_superseded_pending_spell() {
+        let mut sm = CastStateMachine::new();
+        let cfg = StateConfig {
+            trigger_mode: TriggerMode::TouchImmediate,
+            min_cast_pulse_frames: 1,
+            ..Default::default()
+        };
+
+        // Zone 0 (North) starts immediately.
+        assert_eq!(
+            sm.step(&state_right(true, false, 0.0, -0.8), &cfg, 10),
+            CastAction::Inject(CastIntent {
+                source_pad: PadSide::Right,
+                spell_index: 0,
+                is_new_press: true,
+            })
+        );
+        // Zone 2 (East) arrives right after final pulse frame -> 1-frame release gap, queues 2.
+        assert_eq!(
+            sm.step(&state_right(true, false, 0.8, 0.0), &cfg, 10),
+            CastAction::None
+        );
+        // Zone 4 (South) arrives on next frame -> supersedes pending 2 and starts 4.
+        assert_eq!(
+            sm.step(&state_right(true, false, 0.0, 0.8), &cfg, 10),
+            CastAction::Inject(CastIntent {
+                source_pad: PadSide::Right,
+                spell_index: 4,
+                is_new_press: true,
+            })
+        );
+        // Subsequent idle frames must NOT replay spell 2.
+        assert_eq!(
+            sm.step(&state_right(true, false, 0.0, 0.8), &cfg, 10),
+            CastAction::None
+        );
+        assert_eq!(
+            sm.step(&state_right(false, false, 0.0, 0.0), &cfg, 10),
+            CastAction::None
+        );
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn suppressed_touch_release_does_not_cast_on_first_enabled_frame() {
+        let mut sm = CastStateMachine::new();
+        let cfg = StateConfig {
+            trigger_mode: TriggerMode::TouchRelease,
+            min_cast_pulse_frames: 2,
+            ..Default::default()
+        };
+
+        // Touch while suppressed (0 castable spells).
+        assert_eq!(
+            sm.step(&state_right(true, false, 0.0, -0.8), &cfg, 0),
+            CastAction::None
+        );
+        assert_eq!(sm.right.hovered_zone, Some(0));
+        assert_eq!(sm.right.hovered_spell_index, None);
+
+        // Lift on the very first frame after resuming casting -> must not cast.
+        assert_eq!(
+            sm.step(&state_right(false, false, 0.0, 0.0), &cfg, 10),
+            CastAction::None
         );
     }
 }

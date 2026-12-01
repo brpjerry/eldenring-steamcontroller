@@ -67,7 +67,7 @@ impl TriggerMode {
     pub fn label(self) -> &'static str {
         match self {
             TriggerMode::Click => "Click to Cast (Hold to Charge)",
-            TriggerMode::TouchRelease => "Release to Cast (Center Cancels)",
+            TriggerMode::TouchRelease => "Release to Cast (Deadzone Cancels)",
             TriggerMode::TouchImmediate => "Touch Immediate",
         }
     }
@@ -420,13 +420,13 @@ pub fn spell_index_for_zone(
             (zone_index < right_count).then_some(zone_index)
         }
         (PadSplitOrder::RightFirst, PadSide::Left) => {
-            (zone_index < left_count).then_some(right_count + zone_index)
+            (zone_index < left_count).then(|| right_count + zone_index)
         }
         (PadSplitOrder::LeftFirst, PadSide::Left) => {
             (zone_index < left_count).then_some(zone_index)
         }
         (PadSplitOrder::LeftFirst, PadSide::Right) => {
-            (zone_index < right_count).then_some(left_count + zone_index)
+            (zone_index < right_count).then(|| left_count + zone_index)
         }
     }
 }

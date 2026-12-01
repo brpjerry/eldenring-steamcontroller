@@ -20,7 +20,7 @@ Everything runs inside a single Windows DLL (`er_steamcontroller.dll`):
 - **Cast Hand:** Right Hand (`R1`), configurable live via `F9` or `er-steamcontroller.toml` (`Right`, `Left`, `Auto` catalyst detection, or `PerPad`).
 - **Right Touchpad:** `Radial8` — 8 wedges including diagonals (`N, NE, E, SE, S, SW, W, NW`) with a center deadzone (fits 8 spells on the right pad alone; `Radial8WithCenter` and `Grid3x3` fit 9).
 - **Left Touchpad:** `Radial4` — overflow slots 9–12 (`N, E, S, W`).
-- **Trigger Mode:** `Click` — touch to preview spells on the overlay, click the touchpad to cast immediately (and hold to charge). Also supports `TouchRelease` (center cancels) and `TouchImmediate`.
+- **Trigger Mode:** `Click` — touch to preview spells on the overlay, click the touchpad to cast immediately (and hold to charge). `TouchRelease` casts on lift (on `Radial4` and `Radial8`, move to the center deadzone before lifting to cancel). `TouchImmediate` casts on entering an occupied zone.
 - **Multi-Slot Spells:** Automatically compacted so 2-slot / 3-slot spells never leave empty holes on your touchpads.
 
 ## Building

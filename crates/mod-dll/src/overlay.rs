@@ -12,6 +12,7 @@ use hudhook::ImguiRenderLoop;
 use hudhook::imgui::{Condition, Context, DrawListMut, ImColor32, TreeNodeFlags, Ui};
 use tracing::{info, warn};
 use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
 use crate::config::ModConfig;
 use crate::spells::{AttunedSpellInfo, SpellSchool};
@@ -35,7 +36,13 @@ impl SpellWheelOverlay {
     fn poll_settings_hotkey(&mut self, vk: i32) {
         let down = unsafe { GetAsyncKeyState(vk) } < 0;
         if down && !self.prev_toggle_down {
-            if let Ok(mut open) = self.shared.settings_open.lock() {
+            let mut foreground_pid = 0u32;
+            unsafe {
+                GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut foreground_pid));
+            }
+            if foreground_pid == std::process::id()
+                && let Ok(mut open) = self.shared.settings_open.lock()
+            {
                 *open = !*open;
                 info!(settings_open = *open, "Toggled Steam Controller spell settings UI");
             }
@@ -112,7 +119,7 @@ impl SpellWheelOverlay {
         let radius = cfg.overlay.wheel_radius_px * scale;
         let fade_dur = Duration::from_millis(cfg.overlay.fade_out_ms.max(1) as u64);
 
-        let draw_list = ui.get_foreground_draw_list();
+        let draw_list = ui.get_background_draw_list();
 
         if cfg.right_pad_layout != PadLayout::Disabled {
             let alpha = compute_pad_alpha(
@@ -177,7 +184,7 @@ impl SpellWheelOverlay {
         settings_open: &mut bool,
         dirty: &mut bool,
     ) {
-        ui.window("Steam Controller Spells (F9)")
+        ui.window("Steam Controller Spells")
             .opened(settings_open)
             .size([440.0, 580.0], Condition::FirstUseEver)
             .position([40.0, 40.0], Condition::FirstUseEver)
@@ -547,7 +554,7 @@ fn draw_radial_overlay(
     radius: f32,
     alpha: f32,
 ) {
-    let inner_r = radius * cfg.center_deadzone.clamp(0.18, 0.45);
+    let inner_r = radius * cfg.center_deadzone.clamp(0.05, 0.75);
 
     draw.add_circle(center, radius + 6.0, rgba(0.06, 0.055, 0.05, 0.80 * alpha))
         .filled(true)
@@ -704,9 +711,10 @@ fn draw_radial_overlay(
             PadSide::Left => snap.left_effective_clicked,
             PadSide::Right => snap.right_effective_clicked,
         };
+        let cursor_scale = radius / sample.radius().max(1.0);
         let dot = [
-            center[0] + sample.x * radius * 0.92,
-            center[1] + sample.y * radius * 0.92,
+            center[0] + sample.x * cursor_scale,
+            center[1] + sample.y * cursor_scale,
         ];
         let dot_col = if effective_clicked {
             rgba(1.0, 0.90, 0.45, 1.0 * alpha)
@@ -838,8 +846,8 @@ fn draw_grid_overlay(
 
     if sample.touched {
         let dot = [
-            center[0] + sample.x * (side_len * 0.47),
-            center[1] + sample.y * (side_len * 0.47),
+            center[0] + sample.x * (side_len * 0.5),
+            center[1] + sample.y * (side_len * 0.5),
         ];
         draw.add_circle(dot, 5.5, rgba(1.0, 0.92, 0.55, 0.95 * alpha))
             .filled(true)

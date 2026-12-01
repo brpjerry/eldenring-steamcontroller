@@ -53,21 +53,29 @@ mod entrypoint {
                 .unwrap_or_else(|| PathBuf::from("."));
 
             std::panic::set_hook(Box::new(panic_hook));
-            let appender = tracing_appender::rolling::never(&dll_dir, "er-steamcontroller.log");
-            let _ = tracing_subscriber::fmt()
-                .with_writer(appender)
-                .with_ansi(false)
-                .try_init();
+            let logger = tracing_subscriber::fmt().with_ansi(false);
+            match tracing_appender::rolling::RollingFileAppender::builder()
+                .rotation(tracing_appender::rolling::Rotation::NEVER)
+                .filename_prefix("er-steamcontroller.log")
+                .build(&dll_dir)
+            {
+                Ok(appender) => {
+                    let _ = logger.with_writer(appender).try_init();
+                }
+                Err(e) => {
+                    let _ = logger.try_init();
+                    error!(dir = %dll_dir.display(), "Could not open mod log file: {e}");
+                }
+            }
 
             info!(dir = %dll_dir.display(), "er_steamcontroller.dll attached");
 
             let config_path = dll_dir.join("er-steamcontroller.toml");
-            let config = ModConfig::load_or_create(&config_path);
+            let config = ModConfig::load_or_create(&config_path).unwrap_or_else(|e| {
+                error!(path = %config_path.display(), "Using default settings: {e}");
+                ModConfig::default()
+            });
             let shared = SharedState::new(config_path, config);
-
-            // Start the in-process read-only HID reader immediately (works on native
-            // Windows via SetupAPI/HidD and under Proton via Z:\dev\hidraw*).
-            spawn_hid_reader(shared.clone());
 
             // Wait for Elden Ring's core engine singletons and task scheduler.
             if let Err(e) = wait_for_system_init(&Program::current(), Duration::from_secs(60)) {
@@ -82,6 +90,8 @@ mod entrypoint {
                 }
             };
 
+            // Start the in-process read-only HID reader once the game scheduler is live.
+            spawn_hid_reader(shared.clone());
             register_game_task(cs_task, shared.clone());
 
             // Attach DX12 ImGui overlay via hudhook.
@@ -102,7 +112,7 @@ mod entrypoint {
     }
 
     fn resolve_dll_dir(hmodule: HMODULE) -> Option<PathBuf> {
-        let mut buf = [0u16; 1024];
+        let mut buf = vec![0u16; 32_768];
         let len = unsafe { GetModuleFileNameW(Some(hmodule), &mut buf) } as usize;
         if len == 0 || len >= buf.len() {
             return None;

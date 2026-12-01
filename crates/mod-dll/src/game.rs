@@ -121,20 +121,22 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         .is_some_and(|w| w.main_player.is_some());
 
     if !in_game {
+        let _ = local.sm.step(&input, &cfg.to_state_config(), 0);
         local.sm.cancel_active_cast();
+        local.last_left_touch = None;
+        local.last_right_touch = None;
         local.manual_pulse_remaining = 0;
         local.manual_pulse_spell = None;
         local.manual_pulse_first = false;
+        if let Ok(mut manual) = shared.manual_test_cast.lock() {
+            *manual = None;
+        }
         if let Ok(mut hud) = shared.hud.lock() {
-            hud.in_game = false;
+            *hud = Default::default();
             hud.hid_attached = hid_attached;
             hud.controller_connected = input.connected;
             hud.left_sample = input.left;
             hud.right_sample = input.right;
-            hud.left_effective_clicked = false;
-            hud.right_effective_clicked = false;
-            hud.active_cast = None;
-            hud.diag.in_game = false;
             hud.diag.hid_backend = hid_backend;
             hud.diag.hid_open_devices = hid_open_devices;
             hud.diag.hid_reports_rx = hid_reports_rx;
@@ -228,7 +230,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         local.sm.step(&input, &state_cfg, attuned_spells.len())
     } else {
         local.sm.cancel_active_cast();
-        let _ = local.sm.step(&input, &state_cfg, attuned_spells.len());
+        let _ = local.sm.step(&input, &state_cfg, 0);
         local.sm.cancel_active_cast();
         CastAction::None
     };
@@ -254,8 +256,6 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
     if let Some((source_pad, compact_idx, is_new_press)) = effective_cast
         && let Some(spell) = attuned_spells.get(compact_idx)
     {
-        equip_magic.selected_slot = spell.raw_slot_index as i32;
-
         let input_key = resolve_cast_key(
             cfg.cast_hand,
             source_pad,
@@ -270,6 +270,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
             && let Some(in_game_pad) = pm.get_in_game_pad_mut()
             && inject_digital_key(in_game_pad, input_key)
         {
+            equip_magic.selected_slot = spell.raw_slot_index as i32;
             active_cast_for_hud = Some((source_pad, compact_idx));
             if is_new_press {
                 let hand_str = if input_key == UserInputKey::Attack {

@@ -31,6 +31,7 @@ pub struct ModConfig {
     /// Overlay appearance and placement settings.
     pub overlay: OverlayConfig,
     /// Optional custom spell names keyed by `MAGIC_PARAM_ST` ID (for overhaul mods).
+    #[serde(with = "i32_key_map")]
     pub custom_spell_names: BTreeMap<i32, String>,
 }
 
@@ -67,16 +68,16 @@ impl ModConfig {
         }
     }
 
-    pub fn load_or_create(path: &Path) -> Self {
-        if let Ok(contents) = fs::read_to_string(path)
-            && let Ok(parsed) = toml::from_str::<ModConfig>(&contents)
-        {
-            return parsed;
+    pub fn load_or_create(path: &Path) -> Result<Self, String> {
+        match fs::read_to_string(path) {
+            Ok(contents) => toml::from_str(&contents).map_err(|e| e.to_string()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let cfg = Self::default();
+                cfg.save(path)?;
+                Ok(cfg)
+            }
+            Err(e) => Err(e.to_string()),
         }
-
-        let cfg = Self::default();
-        let _ = cfg.save(path);
-        cfg
     }
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
@@ -131,6 +132,34 @@ impl Default for OverlayConfig {
     }
 }
 
+mod i32_key_map {
+    use std::collections::BTreeMap;
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
+
+    pub fn serialize<S: Serializer>(
+        map: &BTreeMap<i32, String>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let string_map: BTreeMap<String, &str> =
+            map.iter().map(|(k, v)| (k.to_string(), v.as_str())).collect();
+        string_map.serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<BTreeMap<i32, String>, D::Error> {
+        let raw = BTreeMap::<String, String>::deserialize(deserializer)?;
+        raw.into_iter()
+            .map(|(k, v)| {
+                k.parse::<i32>()
+                    .map(|id| (id, v))
+                    .map_err(|e| de::Error::custom(format!("invalid spell ID '{k}': {e}")))
+            })
+            .collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -138,16 +167,39 @@ mod tests {
     // Bugs caught: 0, False positives: 0
     #[test]
     fn default_config_matches_right_hand_and_diagonal_right_pad_design() {
-        let cfg = ModConfig::default();
+        let mut cfg = ModConfig::default();
         assert_eq!(cfg.cast_hand, CastHand::Right);
         assert_eq!(cfg.right_pad_layout, PadLayout::Radial8);
         assert_eq!(cfg.left_pad_layout, PadLayout::Radial4);
         assert_eq!(cfg.split_order, PadSplitOrder::RightFirst);
         assert_eq!(cfg.trigger_mode, TriggerMode::Click);
 
-        let serialized = toml::to_string_pretty(&cfg).expect("default config should serialize");
+        cfg.custom_spell_names
+            .insert(4000, "Custom Pebble".to_string());
+        let serialized = toml::to_string_pretty(&cfg).expect("config should serialize");
         let parsed: ModConfig = toml::from_str(&serialized).expect("serialized config should parse");
         assert_eq!(parsed.cast_hand, CastHand::Right);
         assert_eq!(parsed.right_pad_layout, PadLayout::Radial8);
+        assert_eq!(
+            parsed.custom_spell_names.get(&4000).map(String::as_str),
+            Some("Custom Pebble")
+        );
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn load_or_create_preserves_malformed_file_without_overwriting() {
+        let tmp = std::env::temp_dir().join(format!(
+            "er_sc_test_malformed_{}.toml",
+            std::process::id()
+        ));
+        let bad_toml = "cast_hand = \"NotAValidHand\"\n[custom_spell_names]\n4000 = \"Keep Me\"\n";
+        fs::write(&tmp, bad_toml).expect("should write test file");
+
+        let res = ModConfig::load_or_create(&tmp);
+        assert!(res.is_err(), "malformed TOML should return Err");
+        let on_disk = fs::read_to_string(&tmp).expect("file should still exist");
+        assert_eq!(on_disk, bad_toml, "malformed config file must not be overwritten");
+        let _ = fs::remove_file(&tmp);
     }
 }

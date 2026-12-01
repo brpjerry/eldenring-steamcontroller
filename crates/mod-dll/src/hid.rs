@@ -32,15 +32,13 @@ use windows::Win32::Devices::HumanInterfaceDevice::{
     HIDD_ATTRIBUTES, HIDP_CAPS, HIDP_STATUS_SUCCESS, HidD_FreePreparsedData, HidD_GetAttributes,
     HidD_GetHidGuid, HidD_GetPreparsedData, HidP_GetCaps, PHIDP_PREPARSED_DATA,
 };
-use windows::Win32::Foundation::{
-    CloseHandle, ERROR_IO_PENDING, GetLastError, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
-};
+use windows::Win32::Foundation::{CloseHandle, ERROR_IO_PENDING, HANDLE};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_SHARE_READ, FILE_SHARE_WRITE,
     OPEN_EXISTING, ReadFile,
 };
-use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
-use windows::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
+use windows::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
+use windows::Win32::System::Threading::{CreateEventW, ResetEvent};
 use windows::core::PCWSTR;
 
 use crate::state::SharedState;
@@ -56,7 +54,7 @@ struct DiscoveredHidDevice {
 /// Spawns the in-process HID manager thread that handles discovery, hotplug, and
 /// passive read-only report streaming for Steam Controller devices.
 pub fn spawn_hid_reader(shared: Arc<SharedState>) {
-    std::thread::Builder::new()
+    if let Err(e) = std::thread::Builder::new()
         .name("er-sc-hid-mgr".to_string())
         .spawn(move || {
             let active_paths: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
@@ -94,11 +92,19 @@ pub fn spawn_hid_reader(shared: Arc<SharedState>) {
                         continue;
                     }
 
+                    let path = dev.path.clone();
                     if let Ok(mut set) = active_paths.lock() {
-                        set.insert(dev.path.clone());
+                        set.insert(path.clone());
                     }
 
-                    spawn_device_reader(dev, shared.clone(), active_paths.clone());
+                    if let Err(err) =
+                        spawn_device_reader(dev, shared.clone(), active_paths.clone())
+                    {
+                        if let Ok(mut set) = active_paths.lock() {
+                            set.remove(&path);
+                        }
+                        warn!(%path, "Could not start HID reader thread: {err}");
+                    }
                 }
 
                 let open_count = active_paths.lock().map(|s| s.len()).unwrap_or(0);
@@ -110,41 +116,46 @@ pub fn spawn_hid_reader(shared: Arc<SharedState>) {
                 std::thread::sleep(Duration::from_secs(2));
             }
         })
-        .expect("failed to spawn HID manager thread");
+    {
+        warn!("Could not start HID manager thread: {e}");
+    }
 }
 
 fn spawn_device_reader(
     dev: DiscoveredHidDevice,
     shared: Arc<SharedState>,
     active_paths: Arc<Mutex<HashSet<String>>>,
-) {
+) -> std::io::Result<()> {
     let thread_name = format!("er-sc-hid-{:04x}", dev.product_id);
-    let _ = std::thread::Builder::new().name(thread_name).spawn(move || {
-        if let Err(err) = run_device_read_loop(&dev, &shared) {
-            warn!(
-                path = %dev.path,
-                backend = dev.backend_label,
-                error = %err,
-                "HID reader stopped; will retry on next rescan"
-            );
-            if let Ok(mut hid) = shared.hid.lock() {
-                hid.last_error = Some(format!("{}: {err}", dev.path));
+    std::thread::Builder::new()
+        .name(thread_name)
+        .spawn(move || {
+            if let Err(err) = run_device_read_loop(&dev, &shared) {
+                warn!(
+                    path = %dev.path,
+                    backend = dev.backend_label,
+                    error = %err,
+                    "HID reader stopped; will retry on next rescan"
+                );
+                if let Ok(mut hid) = shared.hid.lock() {
+                    hid.last_error = Some(format!("{}: {err}", dev.path));
+                }
             }
-        }
 
-        if let Ok(mut set) = active_paths.lock() {
-            set.remove(&dev.path);
-        }
-        let remaining = active_paths.lock().map(|s| s.len()).unwrap_or(0);
-        if let Ok(mut hid) = shared.hid.lock() {
-            hid.open_device_count = remaining;
-            if remaining == 0 {
-                hid.state.connected = false;
-                hid.state.left = PadSample::default();
-                hid.state.right = PadSample::default();
+            if let Ok(mut set) = active_paths.lock() {
+                set.remove(&dev.path);
             }
-        }
-    });
+            let remaining = active_paths.lock().map(|s| s.len()).unwrap_or(0);
+            if let Ok(mut hid) = shared.hid.lock() {
+                hid.open_device_count = remaining;
+                if remaining == 0 {
+                    hid.state.connected = false;
+                    hid.state.left = PadSample::default();
+                    hid.state.right = PadSample::default();
+                }
+            }
+        })
+        .map(|_| ())
 }
 
 fn run_device_read_loop(dev: &DiscoveredHidDevice, shared: &SharedState) -> Result<(), String> {
@@ -205,42 +216,17 @@ fn run_device_read_loop(dev: &DiscoveredHidDevice, shared: &SharedState) -> Resu
 
         let n = match read_res {
             Ok(()) => bytes_read as usize,
-            Err(e) => {
-                let last_err = unsafe { GetLastError() };
-                if last_err != ERROR_IO_PENDING {
-                    break Err(format!("ReadFile failed: {e} ({last_err:?})"));
-                }
-
-                // Wait in 500ms slices so the thread stays responsive and handles unplugs cleanly.
-                let wait_done = loop {
-                    let wait = unsafe { WaitForSingleObject(event, 500) };
-                    if wait == WAIT_OBJECT_0 {
-                        let mut transferred: u32 = 0;
-                        match unsafe {
-                            GetOverlappedResult(handle, &overlapped, &mut transferred, false)
-                        } {
-                            Ok(()) => break Ok(transferred as usize),
-                            Err(ge) => break Err(format!("GetOverlappedResult failed: {ge}")),
-                        }
-                    } else if wait == WAIT_TIMEOUT {
-                        continue;
-                    } else {
-                        unsafe {
-                            let _ = CancelIoEx(handle, Some(&overlapped));
-                        }
-                        break Err(format!("WaitForSingleObject returned {wait:?}"));
-                    }
-                };
-
-                match wait_done {
-                    Ok(n) => n,
-                    Err(err) => break Err(err),
+            Err(e) if e.code() == ERROR_IO_PENDING.to_hresult() => {
+                match unsafe { GetOverlappedResult(handle, &overlapped, &mut bytes_read, true) } {
+                    Ok(()) => bytes_read as usize,
+                    Err(ge) => break Err(format!("GetOverlappedResult failed: {ge}")),
                 }
             }
+            Err(e) => break Err(format!("ReadFile failed: {e}")),
         };
 
         if n == 0 {
-            continue;
+            break Err("HID input stream ended".to_string());
         }
 
         if !logged_first_packet {
@@ -259,7 +245,6 @@ fn run_device_read_loop(dev: &DiscoveredHidDevice, shared: &SharedState) -> Resu
         if let Ok(mut hid) = shared.hid.lock() {
             hid.total_reports = hid.total_reports.saturating_add(1);
             hid.last_report_id = Some(report_id);
-            hid.last_report_at = Some(Instant::now());
 
             match parsed {
                 ParsedReport::State {
@@ -268,6 +253,7 @@ fn run_device_read_loop(dev: &DiscoveredHidDevice, shared: &SharedState) -> Resu
                     left_grip_touched,
                     right_grip_touched,
                 } => {
+                    hid.last_report_at = Some(Instant::now());
                     hid.state.connected = true;
                     hid.state.left = left;
                     hid.state.right = right;
@@ -290,7 +276,6 @@ fn run_device_read_loop(dev: &DiscoveredHidDevice, shared: &SharedState) -> Resu
     };
 
     unsafe {
-        let _ = CancelIoEx(handle, None);
         let _ = CloseHandle(event);
         let _ = CloseHandle(handle);
     }
@@ -377,9 +362,10 @@ fn discover_win32_hid() -> Vec<DiscoveredHidDevice> {
                 .into_owned()
         };
 
-        // Fast string filter before opening handle so we never touch unrelated HID devices.
+        // Fast string filter before opening handle so we never touch unrelated HID devices
+        // (covers both USB `vid_28de` and Windows Bluetooth HID `...28de_pid&...` paths).
         let lower = path.to_ascii_lowercase();
-        if !lower.contains("vid_28de") {
+        if !lower.contains("vid_28de") && !lower.contains("28de_pid&") {
             continue;
         }
 
@@ -454,8 +440,9 @@ fn inspect_win32_hid_handle(handle: HANDLE, path: &str) -> Option<DiscoveredHidD
         "Found Win32 Valve HID interface"
     );
 
-    // Only read Valve vendor-defined HID report interfaces (skip lizard mouse/keyboard).
-    if caps.UsagePage < 0xFF00 {
+    // Only read Valve vendor-defined HID input report interfaces (skip lizard mouse/keyboard
+    // and feature-only collections that cannot deliver input reports).
+    if caps.UsagePage < 0xFF00 || caps.InputReportByteLength == 0 {
         return None;
     }
 
