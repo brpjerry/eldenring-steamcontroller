@@ -1,6 +1,11 @@
+pub mod catalyst;
 pub mod layout;
 pub mod state;
 pub mod triton;
+
+pub use catalyst::{
+    CastButton, CatalystCapabilities, SpellSchool, WeaponStance, resolve_cast_button,
+};
 
 pub use layout::{
     CastHand, PadLayout, PadSide, PadSplitOrder, PadZoneSpec, SpellSlotRef, TriggerMode,

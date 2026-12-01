@@ -8,12 +8,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use eldenring::cs::{
-    CSInGamePad, CSTaskGroupIndex, CSTaskImp, ChrAsmHand, EquipParamWeapon, GameDataMan, Magic,
+    CSInGamePad, CSTaskGroupIndex, CSTaskImp, ChrAsmArmStyle, EquipParamWeapon, GameDataMan, Magic,
     SoloParamRepository, UserInputKey, WorldChrMan,
 };
 use eldenring::fd4::{FD4PadManager, FD4TaskData, InputType};
 use er_sc_core::{
-    CastAction, CastHand, CastStateMachine, PadSide, TouchpadState, compact_attuned_spells,
+    CastAction, CastButton, CastStateMachine, CatalystCapabilities, PadSide, TouchpadState,
+    WeaponStance, compact_attuned_spells, resolve_cast_button,
 };
 use fromsoftware_shared::{FromStatic, SharedTaskImpExt};
 use tracing::{debug, info};
@@ -158,13 +159,18 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
     let solo_param = unsafe { SoloParamRepository::instance() }.ok();
 
     let chr_asm = &player_data.equipment.chr_asm;
-    let right_slot = chr_asm.equipment.active_weapon_slot(ChrAsmHand::Right);
-    let left_slot = chr_asm.equipment.active_weapon_slot(ChrAsmHand::Left);
+    let stance = match chr_asm.equipment.arm_style {
+        ChrAsmArmStyle::RightBothHands => WeaponStance::TwoHandRight,
+        ChrAsmArmStyle::LeftBothHands => WeaponStance::TwoHandLeft,
+        ChrAsmArmStyle::OneHanded | ChrAsmArmStyle::EmptyHanded => WeaponStance::OneHanded,
+    };
+    let right_slot = chr_asm.equipment.active_right_weapon_slot();
+    let left_slot = chr_asm.equipment.active_left_weapon_slot();
     let right_weapon_id = chr_asm.equipment_param_ids[right_slot as usize];
     let left_weapon_id = chr_asm.equipment_param_ids[left_slot as usize];
 
-    let (right_can_sorcery, right_can_incantation) = inspect_catalyst(solo_param, right_weapon_id);
-    let (left_can_sorcery, left_can_incantation) = inspect_catalyst(solo_param, left_weapon_id);
+    let right_catalyst = inspect_catalyst(solo_param, right_weapon_id);
+    let left_catalyst = inspect_catalyst(solo_param, left_weapon_id);
 
     let equip_magic = &mut *player_data.equipment.equip_magic_data;
     let raw_ids: [i32; 14] = std::array::from_fn(|i| equip_magic.entries[i].param_id);
@@ -197,22 +203,32 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         .collect();
 
     let pad_man = unsafe { FD4PadManager::instance_mut() }.ok();
-    let (allow_polling, attack_vidx, guard_vidx) = match pad_man.as_deref() {
-        Some(pm) if !pm.is_back_ground_window => match pm.get_in_game_pad() {
-            Some(pad) => (
-                pad.allow_polling,
-                resolve_digital_vidx(pad, UserInputKey::Attack),
-                resolve_digital_vidx(pad, UserInputKey::Guard),
-            ),
-            None => (false, None, None),
-        },
-        _ => (false, None, None),
-    };
+    let (allow_polling, attack_vidx, strong_attack_vidx, guard_vidx, skill_vidx) =
+        match pad_man.as_deref() {
+            Some(pm) if !pm.is_back_ground_window => match pm.get_in_game_pad() {
+                Some(pad) => (
+                    pad.allow_polling,
+                    resolve_digital_vidx(pad, UserInputKey::Attack),
+                    resolve_digital_vidx(pad, UserInputKey::StrongAttack),
+                    resolve_digital_vidx(pad, UserInputKey::Guard),
+                    resolve_digital_vidx(pad, UserInputKey::Skill),
+                ),
+                None => (false, None, None, None, None),
+            },
+            _ => (false, None, None, None, None),
+        };
 
-    if !local.logged_vidx && (attack_vidx.is_some() || guard_vidx.is_some()) {
+    if !local.logged_vidx
+        && (attack_vidx.is_some()
+            || strong_attack_vidx.is_some()
+            || guard_vidx.is_some()
+            || skill_vidx.is_some())
+    {
         info!(
             ?attack_vidx,
+            ?strong_attack_vidx,
             ?guard_vidx,
+            ?skill_vidx,
             "Resolved CSInGamePad virtual digital input indices"
         );
         local.logged_vidx = true;
@@ -257,40 +273,50 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
     if let Some((source_pad, compact_idx, is_new_press)) = effective_cast
         && let Some(spell) = attuned_spells.get(compact_idx)
     {
-        let input_key = resolve_cast_key(
+        match resolve_cast_button(
             cfg.cast_hand,
             source_pad,
             spell.school,
-            right_can_sorcery,
-            right_can_incantation,
-            left_can_sorcery,
-            left_can_incantation,
-        );
-
-        if let Some(pm) = pad_man
-            && let Some(in_game_pad) = pm.get_in_game_pad_mut()
-            && inject_digital_key(in_game_pad, input_key)
-        {
-            equip_magic.selected_slot = spell.raw_slot_index as i32;
-            active_cast_for_hud = Some((source_pad, compact_idx));
-            if is_new_press {
-                let hand_str = if input_key == UserInputKey::Attack {
-                    "R1"
-                } else {
-                    "L1"
-                };
-                local.last_cast_summary = format!(
-                    "{} (slot {}, {})",
-                    spell.name,
-                    spell.raw_slot_index + 1,
-                    hand_str
-                );
-                debug!(
-                    spell = %spell.name,
-                    raw_slot = spell.raw_slot_index,
-                    hand = hand_str,
-                    "Triggered immediate spell cast"
-                );
+            stance,
+            right_catalyst,
+            left_catalyst,
+        ) {
+            Some(button) => {
+                let input_key = cast_button_to_user_input_key(button);
+                if let Some(pm) = pad_man
+                    && let Some(in_game_pad) = pm.get_in_game_pad_mut()
+                    && inject_digital_key(in_game_pad, input_key)
+                {
+                    equip_magic.selected_slot = spell.raw_slot_index as i32;
+                    active_cast_for_hud = Some((source_pad, compact_idx));
+                    if is_new_press {
+                        let btn = button.label();
+                        local.last_cast_summary = format!(
+                            "{} (slot {}, {})",
+                            spell.name,
+                            spell.raw_slot_index + 1,
+                            btn
+                        );
+                        debug!(
+                            spell = %spell.name,
+                            raw_slot = spell.raw_slot_index,
+                            button = btn,
+                            stance = stance.label(),
+                            "Triggered immediate spell cast"
+                        );
+                    }
+                }
+            }
+            None => {
+                if is_new_press {
+                    local.last_cast_summary = format!("No matching catalyst for {}", spell.name);
+                    debug!(
+                        spell = %spell.name,
+                        school = ?spell.school,
+                        stance = stance.label(),
+                        "Skipped cast: no active catalyst can cast spell"
+                    );
+                }
             }
         }
     }
@@ -322,14 +348,15 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         hud.diag = DiagnosticsInfo {
             in_game: true,
             allow_polling,
+            stance,
             right_weapon_id,
             left_weapon_id,
-            right_can_sorcery,
-            right_can_incantation,
-            left_can_sorcery,
-            left_can_incantation,
+            right_catalyst,
+            left_catalyst,
             attack_vidx,
+            strong_attack_vidx,
             guard_vidx,
+            skill_vidx,
             last_cast_summary: local.last_cast_summary.clone(),
             hid_backend,
             hid_open_devices,
@@ -340,55 +367,34 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
     }
 }
 
-fn inspect_catalyst(solo_param: Option<&SoloParamRepository>, raw_weapon_id: i32) -> (bool, bool) {
+fn inspect_catalyst(
+    solo_param: Option<&SoloParamRepository>,
+    raw_weapon_id: i32,
+) -> CatalystCapabilities {
     if raw_weapon_id <= 0 {
-        return (false, false);
+        return CatalystCapabilities::default();
     }
     let Some(sp) = solo_param else {
-        return (false, false);
+        return CatalystCapabilities::default();
     };
     let base_id = ((raw_weapon_id as u32) / 100) * 100;
     let Some(wep) = sp.get::<EquipParamWeapon>(base_id) else {
-        return (false, false);
+        return CatalystCapabilities::default();
     };
-    (wep.enable_magic(), wep.enable_miracle())
+    CatalystCapabilities::from_weapon_param(
+        wep.enable_magic(),
+        wep.enable_miracle(),
+        wep.is_weapon_catalyst(),
+        wep.wep_type(),
+    )
 }
 
-fn resolve_cast_key(
-    hand: CastHand,
-    source_pad: PadSide,
-    school: SpellSchool,
-    right_sorcery: bool,
-    right_incant: bool,
-    left_sorcery: bool,
-    left_incant: bool,
-) -> UserInputKey {
-    match hand {
-        CastHand::Right => UserInputKey::Attack,
-        CastHand::Left => UserInputKey::Guard,
-        CastHand::PerPad => match source_pad {
-            PadSide::Right => UserInputKey::Attack,
-            PadSide::Left => UserInputKey::Guard,
-        },
-        CastHand::Auto => {
-            let right_ok = match school {
-                SpellSchool::Sorcery => right_sorcery,
-                SpellSchool::Incantation => right_incant,
-                SpellSchool::Other => right_sorcery || right_incant,
-            };
-            let left_ok = match school {
-                SpellSchool::Sorcery => left_sorcery,
-                SpellSchool::Incantation => left_incant,
-                SpellSchool::Other => left_sorcery || left_incant,
-            };
-            if right_ok {
-                UserInputKey::Attack
-            } else if left_ok {
-                UserInputKey::Guard
-            } else {
-                UserInputKey::Attack
-            }
-        }
+fn cast_button_to_user_input_key(button: CastButton) -> UserInputKey {
+    match button {
+        CastButton::RightLight => UserInputKey::Attack,
+        CastButton::RightHeavy => UserInputKey::StrongAttack,
+        CastButton::LeftLight => UserInputKey::Guard,
+        CastButton::LeftSkill => UserInputKey::Skill,
     }
 }
 
