@@ -3,24 +3,7 @@
 
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SpellSchool {
-    Sorcery,
-    Incantation,
-    Other,
-}
-
-impl SpellSchool {
-    /// Converts `MAGIC_PARAM_ST::ez_state_behavior_type()`.
-    /// In Elden Ring: 0 = Sorcery, 1 = Incantation.
-    pub fn from_ez_state_behavior_type(val: u8) -> Self {
-        match val {
-            0 => SpellSchool::Sorcery,
-            1 => SpellSchool::Incantation,
-            _ => SpellSchool::Other,
-        }
-    }
-}
+pub use er_sc_core::SpellSchool;
 
 /// Snapshot of a single attuned player spell, safely transferred from the game thread
 /// to the DX12 ImGui overlay thread.

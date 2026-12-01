@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ModConfig {
-    /// Which hand casts spells triggered from the touchpads. Default: Right (R1).
+    /// Which hand casts spells triggered from the touchpads. Default: Auto.
     pub cast_hand: CastHand,
     /// Layout for the Right touchpad (default: 8-way radial using diagonals + center deadzone).
     pub right_pad_layout: PadLayout,
@@ -39,7 +39,7 @@ pub struct ModConfig {
 impl Default for ModConfig {
     fn default() -> Self {
         Self {
-            cast_hand: CastHand::Right,
+            cast_hand: CastHand::Auto,
             right_pad_layout: PadLayout::Radial8,
             left_pad_layout: PadLayout::Radial4,
             split_order: PadSplitOrder::RightFirst,
@@ -171,9 +171,9 @@ mod tests {
 
     // Bugs caught: 0, False positives: 0
     #[test]
-    fn default_config_matches_right_hand_and_diagonal_right_pad_design() {
+    fn default_config_matches_auto_catalyst_and_diagonal_right_pad_design() {
         let mut cfg = ModConfig::default();
-        assert_eq!(cfg.cast_hand, CastHand::Right);
+        assert_eq!(cfg.cast_hand, CastHand::Auto);
         assert_eq!(cfg.right_pad_layout, PadLayout::Radial8);
         assert_eq!(cfg.left_pad_layout, PadLayout::Radial4);
         assert_eq!(cfg.split_order, PadSplitOrder::RightFirst);
@@ -182,7 +182,7 @@ mod tests {
         Arc::make_mut(&mut cfg.custom_spell_names).insert(4000, "Custom Pebble".to_string());
         let serialized = toml::to_string_pretty(&cfg).expect("config should serialize");
         let parsed: ModConfig = toml::from_str(&serialized).expect("serialized config should parse");
-        assert_eq!(parsed.cast_hand, CastHand::Right);
+        assert_eq!(parsed.cast_hand, CastHand::Auto);
         assert_eq!(parsed.right_pad_layout, PadLayout::Radial8);
         assert_eq!(
             parsed.custom_spell_names.get(&4000).map(String::as_str),

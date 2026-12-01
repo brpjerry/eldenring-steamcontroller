@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use er_sc_core::{
     CastHand, PadLayout, PadSample, PadSide, PadSplitOrder, PadZoneSpec, TriggerMode,
-    ZoneGeometry, layout_zones, spell_index_for_zone,
+    ZoneGeometry, layout_zones, resolve_cast_button, spell_index_for_zone,
 };
 use hudhook::ImguiRenderLoop;
 use hudhook::imgui::{Condition, Context, DrawListMut, ImColor32, TreeNodeFlags, Ui};
@@ -419,17 +419,23 @@ impl SpellWheelOverlay {
                         snap.left_hovered_zone,
                     ));
                     ui.text(format!(
-                        "R Wep {} (S:{}/I:{}) | L Wep {} (S:{}/I:{})",
+                        "Stance: {} | R Wep {} (S:{}/I:{}/W:{}) | L Wep {} (S:{}/I:{}/W:{})",
+                        snap.diag.stance.label(),
                         snap.diag.right_weapon_id,
-                        snap.diag.right_can_sorcery as u8,
-                        snap.diag.right_can_incantation as u8,
+                        snap.diag.right_catalyst.can_sorcery as u8,
+                        snap.diag.right_catalyst.can_incantation as u8,
+                        snap.diag.right_catalyst.is_weapon_catalyst as u8,
                         snap.diag.left_weapon_id,
-                        snap.diag.left_can_sorcery as u8,
-                        snap.diag.left_can_incantation as u8,
+                        snap.diag.left_catalyst.can_sorcery as u8,
+                        snap.diag.left_catalyst.can_incantation as u8,
+                        snap.diag.left_catalyst.is_weapon_catalyst as u8,
                     ));
                     ui.text(format!(
-                        "Virtual Input Idx: R1={:?} L1={:?}",
-                        snap.diag.attack_vidx, snap.diag.guard_vidx
+                        "Virtual Input Idx: R1={:?} R2={:?} L1={:?} L2={:?}",
+                        snap.diag.attack_vidx,
+                        snap.diag.strong_attack_vidx,
+                        snap.diag.guard_vidx,
+                        snap.diag.skill_vidx,
                     ));
                     ui.text(format!("Last Cast: {}", snap.diag.last_cast_summary));
 
@@ -731,14 +737,42 @@ fn draw_radial_overlay(
             .build();
     }
 
-    let hand_hint = match cfg.cast_hand {
-        CastHand::Right => "R1",
-        CastHand::Left => "L1",
-        CastHand::Auto => "AUTO",
-        CastHand::PerPad => match side {
-            PadSide::Right => "R1",
-            PadSide::Left => "L1",
+    let hovered_spell_info = match side {
+        PadSide::Left => snap.left_hovered_spell,
+        PadSide::Right => snap.right_hovered_spell,
+    }
+    .and_then(|i| snap.attuned_spells.get(i));
+
+    let hand_hint: String = match cfg.cast_hand {
+        CastHand::Auto => match hovered_spell_info {
+            Some(spell) => match resolve_cast_button(
+                cfg.cast_hand,
+                side,
+                spell.school,
+                snap.diag.stance,
+                snap.diag.right_catalyst,
+                snap.diag.left_catalyst,
+            ) {
+                Some(btn) => format!("AUTO:{}", btn.label()),
+                None => "AUTO:--".to_string(),
+            },
+            None => "AUTO".to_string(),
         },
+        _ => {
+            let school = hovered_spell_info
+                .map(|s| s.school)
+                .unwrap_or(SpellSchool::Other);
+            resolve_cast_button(
+                cfg.cast_hand,
+                side,
+                school,
+                snap.diag.stance,
+                snap.diag.right_catalyst,
+                snap.diag.left_catalyst,
+            )
+            .map(|b| b.label().to_string())
+            .unwrap_or_else(|| "--".to_string())
+        }
     };
     let footer = format!(
         "{} Pad [{}]  FP {}/{}",

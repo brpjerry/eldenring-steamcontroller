@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use er_sc_core::{PadSample, PadSide, TouchpadState};
+use er_sc_core::{CatalystCapabilities, PadSample, PadSide, TouchpadState, WeaponStance};
 
 use crate::config::ModConfig;
 use crate::spells::AttunedSpellInfo;
@@ -12,14 +12,15 @@ use crate::spells::AttunedSpellInfo;
 pub struct DiagnosticsInfo {
     pub in_game: bool,
     pub allow_polling: bool,
+    pub stance: WeaponStance,
     pub right_weapon_id: i32,
     pub left_weapon_id: i32,
-    pub right_can_sorcery: bool,
-    pub right_can_incantation: bool,
-    pub left_can_sorcery: bool,
-    pub left_can_incantation: bool,
+    pub right_catalyst: CatalystCapabilities,
+    pub left_catalyst: CatalystCapabilities,
     pub attack_vidx: Option<i32>,
+    pub strong_attack_vidx: Option<i32>,
     pub guard_vidx: Option<i32>,
+    pub skill_vidx: Option<i32>,
     pub last_cast_summary: String,
     pub hid_backend: String,
     pub hid_open_devices: usize,

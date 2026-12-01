@@ -13,32 +13,32 @@ pub enum PadSide {
 /// Which hand's cast action to trigger when casting a spell from a touchpad.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CastHand {
-    /// Cast using Right Hand (R1 / Attack). Default.
+    /// Automatically choose the active hand and button (R1/L1/R2/L2) capable of casting
+    /// the spell's school, including weapon catalysts. Default.
     #[default]
-    Right,
-    /// Cast using Left Hand (L1 / Guard).
-    Left,
-    /// Automatically choose the hand holding a catalyst capable of casting the spell
-    /// (prefers Right if both hands can cast it; falls back to Right).
     Auto,
-    /// Right touchpad casts with Right hand (R1); Left touchpad casts with Left hand (L1).
+    /// Cast using Right Hand (R1, or R2 for a weapon catalyst).
+    Right,
+    /// Cast using Left Hand (L1, or L2 for a left-hand weapon catalyst).
+    Left,
+    /// Right touchpad casts with Right hand; Left touchpad casts with Left hand.
     PerPad,
 }
 
 impl CastHand {
     pub const ALL: [CastHand; 4] = [
+        CastHand::Auto,
         CastHand::Right,
         CastHand::Left,
-        CastHand::Auto,
         CastHand::PerPad,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
-            CastHand::Right => "Right Hand (R1)",
-            CastHand::Left => "Left Hand (L1)",
             CastHand::Auto => "Auto-Detect Catalyst",
-            CastHand::PerPad => "Match Pad (R->R1, L->L1)",
+            CastHand::Right => "Right Hand (R1/R2)",
+            CastHand::Left => "Left Hand (L1/L2)",
+            CastHand::PerPad => "Match Pad (R->RH, L->LH)",
         }
     }
 }
