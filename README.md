@@ -57,4 +57,4 @@ Launch Elden Ring through `me3` as usual—no extra helper process needed.
 In-game:
 - Touch either touchpad to bring up the spell wheel overlay; click a slice to immediately cast that spell.
 - Press **`F9`** to open the live settings and diagnostics panel (change cast hand, trigger mode, pad layouts, deadzones, overlay position/scale, inspect live HID backend/reports, test-cast spells, and save `er-steamcontroller.toml` next to the DLL).
-- Logs are written to `er-steamcontroller.log` next to the DLL.
+- Logs are written to `er-steamcontroller.log` next to the DLL. Set `ER_STEAMCONTROLLER_LOG` (a `tracing` `EnvFilter` directive such as `er_steamcontroller=debug`) for more detail; the default is `info`.
