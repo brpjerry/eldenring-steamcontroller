@@ -3,7 +3,10 @@ use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
-use er_sc_core::{CastHand, PadLayout, PadSplitOrder, StateConfig, TriggerMode};
+use er_sc_core::{
+    CastHand, DEFAULT_PRIMARY_PAD_MAX_SPELLS, MAX_PRIMARY_PAD_SPELLS, PadSplitOrder, StateConfig,
+    TriggerMode,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -11,10 +14,9 @@ use serde::{Deserialize, Serialize};
 pub struct ModConfig {
     /// Which hand casts spells triggered from the touchpads. Default: Auto.
     pub cast_hand: CastHand,
-    /// Layout for the Right touchpad (default: 8-way radial using diagonals + center deadzone).
-    pub right_pad_layout: PadLayout,
-    /// Layout for the Left touchpad (default: 4-way radial for overflow slots 9..12).
-    pub left_pad_layout: PadLayout,
+    /// Maximum number of spells placed on the primary trackpad (`1..=12`); extras overflow
+    /// onto the secondary trackpad. Default: 8.
+    pub primary_pad_max_spells: usize,
     /// Which pad receives the first spell slots (default: RightFirst).
     pub split_order: PadSplitOrder,
     /// How touchpad contact triggers casting (default: Click to cast, hold click to charge).
@@ -40,8 +42,7 @@ impl Default for ModConfig {
     fn default() -> Self {
         Self {
             cast_hand: CastHand::Auto,
-            right_pad_layout: PadLayout::Radial8,
-            left_pad_layout: PadLayout::Radial4,
+            primary_pad_max_spells: DEFAULT_PRIMARY_PAD_MAX_SPELLS,
             split_order: PadSplitOrder::RightFirst,
             trigger_mode: TriggerMode::Click,
             center_deadzone: 0.24,
@@ -58,8 +59,9 @@ impl Default for ModConfig {
 impl ModConfig {
     pub fn to_state_config(&self) -> StateConfig {
         StateConfig {
-            left_layout: self.left_pad_layout,
-            right_layout: self.right_pad_layout,
+            primary_pad_max_spells: self
+                .primary_pad_max_spells
+                .clamp(1, MAX_PRIMARY_PAD_SPELLS),
             split_order: self.split_order,
             trigger_mode: self.trigger_mode,
             center_deadzone: self.center_deadzone,
@@ -171,22 +173,40 @@ mod tests {
 
     // Bugs caught: 0, False positives: 0
     #[test]
-    fn default_config_matches_auto_catalyst_and_diagonal_right_pad_design() {
+    fn default_config_matches_auto_catalyst_and_dynamic_primary_cap() {
         let mut cfg = ModConfig::default();
         assert_eq!(cfg.cast_hand, CastHand::Auto);
-        assert_eq!(cfg.right_pad_layout, PadLayout::Radial8);
-        assert_eq!(cfg.left_pad_layout, PadLayout::Radial4);
+        assert_eq!(cfg.primary_pad_max_spells, DEFAULT_PRIMARY_PAD_MAX_SPELLS);
         assert_eq!(cfg.split_order, PadSplitOrder::RightFirst);
         assert_eq!(cfg.trigger_mode, TriggerMode::Click);
 
+        cfg.primary_pad_max_spells = 4;
         Arc::make_mut(&mut cfg.custom_spell_names).insert(4000, "Custom Pebble".to_string());
         let serialized = toml::to_string_pretty(&cfg).expect("config should serialize");
         let parsed: ModConfig = toml::from_str(&serialized).expect("serialized config should parse");
         assert_eq!(parsed.cast_hand, CastHand::Auto);
-        assert_eq!(parsed.right_pad_layout, PadLayout::Radial8);
+        assert_eq!(parsed.primary_pad_max_spells, 4);
         assert_eq!(
             parsed.custom_spell_names.get(&4000).map(String::as_str),
             Some("Custom Pebble")
+        );
+
+        // Legacy prototype config files containing removed layout keys still load cleanly.
+        let legacy_toml = "cast_hand = \"Auto\"\nright_pad_layout = \"Radial8\"\nleft_pad_layout = \"Radial4\"\n";
+        let legacy: ModConfig =
+            toml::from_str(legacy_toml).expect("legacy config keys should be ignored cleanly");
+        assert_eq!(legacy.primary_pad_max_spells, DEFAULT_PRIMARY_PAD_MAX_SPELLS);
+
+        // Out-of-range primary_pad_max_spells clamps safely in StateConfig.
+        let mut clamped = ModConfig {
+            primary_pad_max_spells: 0,
+            ..Default::default()
+        };
+        assert_eq!(clamped.to_state_config().primary_pad_max_spells, 1);
+        clamped.primary_pad_max_spells = 99;
+        assert_eq!(
+            clamped.to_state_config().primary_pad_max_spells,
+            MAX_PRIMARY_PAD_SPELLS
         );
 
         let dup_toml = "[custom_spell_names]\n4000 = \"A\"\n04000 = \"B\"\n";

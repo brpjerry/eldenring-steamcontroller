@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use er_sc_core::{
-    CastHand, PadLayout, PadSample, PadSide, PadSplitOrder, PadZoneSpec, TriggerMode,
-    ZoneGeometry, layout_zones, resolve_cast_button, spell_index_for_zone,
+    CastHand, MAX_PRIMARY_PAD_SPELLS, PadSample, PadSide, PadSplitOrder, PadZoneSpec, TriggerMode,
+    ZoneGeometry, dynamic_zones, pad_spell_slice, resolve_cast_button,
 };
 use hudhook::ImguiRenderLoop;
 use hudhook::imgui::{Condition, Context, DrawListMut, ImColor32, TreeNodeFlags, Ui};
@@ -121,51 +121,45 @@ impl SpellWheelOverlay {
 
         let draw_list = ui.get_background_draw_list();
 
-        if cfg.right_pad_layout != PadLayout::Disabled {
-            let alpha = compute_pad_alpha(
-                snap.right_sample.touched,
-                snap.last_right_touch,
-                fade_dur,
-                cfg.overlay.always_show || force_preview,
-                cfg.overlay.opacity,
+        for side in [PadSide::Right, PadSide::Left] {
+            let (start_spell, spell_count) = pad_spell_slice(
+                side,
+                snap.attuned_spells.len(),
+                cfg.primary_pad_max_spells,
+                cfg.split_order,
             );
-            if alpha > 0.01 {
-                let center = [
-                    disp_w * cfg.overlay.right_anchor_x,
-                    disp_h * cfg.overlay.right_anchor_y,
-                ];
-                draw_pad_overlay(
-                    &draw_list,
-                    ui,
-                    PadSide::Right,
-                    cfg.right_pad_layout,
-                    cfg,
-                    snap,
-                    center,
-                    radius,
-                    alpha,
-                );
+            if spell_count == 0 && !force_preview {
+                continue;
             }
-        }
-
-        if cfg.left_pad_layout != PadLayout::Disabled {
+            let (touched, last_touch, anchor_x, anchor_y) = match side {
+                PadSide::Right => (
+                    snap.right_sample.touched,
+                    snap.last_right_touch,
+                    cfg.overlay.right_anchor_x,
+                    cfg.overlay.right_anchor_y,
+                ),
+                PadSide::Left => (
+                    snap.left_sample.touched,
+                    snap.last_left_touch,
+                    cfg.overlay.left_anchor_x,
+                    cfg.overlay.left_anchor_y,
+                ),
+            };
             let alpha = compute_pad_alpha(
-                snap.left_sample.touched,
-                snap.last_left_touch,
+                touched,
+                last_touch,
                 fade_dur,
                 cfg.overlay.always_show || force_preview,
                 cfg.overlay.opacity,
             );
             if alpha > 0.01 {
-                let center = [
-                    disp_w * cfg.overlay.left_anchor_x,
-                    disp_h * cfg.overlay.left_anchor_y,
-                ];
+                let center = [disp_w * anchor_x, disp_h * anchor_y];
                 draw_pad_overlay(
                     &draw_list,
                     ui,
-                    PadSide::Left,
-                    cfg.left_pad_layout,
+                    side,
+                    start_spell,
+                    spell_count,
                     cfg,
                     snap,
                     center,
@@ -232,34 +226,6 @@ impl SpellWheelOverlay {
                     }
                 }
 
-                if let Some(_combo) = ui.begin_combo("Right Pad", cfg.right_pad_layout.label()) {
-                    for layout in PadLayout::ALL {
-                        let selected = cfg.right_pad_layout == layout;
-                        if ui
-                            .selectable_config(layout.label())
-                            .selected(selected)
-                            .build()
-                        {
-                            cfg.right_pad_layout = layout;
-                            *dirty = true;
-                        }
-                    }
-                }
-
-                if let Some(_combo) = ui.begin_combo("Left Pad", cfg.left_pad_layout.label()) {
-                    for layout in PadLayout::ALL {
-                        let selected = cfg.left_pad_layout == layout;
-                        if ui
-                            .selectable_config(layout.label())
-                            .selected(selected)
-                            .build()
-                        {
-                            cfg.left_pad_layout = layout;
-                            *dirty = true;
-                        }
-                    }
-                }
-
                 if let Some(_combo) = ui.begin_combo("Slot Split", cfg.split_order.label()) {
                     for order in PadSplitOrder::ALL {
                         let selected = cfg.split_order == order;
@@ -274,10 +240,23 @@ impl SpellWheelOverlay {
                     }
                 }
 
+                let mut max_primary = cfg
+                    .primary_pad_max_spells
+                    .clamp(1, MAX_PRIMARY_PAD_SPELLS) as i32;
+                if ui
+                    .slider_config("Primary Pad Max Spells", 1, MAX_PRIMARY_PAD_SPELLS as i32)
+                    .display_format("%d")
+                    .build(&mut max_primary)
+                {
+                    cfg.primary_pad_max_spells =
+                        max_primary.clamp(1, MAX_PRIMARY_PAD_SPELLS as i32) as usize;
+                    *dirty = true;
+                }
+
                 ui.separator();
                 ui.text("Touchpad Tuning");
                 if ui
-                    .slider_config("Center Deadzone", 0.08, 0.55)
+                    .slider_config("Center Deadzone", 0.0, 0.55)
                     .display_format("%.2f")
                     .build(&mut cfg.center_deadzone)
                 {
@@ -494,7 +473,8 @@ fn draw_pad_overlay(
     draw: &DrawListMut<'_>,
     ui: &Ui,
     side: PadSide,
-    layout: PadLayout,
+    start_spell: usize,
+    spell_count: usize,
     cfg: &ModConfig,
     snap: &HudSnapshot,
     center: [f32; 2],
@@ -509,40 +489,22 @@ fn draw_pad_overlay(
         PadSide::Left => snap.left_hovered_zone,
         PadSide::Right => snap.right_hovered_zone,
     };
+    let zones = dynamic_zones(spell_count);
 
-    let zones = layout_zones(layout);
-
-    if layout.is_grid() {
-        draw_grid_overlay(
-            draw,
-            ui,
-            side,
-            layout,
-            &zones,
-            cfg,
-            snap,
-            sample,
-            hovered_zone,
-            center,
-            radius,
-            alpha,
-        );
-    } else {
-        draw_radial_overlay(
-            draw,
-            ui,
-            side,
-            layout,
-            &zones,
-            cfg,
-            snap,
-            sample,
-            hovered_zone,
-            center,
-            radius,
-            alpha,
-        );
-    }
+    draw_radial_overlay(
+        draw,
+        ui,
+        side,
+        start_spell,
+        &zones,
+        cfg,
+        snap,
+        sample,
+        hovered_zone,
+        center,
+        radius,
+        alpha,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -550,7 +512,7 @@ fn draw_radial_overlay(
     draw: &DrawListMut<'_>,
     ui: &Ui,
     side: PadSide,
-    layout: PadLayout,
+    start_spell: usize,
     zones: &[PadZoneSpec],
     cfg: &ModConfig,
     snap: &HudSnapshot,
@@ -560,21 +522,35 @@ fn draw_radial_overlay(
     radius: f32,
     alpha: f32,
 ) {
-    let inner_r = radius * cfg.center_deadzone.clamp(0.05, 0.75);
+    let has_wedges = zones.len() >= 2;
+    let deadzone = cfg.center_deadzone.clamp(0.0, 0.75);
+    let inner_r = if has_wedges && deadzone > 0.0 {
+        radius * deadzone
+    } else {
+        0.0
+    };
 
     draw.add_circle(center, radius + 6.0, rgba(0.06, 0.055, 0.05, 0.80 * alpha))
         .filled(true)
         .num_segments(64)
         .build();
 
-    for spec in zones {
-        let spell_idx = spell_index_for_zone(
-            side,
-            spec.zone_index,
-            cfg.left_pad_layout,
-            cfg.right_pad_layout,
-            cfg.split_order,
+    if zones.is_empty() {
+        let empty_label = match side {
+            PadSide::Right => "R PAD (empty)",
+            PadSide::Left => "L PAD (overflow)",
+        };
+        draw_centered_text(
+            draw,
+            ui,
+            center,
+            empty_label,
+            rgba(0.60, 0.56, 0.48, 0.70 * alpha),
         );
+    }
+
+    for spec in zones {
+        let spell_idx = Some(start_spell + spec.zone_index);
         let spell = spell_idx.and_then(|i| snap.attuned_spells.get(i));
         let is_hovered = hovered_zone == Some(spec.zone_index);
         let is_casting = snap
@@ -584,27 +560,59 @@ fn draw_radial_overlay(
             spell.is_some_and(|s| s.raw_slot_index as i32 == snap.active_raw_slot);
 
         match spec.geometry {
+            ZoneGeometry::FullPad => {
+                let fill_col = slice_fill_color(spell, is_hovered, is_casting, alpha);
+                draw.add_circle(center, radius, fill_col)
+                    .filled(true)
+                    .num_segments(64)
+                    .build();
+                if is_hovered || is_selected_in_game || is_casting {
+                    let rim_col = if is_casting {
+                        rgba(1.0, 0.88, 0.45, 0.98 * alpha)
+                    } else if is_hovered {
+                        rgba(0.95, 0.80, 0.42, 0.92 * alpha)
+                    } else {
+                        rgba(0.80, 0.68, 0.38, 0.65 * alpha)
+                    };
+                    draw.add_circle(center, radius - 1.5, rim_col)
+                        .thickness(if is_hovered || is_casting { 3.0 } else { 1.8 })
+                        .num_segments(64)
+                        .build();
+                }
+                draw_spell_label(
+                    draw,
+                    ui,
+                    center,
+                    spell,
+                    spell_idx,
+                    spec.short_dir,
+                    cfg,
+                    is_hovered,
+                    alpha,
+                );
+            }
             ZoneGeometry::Wedge {
                 center_deg,
                 span_deg,
             } => {
                 let start_deg = center_deg - span_deg * 0.5;
                 let end_deg = center_deg + span_deg * 0.5;
+                let wedge_inner = if inner_r > 0.0 { inner_r + 2.0 } else { 0.0 };
 
                 let fill_col = slice_fill_color(spell, is_hovered, is_casting, alpha);
                 draw_annular_wedge(
                     draw,
                     center,
-                    inner_r + 2.0,
+                    wedge_inner,
                     radius,
                     start_deg,
                     end_deg,
                     fill_col,
                 );
 
-                let p0 = polar_point(center, inner_r + 2.0, start_deg);
+                let p0 = polar_point(center, wedge_inner, start_deg);
                 let p1 = polar_point(center, radius, start_deg);
-                draw.add_line(p0, p1, rgba(0.72, 0.60, 0.36, 0.42 * alpha))
+                draw.add_line(p0, p1, rgba(0.72, 0.60, 0.36, 0.48 * alpha))
                     .thickness(1.2)
                     .build();
 
@@ -627,7 +635,7 @@ fn draw_radial_overlay(
                     );
                 }
 
-                let label_r = inner_r + (radius - inner_r) * 0.58;
+                let label_r = inner_r + (radius - inner_r) * 0.56;
                 let anchor = polar_point(center, label_r, center_deg);
                 draw_spell_label(
                     draw,
@@ -641,29 +649,10 @@ fn draw_radial_overlay(
                     alpha,
                 );
             }
-            ZoneGeometry::Center => {
-                let fill_col = slice_fill_color(spell, is_hovered, is_casting, alpha);
-                draw.add_circle(center, inner_r, fill_col)
-                    .filled(true)
-                    .num_segments(36)
-                    .build();
-                draw_spell_label(
-                    draw,
-                    ui,
-                    center,
-                    spell,
-                    spell_idx,
-                    "C",
-                    cfg,
-                    is_hovered,
-                    alpha,
-                );
-            }
-            ZoneGeometry::GridCell { .. } => {}
         }
     }
 
-    if !layout.has_center_slot() {
+    if inner_r > 0.0 {
         let dead_fill = if sample.touched && hovered_zone.is_none() {
             rgba(0.18, 0.16, 0.13, 0.92 * alpha)
         } else {
@@ -679,16 +668,8 @@ fn draw_radial_overlay(
             .build();
 
         let hovered_spell = hovered_zone
-            .and_then(|z| {
-                spell_index_for_zone(
-                    side,
-                    z,
-                    cfg.left_pad_layout,
-                    cfg.right_pad_layout,
-                    cfg.split_order,
-                )
-            })
-            .and_then(|idx| snap.attuned_spells.get(idx));
+            .filter(|&z| z < zones.len())
+            .and_then(|z| snap.attuned_spells.get(start_spell + z));
 
         let center_text = if let Some(sp) = hovered_spell {
             abbreviate_name(&sp.name, 13)
@@ -794,103 +775,6 @@ fn draw_radial_overlay(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_grid_overlay(
-    draw: &DrawListMut<'_>,
-    ui: &Ui,
-    side: PadSide,
-    _layout: PadLayout,
-    zones: &[PadZoneSpec],
-    cfg: &ModConfig,
-    snap: &HudSnapshot,
-    sample: PadSample,
-    hovered_zone: Option<usize>,
-    center: [f32; 2],
-    radius: f32,
-    alpha: f32,
-) {
-    let side_len = radius * 1.9;
-    let cell = side_len / 3.0;
-    let origin = [center[0] - side_len * 0.5, center[1] - side_len * 0.5];
-
-    draw.add_rect(
-        [origin[0] - 5.0, origin[1] - 5.0],
-        [origin[0] + side_len + 5.0, origin[1] + side_len + 5.0],
-        rgba(0.06, 0.055, 0.05, 0.82 * alpha),
-    )
-    .filled(true)
-    .rounding(8.0)
-    .build();
-
-    for spec in zones {
-        let ZoneGeometry::GridCell { col, row } = spec.geometry else {
-            continue;
-        };
-        let spell_idx = spell_index_for_zone(
-            side,
-            spec.zone_index,
-            cfg.left_pad_layout,
-            cfg.right_pad_layout,
-            cfg.split_order,
-        );
-        let spell = spell_idx.and_then(|i| snap.attuned_spells.get(i));
-        let is_hovered = hovered_zone == Some(spec.zone_index);
-        let is_casting = snap
-            .active_cast
-            .is_some_and(|(p, si)| p == side && spell_idx == Some(si));
-
-        let p0 = [
-            origin[0] + col as f32 * cell + 3.0,
-            origin[1] + row as f32 * cell + 3.0,
-        ];
-        let p1 = [
-            origin[0] + (col + 1) as f32 * cell - 3.0,
-            origin[1] + (row + 1) as f32 * cell - 3.0,
-        ];
-
-        draw.add_rect(p0, p1, slice_fill_color(spell, is_hovered, is_casting, alpha))
-            .filled(true)
-            .rounding(5.0)
-            .build();
-        draw.add_rect(
-            p0,
-            p1,
-            if is_hovered || is_casting {
-                rgba(0.98, 0.84, 0.44, 0.95 * alpha)
-            } else {
-                rgba(0.72, 0.60, 0.36, 0.48 * alpha)
-            },
-        )
-        .thickness(if is_hovered || is_casting { 2.4 } else { 1.1 })
-        .rounding(5.0)
-        .build();
-
-        let cell_center = [(p0[0] + p1[0]) * 0.5, (p0[1] + p1[1]) * 0.5];
-        draw_spell_label(
-            draw,
-            ui,
-            cell_center,
-            spell,
-            spell_idx,
-            spec.short_dir,
-            cfg,
-            is_hovered,
-            alpha,
-        );
-    }
-
-    if sample.touched {
-        let dot = [
-            center[0] + sample.x * (side_len * 0.5),
-            center[1] + sample.y * (side_len * 0.5),
-        ];
-        draw.add_circle(dot, 5.5, rgba(1.0, 0.92, 0.55, 0.95 * alpha))
-            .filled(true)
-            .num_segments(16)
-            .build();
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
 fn draw_spell_label(
     draw: &DrawListMut<'_>,
     ui: &Ui,
@@ -903,9 +787,10 @@ fn draw_spell_label(
     alpha: f32,
 ) {
     let Some(spell) = spell else {
-        let empty = match spell_idx {
-            Some(i) => format!("{} ({})", short_dir, i + 1),
-            None => short_dir.to_string(),
+        let empty = match (short_dir.is_empty(), spell_idx) {
+            (false, Some(i)) => format!("{} ({})", short_dir, i + 1),
+            (true, Some(i)) => format!("#{}", i + 1),
+            (_, None) => short_dir.to_string(),
         };
         draw_centered_text(draw, ui, anchor, &empty, rgba(0.48, 0.45, 0.40, 0.55 * alpha));
         return;
@@ -986,22 +871,31 @@ fn draw_annular_wedge(
     end_deg: f32,
     color: ImColor32,
 ) {
-    const STEPS: usize = 8;
-    for i in 0..STEPS {
-        let t0 = i as f32 / STEPS as f32;
-        let t1 = (i + 1) as f32 / STEPS as f32;
+    let steps = ((end_deg - start_deg).abs() / 6.0)
+        .ceil()
+        .clamp(6.0, 40.0) as usize;
+    for i in 0..steps {
+        let t0 = i as f32 / steps as f32;
+        let t1 = (i + 1) as f32 / steps as f32;
         let a0 = start_deg + (end_deg - start_deg) * t0;
         let a1 = start_deg + (end_deg - start_deg) * t1;
 
-        let pts = [
-            polar_point(center, inner_r, a0),
-            polar_point(center, outer_r, a0),
-            polar_point(center, outer_r, a1),
-            polar_point(center, inner_r, a1),
-        ];
-        draw.add_polyline(pts.to_vec(), color)
-            .filled(true)
-            .build();
+        if inner_r > 0.0 {
+            let pts = [
+                polar_point(center, inner_r, a0),
+                polar_point(center, outer_r, a0),
+                polar_point(center, outer_r, a1),
+                polar_point(center, inner_r, a1),
+            ];
+            draw.add_polyline(pts.to_vec(), color).filled(true).build();
+        } else {
+            let pts = [
+                center,
+                polar_point(center, outer_r, a0),
+                polar_point(center, outer_r, a1),
+            ];
+            draw.add_polyline(pts.to_vec(), color).filled(true).build();
+        }
     }
 }
 
@@ -1014,16 +908,16 @@ fn draw_arc_outline(
     color: ImColor32,
     thickness: f32,
 ) {
-    const STEPS: usize = 10;
-    let pts: Vec<[f32; 2]> = (0..=STEPS)
+    let steps = ((end_deg - start_deg).abs() / 6.0)
+        .ceil()
+        .clamp(8.0, 40.0) as usize;
+    let pts: Vec<[f32; 2]> = (0..=steps)
         .map(|i| {
-            let t = i as f32 / STEPS as f32;
+            let t = i as f32 / steps as f32;
             polar_point(center, radius, start_deg + (end_deg - start_deg) * t)
         })
         .collect();
-    draw.add_polyline(pts, color)
-        .thickness(thickness)
-        .build();
+    draw.add_polyline(pts, color).thickness(thickness).build();
 }
 
 fn polar_point(center: [f32; 2], radius: f32, angle_deg: f32) -> [f32; 2] {

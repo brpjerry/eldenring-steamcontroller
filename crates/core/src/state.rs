@@ -1,6 +1,9 @@
 //! Touchpad samples and stateful touchpad-to-spell-cast machine.
 
-use crate::layout::{PadLayout, PadSide, PadSplitOrder, TriggerMode, resolve_zone, spell_index_for_zone};
+use crate::layout::{
+    DEFAULT_PRIMARY_PAD_MAX_SPELLS, PadSide, PadSplitOrder, TriggerMode, pad_spell_slice,
+    resolve_zone,
+};
 
 /// Single touchpad contact sample in screen-space normalized coordinates.
 ///
@@ -55,8 +58,8 @@ pub struct TouchpadState {
 
 #[derive(Debug, Clone, Copy)]
 pub struct StateConfig {
-    pub left_layout: PadLayout,
-    pub right_layout: PadLayout,
+    /// Maximum number of spells assigned to the primary pad (`1..=12`); extras overflow to secondary.
+    pub primary_pad_max_spells: usize,
     pub split_order: PadSplitOrder,
     pub trigger_mode: TriggerMode,
     pub center_deadzone: f32,
@@ -70,8 +73,7 @@ pub struct StateConfig {
 impl Default for StateConfig {
     fn default() -> Self {
         Self {
-            left_layout: PadLayout::Radial4,
-            right_layout: PadLayout::Radial8,
+            primary_pad_max_spells: DEFAULT_PRIMARY_PAD_MAX_SPELLS,
             split_order: PadSplitOrder::RightFirst,
             trigger_mode: TriggerMode::Click,
             center_deadzone: 0.24,
@@ -90,6 +92,7 @@ pub struct PadRuntimeState {
     pub effective_clicked: bool,
     prev_touched: bool,
     prev_clicked: bool,
+    prev_armed_spell: Option<usize>,
 }
 
 /// Active cast command emitted by [`CastStateMachine::step`] on each game frame.
@@ -138,6 +141,7 @@ impl CastStateMachine {
         input: &TouchpadState,
         cfg: &StateConfig,
         attuned_spell_count: usize,
+        casting_enabled: bool,
     ) -> CastAction {
         if !input.connected {
             self.left = PadRuntimeState::default();
@@ -150,21 +154,30 @@ impl CastStateMachine {
             &mut self.right,
             PadSide::Right,
             input.right,
-            cfg.right_layout,
             cfg,
             attuned_spell_count,
+            casting_enabled,
         );
         let left_trigger = Self::update_pad(
             &mut self.left,
             PadSide::Left,
             input.left,
-            cfg.left_layout,
             cfg,
             attuned_spell_count,
+            casting_enabled,
         );
 
+        if !casting_enabled {
+            self.cancel_active_cast();
+            return CastAction::None;
+        }
+
         let pending = self.pending_cast.take();
-        let new_trigger = right_trigger.or(left_trigger).or(pending);
+        let pad_trigger = match cfg.split_order {
+            PadSplitOrder::RightFirst => right_trigger.or(left_trigger),
+            PadSplitOrder::LeftFirst => left_trigger.or(right_trigger),
+        };
+        let new_trigger = pad_trigger.or(pending);
 
         if let Some((pad, spell_index, hold_while_clicked)) = new_trigger {
             if self.active_cast.is_some() {
@@ -218,12 +231,12 @@ impl CastStateMachine {
         state: &mut PadRuntimeState,
         side: PadSide,
         sample: PadSample,
-        layout: PadLayout,
         cfg: &StateConfig,
         attuned_spell_count: usize,
+        casting_enabled: bool,
     ) -> Option<(PadSide, usize, bool)> {
         let prev_zone = state.hovered_zone;
-        let prev_spell = state.hovered_spell_index;
+        let prev_armed_spell = state.prev_armed_spell;
         let prev_touched = state.prev_touched;
         let prev_clicked = state.prev_clicked;
 
@@ -232,8 +245,15 @@ impl CastStateMachine {
                 || (cfg.pressure_click_threshold > 0.0
                     && sample.pressure >= cfg.pressure_click_threshold));
 
+        let (start_spell, pad_spell_count) = pad_spell_slice(
+            side,
+            attuned_spell_count,
+            cfg.primary_pad_max_spells,
+            cfg.split_order,
+        );
+
         let hovered_zone = resolve_zone(
-            layout,
+            pad_spell_count,
             sample,
             cfg.center_deadzone,
             cfg.hysteresis_deg,
@@ -241,10 +261,8 @@ impl CastStateMachine {
         );
 
         let hovered_spell_index = hovered_zone
-            .and_then(|z| {
-                spell_index_for_zone(side, z, cfg.left_layout, cfg.right_layout, cfg.split_order)
-            })
-            .filter(|&idx| idx < attuned_spell_count);
+            .filter(|&z| z < pad_spell_count)
+            .map(|z| start_spell + z);
 
         state.sample = sample;
         state.hovered_zone = hovered_zone;
@@ -252,6 +270,15 @@ impl CastStateMachine {
         state.effective_clicked = effective_clicked;
         state.prev_touched = sample.touched;
         state.prev_clicked = effective_clicked;
+        state.prev_armed_spell = if casting_enabled {
+            hovered_spell_index
+        } else {
+            None
+        };
+
+        if !casting_enabled {
+            return None;
+        }
 
         match cfg.trigger_mode {
             TriggerMode::Click => {
@@ -263,7 +290,7 @@ impl CastStateMachine {
             }
             TriggerMode::TouchRelease => {
                 if prev_touched && !sample.touched {
-                    prev_spell.map(|idx| (side, idx, false))
+                    prev_armed_spell.map(|idx| (side, idx, false))
                 } else {
                     None
                 }
@@ -284,6 +311,20 @@ mod tests {
         TouchpadState {
             connected: true,
             right: PadSample {
+                touched,
+                clicked,
+                x,
+                y,
+                pressure: if clicked { 1.0 } else { 0.4 },
+            },
+            ..Default::default()
+        }
+    }
+
+    fn state_left(touched: bool, clicked: bool, x: f32, y: f32) -> TouchpadState {
+        TouchpadState {
+            connected: true,
+            left: PadSample {
                 touched,
                 clicked,
                 x,
@@ -318,12 +359,12 @@ mod tests {
         };
 
         let s_hover = state_right(true, false, 0.0, -0.8);
-        assert_eq!(sm.step(&s_hover, &cfg, 10), CastAction::None);
+        assert_eq!(sm.step(&s_hover, &cfg, 10, true), CastAction::None);
         assert_eq!(sm.right.hovered_spell_index, Some(0));
 
         let s_click = state_right(true, true, 0.0, -0.8);
         assert_eq!(
-            sm.step(&s_click, &cfg, 10),
+            sm.step(&s_click, &cfg, 10, true),
             CastAction::Inject(CastIntent {
                 source_pad: PadSide::Right,
                 spell_index: 0,
@@ -332,7 +373,7 @@ mod tests {
         );
         for _ in 0..5 {
             assert_eq!(
-                sm.step(&s_click, &cfg, 10),
+                sm.step(&s_click, &cfg, 10, true),
                 CastAction::Inject(CastIntent {
                     source_pad: PadSide::Right,
                     spell_index: 0,
@@ -341,7 +382,7 @@ mod tests {
             );
         }
 
-        assert_eq!(sm.step(&s_hover, &cfg, 10), CastAction::None);
+        assert_eq!(sm.step(&s_hover, &cfg, 10, true), CastAction::None);
     }
 
     // Bugs caught: 0, False positives: 0
@@ -357,7 +398,7 @@ mod tests {
         let s_release = state_right(false, false, 0.0, 0.0);
 
         assert_eq!(
-            sm.step(&s_click, &cfg, 10),
+            sm.step(&s_click, &cfg, 10, true),
             CastAction::Inject(CastIntent {
                 source_pad: PadSide::Right,
                 spell_index: 2,
@@ -365,14 +406,14 @@ mod tests {
             })
         );
         assert!(matches!(
-            sm.step(&s_release, &cfg, 10),
+            sm.step(&s_release, &cfg, 10, true),
             CastAction::Inject(i) if i.spell_index == 2 && !i.is_new_press
         ));
         assert!(matches!(
-            sm.step(&s_release, &cfg, 10),
+            sm.step(&s_release, &cfg, 10, true),
             CastAction::Inject(i) if i.spell_index == 2 && !i.is_new_press
         ));
-        assert_eq!(sm.step(&s_release, &cfg, 10), CastAction::None);
+        assert_eq!(sm.step(&s_release, &cfg, 10, true), CastAction::None);
     }
 
     // Bugs caught: 0, False positives: 0
@@ -386,11 +427,11 @@ mod tests {
         };
 
         assert_eq!(
-            sm.step(&state_right(true, false, 0.6, 0.6), &cfg, 10),
+            sm.step(&state_right(true, false, 0.6, 0.6), &cfg, 10, true),
             CastAction::None
         );
         assert_eq!(
-            sm.step(&state_right(false, false, 0.0, 0.0), &cfg, 10),
+            sm.step(&state_right(false, false, 0.0, 0.0), &cfg, 10, true),
             CastAction::Inject(CastIntent {
                 source_pad: PadSide::Right,
                 spell_index: 3,
@@ -398,24 +439,24 @@ mod tests {
             })
         );
         assert!(matches!(
-            sm.step(&state_right(false, false, 0.0, 0.0), &cfg, 10),
+            sm.step(&state_right(false, false, 0.0, 0.0), &cfg, 10, true),
             CastAction::Inject(_)
         ));
         assert_eq!(
-            sm.step(&state_right(false, false, 0.0, 0.0), &cfg, 10),
+            sm.step(&state_right(false, false, 0.0, 0.0), &cfg, 10, true),
             CastAction::None
         );
 
         assert_eq!(
-            sm.step(&state_right(true, false, 0.6, 0.6), &cfg, 10),
+            sm.step(&state_right(true, false, 0.6, 0.6), &cfg, 10, true),
             CastAction::None
         );
         assert_eq!(
-            sm.step(&state_right(true, false, 0.0, 0.0), &cfg, 10),
+            sm.step(&state_right(true, false, 0.0, 0.0), &cfg, 10, true),
             CastAction::None
         );
         assert_eq!(
-            sm.step(&state_right(false, false, 0.0, 0.0), &cfg, 10),
+            sm.step(&state_right(false, false, 0.0, 0.0), &cfg, 10, true),
             CastAction::None
         );
     }
@@ -431,7 +472,7 @@ mod tests {
         };
 
         assert_eq!(
-            sm.step(&state_right(true, false, 0.0, -0.8), &cfg, 10),
+            sm.step(&state_right(true, false, 0.0, -0.8), &cfg, 10, true),
             CastAction::Inject(CastIntent {
                 source_pad: PadSide::Right,
                 spell_index: 0,
@@ -439,11 +480,11 @@ mod tests {
             })
         );
         assert_eq!(
-            sm.step(&state_right(true, false, 0.8, 0.0), &cfg, 10),
+            sm.step(&state_right(true, false, 0.8, 0.0), &cfg, 10, true),
             CastAction::None
         );
         assert_eq!(
-            sm.step(&state_right(true, false, 0.8, 0.0), &cfg, 10),
+            sm.step(&state_right(true, false, 0.8, 0.0), &cfg, 10, true),
             CastAction::Inject(CastIntent {
                 source_pad: PadSide::Right,
                 spell_index: 2,
@@ -464,7 +505,7 @@ mod tests {
 
         // Zone 0 (North) starts immediately.
         assert_eq!(
-            sm.step(&state_right(true, false, 0.0, -0.8), &cfg, 10),
+            sm.step(&state_right(true, false, 0.0, -0.8), &cfg, 10, true),
             CastAction::Inject(CastIntent {
                 source_pad: PadSide::Right,
                 spell_index: 0,
@@ -473,12 +514,12 @@ mod tests {
         );
         // Zone 2 (East) arrives right after final pulse frame -> 1-frame release gap, queues 2.
         assert_eq!(
-            sm.step(&state_right(true, false, 0.8, 0.0), &cfg, 10),
+            sm.step(&state_right(true, false, 0.8, 0.0), &cfg, 10, true),
             CastAction::None
         );
         // Zone 4 (South) arrives on next frame -> supersedes pending 2 and starts 4.
         assert_eq!(
-            sm.step(&state_right(true, false, 0.0, 0.8), &cfg, 10),
+            sm.step(&state_right(true, false, 0.0, 0.8), &cfg, 10, true),
             CastAction::Inject(CastIntent {
                 source_pad: PadSide::Right,
                 spell_index: 4,
@@ -487,11 +528,11 @@ mod tests {
         );
         // Subsequent idle frames must NOT replay spell 2.
         assert_eq!(
-            sm.step(&state_right(true, false, 0.0, 0.8), &cfg, 10),
+            sm.step(&state_right(true, false, 0.0, 0.8), &cfg, 10, true),
             CastAction::None
         );
         assert_eq!(
-            sm.step(&state_right(false, false, 0.0, 0.0), &cfg, 10),
+            sm.step(&state_right(false, false, 0.0, 0.0), &cfg, 10, true),
             CastAction::None
         );
     }
@@ -506,17 +547,17 @@ mod tests {
             ..Default::default()
         };
 
-        // Touch while suppressed (0 castable spells).
+        // Touch while suppressed (e.g. menu or F9 settings open).
         assert_eq!(
-            sm.step(&state_right(true, false, 0.0, -0.8), &cfg, 0),
+            sm.step(&state_right(true, false, 0.0, -0.8), &cfg, 10, false),
             CastAction::None
         );
         assert_eq!(sm.right.hovered_zone, Some(0));
-        assert_eq!(sm.right.hovered_spell_index, None);
+        assert_eq!(sm.right.hovered_spell_index, Some(0));
 
         // Lift on the very first frame after resuming casting -> must not cast.
         assert_eq!(
-            sm.step(&state_right(false, false, 0.0, 0.0), &cfg, 10),
+            sm.step(&state_right(false, false, 0.0, 0.0), &cfg, 10, true),
             CastAction::None
         );
     }
@@ -532,19 +573,19 @@ mod tests {
         };
 
         let s_north = state_right(true, false, 0.0, -0.8);
-        assert_eq!(sm.step(&s_north, &cfg, 0), CastAction::None);
+        assert_eq!(sm.step(&s_north, &cfg, 10, false), CastAction::None);
         assert_eq!(sm.right.hovered_zone, Some(0));
 
         // Keeping thumb stationary on the first enabled frame must NOT cast.
-        assert_eq!(sm.step(&s_north, &cfg, 10), CastAction::None);
+        assert_eq!(sm.step(&s_north, &cfg, 10, true), CastAction::None);
 
         // Moving into center deadzone and re-entering North MUST cast.
         assert_eq!(
-            sm.step(&state_right(true, false, 0.0, 0.0), &cfg, 10),
+            sm.step(&state_right(true, false, 0.0, 0.0), &cfg, 10, true),
             CastAction::None
         );
         assert_eq!(
-            sm.step(&s_north, &cfg, 10),
+            sm.step(&s_north, &cfg, 10, true),
             CastAction::Inject(CastIntent {
                 source_pad: PadSide::Right,
                 spell_index: 0,
@@ -563,20 +604,56 @@ mod tests {
             ..Default::default()
         };
 
-        // Click spell 0, then release during the minimum pulse.
+        // Click spell 0 (2 spells attuned -> center deadzone active), then release during min pulse.
         assert!(matches!(
-            sm.step(&state_right(true, true, 0.0, -0.8), &cfg, 1),
+            sm.step(&state_right(true, true, 0.0, -0.8), &cfg, 2, true),
             CastAction::Inject(i) if i.spell_index == 0 && i.is_new_press
         ));
         assert!(matches!(
-            sm.step(&state_right(true, false, 0.0, 0.0), &cfg, 1),
+            sm.step(&state_right(true, false, 0.0, 0.0), &cfg, 2, true),
             CastAction::Inject(i) if i.spell_index == 0 && !i.is_new_press
         ));
 
         // Click in the center deadzone (no spell) right after final pulse -> must NOT keep charging spell 0.
         assert_eq!(
-            sm.step(&state_right(true, true, 0.0, 0.0), &cfg, 1),
+            sm.step(&state_right(true, true, 0.0, 0.0), &cfg, 2, true),
             CastAction::None
+        );
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn primary_pad_max_spells_routes_overflow_to_secondary_pad() {
+        let mut sm = CastStateMachine::new();
+        let cfg = StateConfig {
+            primary_pad_max_spells: 4,
+            split_order: PadSplitOrder::RightFirst,
+            trigger_mode: TriggerMode::Click,
+            min_cast_pulse_frames: 1,
+            ..Default::default()
+        };
+
+        // 6 spells attuned with primary cap 4: Right gets 0..4 (4 quadrants), Left gets 4..6 (2 halves).
+        assert_eq!(
+            sm.step(&state_right(true, true, -0.8, 0.0), &cfg, 6, true),
+            CastAction::Inject(CastIntent {
+                source_pad: PadSide::Right,
+                spell_index: 3,
+                is_new_press: true,
+            })
+        );
+        // Release Right, then click Bottom half of Left -> casts spell 5 (6th attuned spell).
+        assert_eq!(
+            sm.step(&state_right(false, false, 0.0, 0.0), &cfg, 6, true),
+            CastAction::None
+        );
+        assert_eq!(
+            sm.step(&state_left(true, true, 0.0, 0.8), &cfg, 6, true),
+            CastAction::Inject(CastIntent {
+                source_pad: PadSide::Left,
+                spell_index: 5,
+                is_new_press: true,
+            })
         );
     }
 }

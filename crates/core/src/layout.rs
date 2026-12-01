@@ -1,8 +1,14 @@
-//! Touchpad zone layouts, spell-slot splitting, and coordinate-to-zone resolution.
+//! Dynamic touchpad zone partitioning, primary-pad spell cap, and coordinate-to-zone resolution.
 
 use serde::{Deserialize, Serialize};
 
 use crate::state::PadSample;
+
+/// Maximum configurable spells assigned to the primary touchpad before overflowing.
+pub const MAX_PRIMARY_PAD_SPELLS: usize = 12;
+
+/// Default maximum spells assigned to the primary touchpad before overflowing.
+pub const DEFAULT_PRIMARY_PAD_MAX_SPELLS: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PadSide {
@@ -73,82 +79,13 @@ impl TriggerMode {
     }
 }
 
-/// Spatial division of a single Steam Controller touchpad into spell zones.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum PadLayout {
-    Disabled,
-    /// 4 cardinal radial wedges (N, E, S, W) with a cancel deadzone in the center.
-    Radial4,
-    /// Center button + 4 cardinal radial wedges (Center, N, E, S, W).
-    Radial4WithCenter,
-    /// 8 radial wedges including diagonals (N, NE, E, SE, S, SW, W, NW) with a cancel deadzone.
-    Radial8,
-    /// Center button + 8 radial wedges including diagonals (9 slots total).
-    Radial8WithCenter,
-    /// 3x3 square grid (9 slots total, matching the Steam Controller's square trackpad).
-    Grid3x3,
-}
-
-impl PadLayout {
-    pub const ALL: [PadLayout; 6] = [
-        PadLayout::Disabled,
-        PadLayout::Radial4,
-        PadLayout::Radial4WithCenter,
-        PadLayout::Radial8,
-        PadLayout::Radial8WithCenter,
-        PadLayout::Grid3x3,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            PadLayout::Disabled => "Disabled (0 slots)",
-            PadLayout::Radial4 => "4-Way Radial + Deadzone (4 slots)",
-            PadLayout::Radial4WithCenter => "4-Way + Center (5 slots)",
-            PadLayout::Radial8 => "8-Way Radial + Deadzone (8 slots)",
-            PadLayout::Radial8WithCenter => "8-Way + Center (9 slots)",
-            PadLayout::Grid3x3 => "3x3 Grid (9 slots)",
-        }
-    }
-
-    pub fn zone_count(self) -> usize {
-        match self {
-            PadLayout::Disabled => 0,
-            PadLayout::Radial4 => 4,
-            PadLayout::Radial4WithCenter => 5,
-            PadLayout::Radial8 => 8,
-            PadLayout::Radial8WithCenter => 9,
-            PadLayout::Grid3x3 => 9,
-        }
-    }
-
-    pub fn is_grid(self) -> bool {
-        matches!(self, PadLayout::Grid3x3)
-    }
-
-    pub fn has_center_slot(self) -> bool {
-        matches!(
-            self,
-            PadLayout::Radial4WithCenter | PadLayout::Radial8WithCenter
-        )
-    }
-
-    pub fn radial_wedge_count(self) -> usize {
-        match self {
-            PadLayout::Radial4 | PadLayout::Radial4WithCenter => 4,
-            PadLayout::Radial8 | PadLayout::Radial8WithCenter => 8,
-            PadLayout::Disabled | PadLayout::Grid3x3 => 0,
-        }
-    }
-}
-
-/// Controls which pad gets the first batch of attuned spell slots.
+/// Controls which pad gets the first batch of attuned spell slots before overflowing.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PadSplitOrder {
-    /// Right pad gets slots `0..right_zones`, overflow spills to Left pad.
-    /// Default so most spells fit on the right pad alone via diagonals.
+    /// Right pad gets slots `0..primary_pad_max_spells`, overflow spills to Left pad.
     #[default]
     RightFirst,
-    /// Left pad gets slots `0..left_zones`, overflow spills to Right pad.
+    /// Left pad gets slots `0..primary_pad_max_spells`, overflow spills to Right pad.
     LeftFirst,
 }
 
@@ -161,17 +98,29 @@ impl PadSplitOrder {
             PadSplitOrder::LeftFirst => "Left Pad First (Overflow -> Right)",
         }
     }
+
+    pub fn primary_pad(self) -> PadSide {
+        match self {
+            PadSplitOrder::RightFirst => PadSide::Right,
+            PadSplitOrder::LeftFirst => PadSide::Left,
+        }
+    }
+
+    pub fn secondary_pad(self) -> PadSide {
+        match self {
+            PadSplitOrder::RightFirst => PadSide::Left,
+            PadSplitOrder::LeftFirst => PadSide::Right,
+        }
+    }
 }
 
 /// Describes a single visual/logical zone on a pad for both hit-testing and overlay drawing.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ZoneGeometry {
-    /// Center circle with normalized radius `0..=deadzone`.
-    Center,
+    /// Entire usable pad surface (used when a pad has exactly 1 assigned spell).
+    FullPad,
     /// Angular wedge centered at `center_deg` (0 deg = North, clockwise) spanning `span_deg`.
     Wedge { center_deg: f32, span_deg: f32 },
-    /// Cell `(col, row)` in a 3x3 grid (`0..3`, left-to-right, top-to-bottom).
-    GridCell { col: usize, row: usize },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -181,126 +130,44 @@ pub struct PadZoneSpec {
     pub geometry: ZoneGeometry,
 }
 
-/// Returns the ordered zone specifications for a given `PadLayout`.
-pub fn layout_zones(layout: PadLayout) -> Vec<PadZoneSpec> {
-    match layout {
-        PadLayout::Disabled => Vec::new(),
-        PadLayout::Radial4 => vec![
-            PadZoneSpec {
-                zone_index: 0,
-                short_dir: "N",
-                geometry: ZoneGeometry::Wedge {
-                    center_deg: 0.0,
-                    span_deg: 90.0,
-                },
-            },
-            PadZoneSpec {
-                zone_index: 1,
-                short_dir: "E",
-                geometry: ZoneGeometry::Wedge {
-                    center_deg: 90.0,
-                    span_deg: 90.0,
-                },
-            },
-            PadZoneSpec {
-                zone_index: 2,
-                short_dir: "S",
-                geometry: ZoneGeometry::Wedge {
-                    center_deg: 180.0,
-                    span_deg: 90.0,
-                },
-            },
-            PadZoneSpec {
-                zone_index: 3,
-                short_dir: "W",
-                geometry: ZoneGeometry::Wedge {
-                    center_deg: 270.0,
-                    span_deg: 90.0,
-                },
-            },
-        ],
-        PadLayout::Radial4WithCenter => vec![
-            PadZoneSpec {
-                zone_index: 0,
-                short_dir: "C",
-                geometry: ZoneGeometry::Center,
-            },
-            PadZoneSpec {
-                zone_index: 1,
-                short_dir: "N",
-                geometry: ZoneGeometry::Wedge {
-                    center_deg: 0.0,
-                    span_deg: 90.0,
-                },
-            },
-            PadZoneSpec {
-                zone_index: 2,
-                short_dir: "E",
-                geometry: ZoneGeometry::Wedge {
-                    center_deg: 90.0,
-                    span_deg: 90.0,
-                },
-            },
-            PadZoneSpec {
-                zone_index: 3,
-                short_dir: "S",
-                geometry: ZoneGeometry::Wedge {
-                    center_deg: 180.0,
-                    span_deg: 90.0,
-                },
-            },
-            PadZoneSpec {
-                zone_index: 4,
-                short_dir: "W",
-                geometry: ZoneGeometry::Wedge {
-                    center_deg: 270.0,
-                    span_deg: 90.0,
-                },
-            },
-        ],
-        PadLayout::Radial8 => {
-            const DIRS: [&str; 8] = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"];
-            DIRS.iter()
-                .enumerate()
-                .map(|(i, &short_dir)| PadZoneSpec {
-                    zone_index: i,
-                    short_dir,
-                    geometry: ZoneGeometry::Wedge {
-                        center_deg: i as f32 * 45.0,
-                        span_deg: 45.0,
-                    },
-                })
-                .collect()
-        }
-        PadLayout::Radial8WithCenter => {
-            const DIRS: [&str; 8] = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"];
-            let mut out = Vec::with_capacity(9);
-            out.push(PadZoneSpec {
-                zone_index: 0,
-                short_dir: "C",
-                geometry: ZoneGeometry::Center,
-            });
-            for (i, &short_dir) in DIRS.iter().enumerate() {
-                out.push(PadZoneSpec {
-                    zone_index: i + 1,
-                    short_dir,
-                    geometry: ZoneGeometry::Wedge {
-                        center_deg: i as f32 * 45.0,
-                        span_deg: 45.0,
-                    },
-                });
-            }
-            out
-        }
-        PadLayout::Grid3x3 => {
-            const DIRS: [&str; 9] = ["NW", "N", "NE", "W", "C", "E", "SW", "S", "SE"];
-            (0..9)
+/// Returns `(start_spell_index, spell_count)` assigned to `pad` for the given
+/// `attuned_spell_count`, `primary_pad_max_spells` (clamped to `1..=12`), and `split_order`.
+pub fn pad_spell_slice(
+    pad: PadSide,
+    attuned_spell_count: usize,
+    primary_pad_max_spells: usize,
+    split_order: PadSplitOrder,
+) -> (usize, usize) {
+    let cap = primary_pad_max_spells.clamp(1, MAX_PRIMARY_PAD_SPELLS);
+    let primary_count = attuned_spell_count.min(cap);
+    let secondary_count = attuned_spell_count.saturating_sub(primary_count);
+
+    if pad == split_order.primary_pad() {
+        (0, primary_count)
+    } else {
+        (primary_count, secondary_count)
+    }
+}
+
+/// Returns the dynamic zone specifications partitioning a pad cleanly across `spell_count`
+/// assigned spells with no empty wasted slots.
+pub fn dynamic_zones(spell_count: usize) -> Vec<PadZoneSpec> {
+    match spell_count {
+        0 => Vec::new(),
+        1 => vec![PadZoneSpec {
+            zone_index: 0,
+            short_dir: "ALL",
+            geometry: ZoneGeometry::FullPad,
+        }],
+        n => {
+            let step = 360.0 / n as f32;
+            (0..n)
                 .map(|i| PadZoneSpec {
                     zone_index: i,
-                    short_dir: DIRS[i],
-                    geometry: ZoneGeometry::GridCell {
-                        col: i % 3,
-                        row: i / 3,
+                    short_dir: short_dir_label(n, i),
+                    geometry: ZoneGeometry::Wedge {
+                        center_deg: i as f32 * step,
+                        span_deg: step,
                     },
                 })
                 .collect()
@@ -308,63 +175,65 @@ pub fn layout_zones(layout: PadLayout) -> Vec<PadZoneSpec> {
     }
 }
 
-/// Resolves a touchpad sample into a zone index for `layout`.
+fn short_dir_label(total: usize, index: usize) -> &'static str {
+    match total {
+        2 => match index {
+            0 => "TOP",
+            1 => "BOT",
+            _ => "",
+        },
+        4 => match index {
+            0 => "N",
+            1 => "E",
+            2 => "S",
+            3 => "W",
+            _ => "",
+        },
+        8 => {
+            const DIRS: [&str; 8] = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"];
+            DIRS.get(index).copied().unwrap_or("")
+        }
+        _ => "",
+    }
+}
+
+/// Resolves a touchpad sample into a zone index `0..zone_count` for a dynamically partitioned pad.
 ///
-/// Uses `previous_zone` and `hysteresis_deg` to prevent boundary jitter when the thumb
-/// hovers near the edge between two radial wedges (especially diagonals).
+/// - `zone_count == 0`: always returns `None` (pad inactive).
+/// - `zone_count == 1`: entire usable pad maps to `Some(0)`.
+/// - `zone_count >= 2`: partitions into `zone_count` equal angular sectors starting at North (`0 deg`)
+///   clockwise, respecting `center_deadzone` and `hysteresis_deg` (clamped to 35% of sector width).
 pub fn resolve_zone(
-    layout: PadLayout,
+    zone_count: usize,
     sample: PadSample,
     center_deadzone: f32,
     hysteresis_deg: f32,
     previous_zone: Option<usize>,
 ) -> Option<usize> {
-    if !sample.touched || layout == PadLayout::Disabled {
+    if !sample.touched || zone_count == 0 {
         return None;
     }
-
-    if layout == PadLayout::Grid3x3 {
-        let margin = (hysteresis_deg / 180.0).clamp(0.0, 0.12);
-        let prev_col = previous_zone.map(|z| z % 3);
-        let prev_row = previous_zone.map(|z| z / 3);
-
-        let col = grid_axis_bucket(sample.x, prev_col, margin);
-        let row = grid_axis_bucket(sample.y, prev_row, margin);
-        return Some(row * 3 + col);
+    if zone_count == 1 {
+        return Some(0);
     }
 
     let radius = sample.radius();
-    let deadzone = center_deadzone.clamp(0.05, 0.75);
-    let radial_hyst = 0.03;
-
-    let prev_is_center = layout.has_center_slot() && previous_zone == Some(0);
-    let in_center = if prev_is_center {
-        radius < deadzone + radial_hyst
-    } else {
-        radius < deadzone
-    };
-
-    if in_center {
-        return if layout.has_center_slot() {
-            Some(0)
-        } else {
-            None
-        };
+    let deadzone = center_deadzone.clamp(0.0, 0.75);
+    if deadzone > 0.0 && radius < deadzone {
+        return None;
+    }
+    if radius == 0.0 {
+        return Some(previous_zone.filter(|&p| p < zone_count).unwrap_or(0));
     }
 
-    let wedges = layout.radial_wedge_count();
-    let step = 360.0 / wedges as f32;
-    let offset = if layout.has_center_slot() { 1 } else { 0 };
-
+    let step = 360.0 / zone_count as f32;
     // Screen-space clockwise angle from North (0, -1).
     let angle_deg = sample.x.atan2(-sample.y).to_degrees().rem_euclid(360.0);
 
     if let Some(prev) = previous_zone
-        && prev >= offset
-        && prev < offset + wedges
+        && prev < zone_count
     {
-        let prev_wedge = prev - offset;
-        let prev_center = prev_wedge as f32 * step;
+        let prev_center = prev as f32 * step;
         let diff = shortest_angular_distance_deg(angle_deg, prev_center);
         let half_span = step * 0.5 + hysteresis_deg.clamp(0.0, step * 0.35);
         if diff <= half_span {
@@ -372,27 +241,8 @@ pub fn resolve_zone(
         }
     }
 
-    let wedge = (((angle_deg + step * 0.5) / step).floor() as usize) % wedges;
-    Some(offset + wedge)
-}
-
-fn grid_axis_bucket(coord: f32, prev: Option<usize>, margin: f32) -> usize {
-    let lo = -1.0 / 3.0;
-    let hi = 1.0 / 3.0;
-    match prev {
-        Some(0) if coord < lo + margin => 0,
-        Some(2) if coord > hi - margin => 2,
-        Some(1) if coord > lo - margin && coord < hi + margin => 1,
-        _ => {
-            if coord < lo {
-                0
-            } else if coord > hi {
-                2
-            } else {
-                1
-            }
-        }
-    }
+    let wedge = (((angle_deg + step * 0.5) / step).floor() as usize) % zone_count;
+    Some(wedge)
 }
 
 fn shortest_angular_distance_deg(a: f32, b: f32) -> f32 {
@@ -403,32 +253,21 @@ fn shortest_angular_distance_deg(a: f32, b: f32) -> f32 {
     d
 }
 
-/// Maps `(pad, zone_index)` to a compacted attuned spell index (`0..14`) based on
-/// the configured pad layouts and split order.
+/// Maps `(pad, zone_index)` to a compacted attuned spell index (`0..attuned_spell_count`).
 pub fn spell_index_for_zone(
     pad: PadSide,
     zone_index: usize,
-    left_layout: PadLayout,
-    right_layout: PadLayout,
+    attuned_spell_count: usize,
+    primary_pad_max_spells: usize,
     split_order: PadSplitOrder,
 ) -> Option<usize> {
-    let left_count = left_layout.zone_count();
-    let right_count = right_layout.zone_count();
-
-    match (split_order, pad) {
-        (PadSplitOrder::RightFirst, PadSide::Right) => {
-            (zone_index < right_count).then_some(zone_index)
-        }
-        (PadSplitOrder::RightFirst, PadSide::Left) => {
-            (zone_index < left_count).then(|| right_count + zone_index)
-        }
-        (PadSplitOrder::LeftFirst, PadSide::Left) => {
-            (zone_index < left_count).then_some(zone_index)
-        }
-        (PadSplitOrder::LeftFirst, PadSide::Right) => {
-            (zone_index < right_count).then(|| left_count + zone_index)
-        }
-    }
+    let (start, count) = pad_spell_slice(
+        pad,
+        attuned_spell_count,
+        primary_pad_max_spells,
+        split_order,
+    );
+    (zone_index < count).then_some(start + zone_index)
 }
 
 /// A single non-empty attuned spell entry compacted from `EquipMagicData.entries[14]`.
@@ -471,193 +310,167 @@ mod tests {
 
     // Bugs caught: 0, False positives: 0
     #[test]
-    fn radial8_resolves_cardinals_diagonals_and_center_deadzone() {
-        assert_eq!(
-            resolve_zone(PadLayout::Radial8, touch(0.0, 0.0), 0.25, 5.0, None),
-            None
-        );
-        assert_eq!(
-            resolve_zone(PadLayout::Radial8, touch(0.1, -0.1), 0.25, 5.0, None),
-            None
-        );
+    fn dynamic_split_zero_and_one_spell_cover_inactive_and_full_pad() {
+        assert!(dynamic_zones(0).is_empty());
+        assert_eq!(resolve_zone(0, touch(0.0, -0.8), 0.24, 6.0, None), None);
 
-        assert_eq!(
-            resolve_zone(PadLayout::Radial8, touch(0.0, -0.8), 0.25, 5.0, None),
-            Some(0)
-        );
-        assert_eq!(
-            resolve_zone(PadLayout::Radial8, touch(0.6, -0.6), 0.25, 5.0, None),
-            Some(1)
-        );
-        assert_eq!(
-            resolve_zone(PadLayout::Radial8, touch(0.8, 0.0), 0.25, 5.0, None),
-            Some(2)
-        );
-        assert_eq!(
-            resolve_zone(PadLayout::Radial8, touch(0.6, 0.6), 0.25, 5.0, None),
-            Some(3)
-        );
-        assert_eq!(
-            resolve_zone(PadLayout::Radial8, touch(0.0, 0.8), 0.25, 5.0, None),
-            Some(4)
-        );
-        assert_eq!(
-            resolve_zone(PadLayout::Radial8, touch(-0.6, 0.6), 0.25, 5.0, None),
-            Some(5)
-        );
-        assert_eq!(
-            resolve_zone(PadLayout::Radial8, touch(-0.8, 0.0), 0.25, 5.0, None),
-            Some(6)
-        );
-        assert_eq!(
-            resolve_zone(PadLayout::Radial8, touch(-0.6, -0.6), 0.25, 5.0, None),
-            Some(7)
-        );
+        let one = dynamic_zones(1);
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].geometry, ZoneGeometry::FullPad);
+        // Full pad maps everywhere — including center — to spell 0.
+        assert_eq!(resolve_zone(1, touch(0.0, 0.0), 0.24, 6.0, None), Some(0));
+        assert_eq!(resolve_zone(1, touch(-0.9, 0.9), 0.24, 6.0, None), Some(0));
     }
 
     // Bugs caught: 0, False positives: 0
     #[test]
-    fn radial8_with_center_maps_center_to_zero_and_shifts_wedges() {
+    fn dynamic_split_two_spells_divides_pad_into_two_halves() {
+        let two = dynamic_zones(2);
+        assert_eq!(two.len(), 2);
         assert_eq!(
-            resolve_zone(
-                PadLayout::Radial8WithCenter,
-                touch(0.0, 0.0),
-                0.25,
-                5.0,
-                None
-            ),
-            Some(0)
+            two[0].geometry,
+            ZoneGeometry::Wedge {
+                center_deg: 0.0,
+                span_deg: 180.0
+            }
         );
         assert_eq!(
-            resolve_zone(
-                PadLayout::Radial8WithCenter,
-                touch(0.0, -0.8),
-                0.25,
-                5.0,
-                None
-            ),
-            Some(1)
+            two[1].geometry,
+            ZoneGeometry::Wedge {
+                center_deg: 180.0,
+                span_deg: 180.0
+            }
         );
-        assert_eq!(
-            resolve_zone(
-                PadLayout::Radial8WithCenter,
-                touch(-0.6, -0.6),
-                0.25,
-                5.0,
-                None
-            ),
-            Some(8)
-        );
+
+        // Top half (including upper-left and upper-right) -> zone 0; bottom half -> zone 1.
+        assert_eq!(resolve_zone(2, touch(0.0, -0.8), 0.2, 6.0, None), Some(0));
+        assert_eq!(resolve_zone(2, touch(0.8, -0.2), 0.2, 6.0, None), Some(0));
+        assert_eq!(resolve_zone(2, touch(-0.8, -0.2), 0.2, 6.0, None), Some(0));
+        assert_eq!(resolve_zone(2, touch(0.0, 0.8), 0.2, 6.0, None), Some(1));
+        assert_eq!(resolve_zone(2, touch(0.8, 0.2), 0.2, 6.0, None), Some(1));
+        assert_eq!(resolve_zone(2, touch(-0.8, 0.2), 0.2, 6.0, None), Some(1));
+        assert_eq!(resolve_zone(2, touch(0.0, 0.0), 0.2, 6.0, None), None);
     }
 
     // Bugs caught: 0, False positives: 0
     #[test]
-    fn hysteresis_prevents_flicker_near_diagonal_boundary() {
+    fn dynamic_split_covers_3_4_5_and_8_equal_sectors() {
+        // 3 spells: N (0 deg), SE (120 deg), SW (240 deg).
+        assert_eq!(resolve_zone(3, touch(0.0, -0.8), 0.2, 5.0, None), Some(0));
+        assert_eq!(resolve_zone(3, touch(0.7, 0.4), 0.2, 5.0, None), Some(1));
+        assert_eq!(resolve_zone(3, touch(-0.7, 0.4), 0.2, 5.0, None), Some(2));
+
+        // 4 spells: N, E, S, W.
+        assert_eq!(resolve_zone(4, touch(0.0, -0.8), 0.2, 5.0, None), Some(0));
+        assert_eq!(resolve_zone(4, touch(0.8, 0.0), 0.2, 5.0, None), Some(1));
+        assert_eq!(resolve_zone(4, touch(0.0, 0.8), 0.2, 5.0, None), Some(2));
+        assert_eq!(resolve_zone(4, touch(-0.8, 0.0), 0.2, 5.0, None), Some(3));
+
+        // 5 spells: 72-degree sectors centered at 0, 72, 144, 216, 288.
+        let five = dynamic_zones(5);
+        assert_eq!(five.len(), 5);
+        for (i, deg) in [0.0_f32, 72.0, 144.0, 216.0, 288.0].into_iter().enumerate() {
+            let rad = deg.to_radians();
+            let s = touch(rad.sin() * 0.8, -rad.cos() * 0.8);
+            assert_eq!(resolve_zone(5, s, 0.2, 5.0, None), Some(i));
+        }
+
+        // 8 spells: N, NE, E, SE, S, SW, W, NW.
+        assert_eq!(resolve_zone(8, touch(0.0, -0.8), 0.25, 5.0, None), Some(0));
+        assert_eq!(resolve_zone(8, touch(0.6, -0.6), 0.25, 5.0, None), Some(1));
+        assert_eq!(resolve_zone(8, touch(0.8, 0.0), 0.25, 5.0, None), Some(2));
+        assert_eq!(resolve_zone(8, touch(0.6, 0.6), 0.25, 5.0, None), Some(3));
+        assert_eq!(resolve_zone(8, touch(0.0, 0.8), 0.25, 5.0, None), Some(4));
+        assert_eq!(resolve_zone(8, touch(-0.6, 0.6), 0.25, 5.0, None), Some(5));
+        assert_eq!(resolve_zone(8, touch(-0.8, 0.0), 0.25, 5.0, None), Some(6));
+        assert_eq!(resolve_zone(8, touch(-0.6, -0.6), 0.25, 5.0, None), Some(7));
+    }
+
+    // Bugs caught: 1, False positives: 0
+    #[test]
+    fn hysteresis_and_zero_deadzone_behave_cleanly() {
+        // 25 deg is 2.5 deg past the 22.5 deg boundary between zone 0 and zone 1 in an 8-way split.
         let angle_rad = 25.0_f32.to_radians();
         let sample = touch(angle_rad.sin() * 0.8, -angle_rad.cos() * 0.8);
-        assert_eq!(
-            resolve_zone(PadLayout::Radial8, sample, 0.25, 6.0, Some(0)),
-            Some(0)
-        );
-        assert_eq!(
-            resolve_zone(PadLayout::Radial8, sample, 0.25, 6.0, None),
-            Some(1)
-        );
+        assert_eq!(resolve_zone(8, sample, 0.25, 6.0, Some(0)), Some(0));
+        assert_eq!(resolve_zone(8, sample, 0.25, 6.0, None), Some(1));
+
+        // Stale previous_zone >= zone_count (after unequipping spells) does not stick or panic.
+        assert_eq!(resolve_zone(2, touch(0.0, 0.8), 0.2, 6.0, Some(5)), Some(1));
+
+        // Zero deadzone allows selecting right at the origin.
+        assert_eq!(resolve_zone(4, touch(0.0, 0.0), 0.0, 6.0, None), Some(0));
     }
 
     // Bugs caught: 0, False positives: 0
     #[test]
-    fn grid3x3_maps_all_nine_cells_in_reading_order() {
+    fn primary_pad_cap_splits_overflow_for_right_first_and_left_first() {
+        // 6 spells with primary cap = 4 -> primary gets 0..4, secondary gets 4..6.
         assert_eq!(
-            resolve_zone(PadLayout::Grid3x3, touch(-0.8, -0.8), 0.2, 4.0, None),
-            Some(0)
+            pad_spell_slice(PadSide::Right, 6, 4, PadSplitOrder::RightFirst),
+            (0, 4)
         );
         assert_eq!(
-            resolve_zone(PadLayout::Grid3x3, touch(0.0, -0.8), 0.2, 4.0, None),
-            Some(1)
+            pad_spell_slice(PadSide::Left, 6, 4, PadSplitOrder::RightFirst),
+            (4, 2)
         );
         assert_eq!(
-            resolve_zone(PadLayout::Grid3x3, touch(0.8, -0.8), 0.2, 4.0, None),
-            Some(2)
-        );
-        assert_eq!(
-            resolve_zone(PadLayout::Grid3x3, touch(-0.8, 0.0), 0.2, 4.0, None),
+            spell_index_for_zone(PadSide::Right, 3, 6, 4, PadSplitOrder::RightFirst),
             Some(3)
         );
         assert_eq!(
-            resolve_zone(PadLayout::Grid3x3, touch(0.0, 0.0), 0.2, 4.0, None),
+            spell_index_for_zone(PadSide::Right, 4, 6, 4, PadSplitOrder::RightFirst),
+            None
+        );
+        assert_eq!(
+            spell_index_for_zone(PadSide::Left, 0, 6, 4, PadSplitOrder::RightFirst),
             Some(4)
         );
         assert_eq!(
-            resolve_zone(PadLayout::Grid3x3, touch(0.8, 0.0), 0.2, 4.0, None),
+            spell_index_for_zone(PadSide::Left, 1, 6, 4, PadSplitOrder::RightFirst),
             Some(5)
         );
         assert_eq!(
-            resolve_zone(PadLayout::Grid3x3, touch(-0.8, 0.8), 0.2, 4.0, None),
-            Some(6)
-        );
-        assert_eq!(
-            resolve_zone(PadLayout::Grid3x3, touch(0.0, 0.8), 0.2, 4.0, None),
-            Some(7)
-        );
-        assert_eq!(
-            resolve_zone(PadLayout::Grid3x3, touch(0.8, 0.8), 0.2, 4.0, None),
-            Some(8)
-        );
-    }
-
-    // Bugs caught: 0, False positives: 0
-    #[test]
-    fn split_order_assigns_right_pad_first_and_overflows_to_left() {
-        assert_eq!(
-            spell_index_for_zone(
-                PadSide::Right,
-                0,
-                PadLayout::Radial4,
-                PadLayout::Radial8,
-                PadSplitOrder::RightFirst
-            ),
-            Some(0)
-        );
-        assert_eq!(
-            spell_index_for_zone(
-                PadSide::Right,
-                7,
-                PadLayout::Radial4,
-                PadLayout::Radial8,
-                PadSplitOrder::RightFirst
-            ),
-            Some(7)
-        );
-        assert_eq!(
-            spell_index_for_zone(
-                PadSide::Left,
-                0,
-                PadLayout::Radial4,
-                PadLayout::Radial8,
-                PadSplitOrder::RightFirst
-            ),
-            Some(8)
-        );
-        assert_eq!(
-            spell_index_for_zone(
-                PadSide::Left,
-                3,
-                PadLayout::Radial4,
-                PadLayout::Radial8,
-                PadSplitOrder::RightFirst
-            ),
-            Some(11)
-        );
-        assert_eq!(
-            spell_index_for_zone(
-                PadSide::Left,
-                4,
-                PadLayout::Radial4,
-                PadLayout::Radial8,
-                PadSplitOrder::RightFirst
-            ),
+            spell_index_for_zone(PadSide::Left, 2, 6, 4, PadSplitOrder::RightFirst),
             None
+        );
+
+        // LeftFirst flips primary and secondary pads.
+        assert_eq!(
+            pad_spell_slice(PadSide::Left, 6, 4, PadSplitOrder::LeftFirst),
+            (0, 4)
+        );
+        assert_eq!(
+            pad_spell_slice(PadSide::Right, 6, 4, PadSplitOrder::LeftFirst),
+            (4, 2)
+        );
+
+        // Fewer spells than cap -> secondary pad gets 0.
+        assert_eq!(
+            pad_spell_slice(PadSide::Right, 2, 8, PadSplitOrder::RightFirst),
+            (0, 2)
+        );
+        assert_eq!(
+            pad_spell_slice(PadSide::Left, 2, 8, PadSplitOrder::RightFirst),
+            (2, 0)
+        );
+
+        // Cap clamps cleanly to 1..=12.
+        assert_eq!(
+            pad_spell_slice(PadSide::Right, 5, 0, PadSplitOrder::RightFirst),
+            (0, 1)
+        );
+        assert_eq!(
+            pad_spell_slice(PadSide::Left, 5, 0, PadSplitOrder::RightFirst),
+            (1, 4)
+        );
+        assert_eq!(
+            pad_spell_slice(PadSide::Right, 14, 99, PadSplitOrder::RightFirst),
+            (0, 12)
+        );
+        assert_eq!(
+            pad_spell_slice(PadSide::Left, 14, 99, PadSplitOrder::RightFirst),
+            (12, 2)
         );
     }
 

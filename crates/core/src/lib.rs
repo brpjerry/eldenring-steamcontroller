@@ -8,8 +8,9 @@ pub use catalyst::{
 };
 
 pub use layout::{
-    CastHand, PadLayout, PadSide, PadSplitOrder, PadZoneSpec, SpellSlotRef, TriggerMode,
-    ZoneGeometry, compact_attuned_spells, layout_zones, resolve_zone, spell_index_for_zone,
+    CastHand, DEFAULT_PRIMARY_PAD_MAX_SPELLS, MAX_PRIMARY_PAD_SPELLS, PadSide, PadSplitOrder,
+    PadZoneSpec, SpellSlotRef, TriggerMode, ZoneGeometry, compact_attuned_spells, dynamic_zones,
+    pad_spell_slice, resolve_zone, spell_index_for_zone,
 };
 pub use state::{
     CastAction, CastIntent, CastStateMachine, PadRuntimeState, PadSample, StateConfig,
