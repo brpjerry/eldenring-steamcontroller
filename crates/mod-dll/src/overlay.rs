@@ -700,16 +700,20 @@ fn draw_radial_overlay(
         .build();
 
     if sample.touched {
+        let effective_clicked = match side {
+            PadSide::Left => snap.left_effective_clicked,
+            PadSide::Right => snap.right_effective_clicked,
+        };
         let dot = [
             center[0] + sample.x * radius * 0.92,
             center[1] + sample.y * radius * 0.92,
         ];
-        let dot_col = if sample.clicked {
+        let dot_col = if effective_clicked {
             rgba(1.0, 0.90, 0.45, 1.0 * alpha)
         } else {
             rgba(0.95, 0.95, 0.95, 0.92 * alpha)
         };
-        draw.add_circle(dot, if sample.clicked { 7.5 } else { 5.5 }, dot_col)
+        draw.add_circle(dot, if effective_clicked { 7.5 } else { 5.5 }, dot_col)
             .filled(true)
             .num_segments(16)
             .build();

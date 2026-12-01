@@ -46,6 +46,8 @@ pub struct HudSnapshot {
 
     pub left_sample: PadSample,
     pub right_sample: PadSample,
+    pub left_effective_clicked: bool,
+    pub right_effective_clicked: bool,
     pub left_hovered_zone: Option<usize>,
     pub right_hovered_zone: Option<usize>,
     pub left_hovered_spell: Option<usize>,

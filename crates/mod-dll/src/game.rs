@@ -30,6 +30,7 @@ struct GameTickState {
     last_right_touch: Option<Instant>,
     manual_pulse_remaining: u8,
     manual_pulse_spell: Option<usize>,
+    manual_pulse_first: bool,
     last_cast_summary: String,
     logged_vidx: bool,
 }
@@ -42,6 +43,7 @@ impl Default for GameTickState {
             last_right_touch: None,
             manual_pulse_remaining: 0,
             manual_pulse_spell: None,
+            manual_pulse_first: false,
             last_cast_summary: "None yet".to_string(),
             logged_vidx: false,
         }
@@ -122,12 +124,15 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         local.sm.cancel_active_cast();
         local.manual_pulse_remaining = 0;
         local.manual_pulse_spell = None;
+        local.manual_pulse_first = false;
         if let Ok(mut hud) = shared.hud.lock() {
             hud.in_game = false;
             hud.hid_attached = hid_attached;
             hud.controller_connected = input.connected;
             hud.left_sample = input.left;
             hud.right_sample = input.right;
+            hud.left_effective_clicked = false;
+            hud.right_effective_clicked = false;
             hud.active_cast = None;
             hud.diag.in_game = false;
             hud.diag.hid_backend = hid_backend;
@@ -215,6 +220,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
     {
         local.manual_pulse_spell = Some(idx);
         local.manual_pulse_remaining = cfg.min_cast_pulse_frames.max(4);
+        local.manual_pulse_first = true;
     }
 
     let state_cfg = cfg.to_state_config();
@@ -232,9 +238,12 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         CastAction::None => {
             if local.manual_pulse_remaining > 0 && allow_polling {
                 local.manual_pulse_remaining -= 1;
-                local.manual_pulse_spell.map(|idx| (PadSide::Right, idx, false))
+                let is_first = local.manual_pulse_first;
+                local.manual_pulse_first = false;
+                local.manual_pulse_spell.map(|idx| (PadSide::Right, idx, is_first))
             } else {
                 local.manual_pulse_spell = None;
+                local.manual_pulse_first = false;
                 None
             }
         }
@@ -298,6 +307,8 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
 
         hud.left_sample = local.sm.left.sample;
         hud.right_sample = local.sm.right.sample;
+        hud.left_effective_clicked = local.sm.left.effective_clicked;
+        hud.right_effective_clicked = local.sm.right.effective_clicked;
         hud.left_hovered_zone = local.sm.left.hovered_zone;
         hud.right_hovered_zone = local.sm.right.hovered_zone;
         hud.left_hovered_spell = local.sm.left.hovered_spell_index;
