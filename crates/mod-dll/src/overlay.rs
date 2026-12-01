@@ -7,7 +7,7 @@ use std::time::Duration;
 use er_sc_core::{
     CastHand, MAX_PRIMARY_PAD_SPELLS, PadSample, PadSide, PadSplitOrder, PadZoneSpec, TriggerMode,
     ZoneGeometry, clamp_to_rounded_square, dynamic_zones, pad_spell_slice, resolve_cast_button,
-    rounded_square_sector_samples, zone_anchor_normalized,
+    rounded_square_sector_samples, wedge_anchor_from_samples,
 };
 use hudhook::ImguiRenderLoop;
 use hudhook::imgui::{Condition, Context, DrawListMut, ImColor32, TreeNodeFlags, Ui};
@@ -662,7 +662,8 @@ fn draw_trackpad_overlay(
                     );
                 }
 
-                let anchor_norm = zone_anchor_normalized(spec.geometry, inner_norm, corner_ratio);
+                let anchor_norm =
+                    wedge_anchor_from_samples(center_deg, &samples, inner_norm, corner_ratio);
                 let anchor = [
                     center[0] + anchor_norm[0] * half,
                     center[1] + anchor_norm[1] * half,

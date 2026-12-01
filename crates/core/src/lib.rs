@@ -12,7 +12,7 @@ pub use layout::{
     MAX_PRIMARY_PAD_SPELLS, PadSide, PadSplitOrder, PadZoneSpec, SpellSlotRef, TriggerMode,
     ZoneGeometry, clamp_to_rounded_square, compact_attuned_spells, dynamic_zones, pad_spell_slice,
     ray_rounded_square_distance, resolve_zone, rounded_square_boundary_point,
-    rounded_square_sector_samples, zone_anchor_normalized,
+    rounded_square_sector_samples, wedge_anchor_from_samples, zone_anchor_normalized,
 };
 pub use state::{
     CastAction, CastIntent, CastStateMachine, PadRuntimeState, PadSample, StateConfig,

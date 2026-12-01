@@ -307,13 +307,11 @@ pub fn clamp_to_rounded_square(x: f32, y: f32, corner_ratio: f32) -> [f32; 2] {
     }
     let k = 1.0 - c;
     if cx.abs() > k && cy.abs() > k {
-        let sx = cx.signum();
-        let sy = cy.signum();
-        let vx = cx - sx * k;
-        let vy = cy - sy * k;
-        let len = (vx * vx + vy * vy).sqrt();
-        if len > c {
-            return [sx * k + vx * (c / len), sy * k + vy * (c / len)];
+        // Project radially so the on-screen cursor angle always matches `resolve_zone`.
+        let r = (cx * cx + cy * cy).sqrt();
+        let d = ray_rounded_square_distance(cx.atan2(-cy).to_degrees(), corner_ratio);
+        if r > d {
+            return [cx * (d / r), cy * (d / r)];
         }
     }
     [cx, cy]
@@ -365,6 +363,56 @@ pub fn rounded_square_sector_samples(
 }
 
 /// Computes the visual label/icon anchor `[x, y]` in normalized `[-1, 1] x [-1, 1]` trackpad
+/// coordinates from pre-sampled wedge boundary points, keeping labels clear of the inner deadzone.
+pub fn wedge_anchor_from_samples(
+    center_deg: f32,
+    samples: &[(f32, [f32; 2])],
+    center_deadzone: f32,
+    corner_ratio: f32,
+) -> [f32; 2] {
+    let deadzone = center_deadzone.clamp(0.0, 0.75);
+    let mut net_area = 0.0_f32;
+    let mut sum_x = 0.0_f32;
+    let mut sum_y = 0.0_f32;
+    for w in samples.windows(2) {
+        let (a0, o0) = w[0];
+        let (a1, o1) = w[1];
+        let area_out = 0.5 * (o0[0] * o1[1] - o0[1] * o1[0]).abs();
+        net_area += area_out;
+        sum_x += area_out * (o0[0] + o1[0]) / 3.0;
+        sum_y += area_out * (o0[1] + o1[1]) / 3.0;
+
+        if deadzone > 0.0 {
+            let r0 = a0.to_radians();
+            let r1 = a1.to_radians();
+            let i0 = [r0.sin() * deadzone, -r0.cos() * deadzone];
+            let i1 = [r1.sin() * deadzone, -r1.cos() * deadzone];
+            let area_in = 0.5 * (i0[0] * i1[1] - i0[1] * i1[0]).abs();
+            net_area -= area_in;
+            sum_x -= area_in * (i0[0] + i1[0]) / 3.0;
+            sum_y -= area_in * (i0[1] + i1[1]) / 3.0;
+        }
+    }
+
+    let center_rad = center_deg.to_radians();
+    let outer_center = ray_rounded_square_distance(center_deg, corner_ratio);
+    let min_r = deadzone + (outer_center - deadzone) * 0.45;
+
+    if net_area <= 1e-5 {
+        return [center_rad.sin() * min_r, -center_rad.cos() * min_r];
+    }
+
+    let cx = sum_x / net_area;
+    let cy = sum_y / net_area;
+    let r = (cx * cx + cy * cy).sqrt();
+    if r < min_r {
+        [center_rad.sin() * min_r, -center_rad.cos() * min_r]
+    } else {
+        [cx, cy]
+    }
+}
+
+/// Computes the visual label/icon anchor `[x, y]` in normalized `[-1, 1] x [-1, 1]` trackpad
 /// coordinates for `geometry`, using the area-weighted centroid of the clipped rounded-square
 /// sector while keeping labels clear of the inner deadzone and outer border.
 pub fn zone_anchor_normalized(
@@ -378,50 +426,10 @@ pub fn zone_anchor_normalized(
             center_deg,
             span_deg,
         } => {
-            let deadzone = center_deadzone.clamp(0.0, 0.75);
             let start_deg = center_deg - span_deg * 0.5;
             let end_deg = center_deg + span_deg * 0.5;
             let samples = rounded_square_sector_samples(start_deg, end_deg, corner_ratio);
-
-            let mut net_area = 0.0_f32;
-            let mut sum_x = 0.0_f32;
-            let mut sum_y = 0.0_f32;
-            for w in samples.windows(2) {
-                let (a0, o0) = w[0];
-                let (a1, o1) = w[1];
-                let area_out = 0.5 * (o0[0] * o1[1] - o0[1] * o1[0]).abs();
-                net_area += area_out;
-                sum_x += area_out * (o0[0] + o1[0]) / 3.0;
-                sum_y += area_out * (o0[1] + o1[1]) / 3.0;
-
-                if deadzone > 0.0 {
-                    let r0 = a0.to_radians();
-                    let r1 = a1.to_radians();
-                    let i0 = [r0.sin() * deadzone, -r0.cos() * deadzone];
-                    let i1 = [r1.sin() * deadzone, -r1.cos() * deadzone];
-                    let area_in = 0.5 * (i0[0] * i1[1] - i0[1] * i1[0]).abs();
-                    net_area -= area_in;
-                    sum_x -= area_in * (i0[0] + i1[0]) / 3.0;
-                    sum_y -= area_in * (i0[1] + i1[1]) / 3.0;
-                }
-            }
-
-            let center_rad = center_deg.to_radians();
-            let outer_center = ray_rounded_square_distance(center_deg, corner_ratio);
-            let min_r = deadzone + (outer_center - deadzone) * 0.45;
-
-            if net_area <= 1e-5 {
-                return [center_rad.sin() * min_r, -center_rad.cos() * min_r];
-            }
-
-            let cx = sum_x / net_area;
-            let cy = sum_y / net_area;
-            let r = (cx * cx + cy * cy).sqrt();
-            if r < min_r {
-                [center_rad.sin() * min_r, -center_rad.cos() * min_r]
-            } else {
-                [cx, cy]
-            }
+            wedge_anchor_from_samples(center_deg, &samples, center_deadzone, corner_ratio)
         }
     }
 }
@@ -709,6 +717,19 @@ mod tests {
         let boundary = rounded_square_boundary_point(135.0, r);
         assert!((corner[0] - boundary[0]).abs() < 1e-4);
         assert!((corner[1] - boundary[1]).abs() < 1e-4);
+
+        // Off-diagonal corner overflow preserves exact ray angle so cursor & resolve_zone agree.
+        let raw = [1.0_f32, -0.95_f32];
+        let clamped = clamp_to_rounded_square(raw[0], raw[1], r);
+        let raw_angle = raw[0].atan2(-raw[1]).to_degrees();
+        let clamped_angle = clamped[0].atan2(-clamped[1]).to_degrees();
+        assert!((raw_angle - clamped_angle).abs() < 1e-4);
+        for n in [5, 7, 9, 11] {
+            assert_eq!(
+                resolve_zone(n, touch(raw[0], raw[1]), 0.24, 0.0, None),
+                resolve_zone(n, touch(clamped[0], clamped[1]), 0.24, 0.0, None)
+            );
+        }
     }
 
     // Bugs caught: 0, False positives: 0
