@@ -8,9 +8,11 @@ pub use catalyst::{
 };
 
 pub use layout::{
-    CastHand, DEFAULT_PRIMARY_PAD_MAX_SPELLS, MAX_PRIMARY_PAD_SPELLS, PadSide, PadSplitOrder,
-    PadZoneSpec, SpellSlotRef, TriggerMode, ZoneGeometry, compact_attuned_spells, dynamic_zones,
-    pad_spell_slice, resolve_zone,
+    CastHand, DEFAULT_PRIMARY_PAD_MAX_SPELLS, DEFAULT_TRACKPAD_CORNER_RATIO,
+    MAX_PRIMARY_PAD_SPELLS, PadSide, PadSplitOrder, PadZoneSpec, SpellSlotRef, TriggerMode,
+    ZoneGeometry, clamp_to_rounded_square, compact_attuned_spells, dynamic_zones, pad_spell_slice,
+    ray_rounded_square_distance, resolve_zone, rounded_square_boundary_point,
+    rounded_square_sector_samples, wedge_anchor_from_samples, zone_anchor_normalized,
 };
 pub use state::{
     CastAction, CastIntent, CastStateMachine, PadRuntimeState, PadSample, StateConfig,

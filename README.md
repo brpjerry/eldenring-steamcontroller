@@ -13,7 +13,7 @@ Everything runs inside a single Windows DLL (`er_steamcontroller.dll`):
     - Under **Linux / Proton**, when Steam Input hides the physical controller from `winebus` via `SDL_GAMECONTROLLER_IGNORE_DEVICES` to prevent double inputs, automatically discovers Valve interfaces from `Z:\sys\class\hidraw\hidraw*\device\uevent` and opens `Z:\dev\hidrawN` strictly read-only via Win32 `CreateFileW` + overlapped `ReadFile`.
     - Never writes HID feature reports, so it runs passively alongside Steam Input with zero conflict and no extra environment variables.
   - **Game Integration (`game.rs`):** Hooks `CSTaskGroupIndex::GameFlowStep` (immediately after `PadStep` and before `ChrIns_PreBehavior`) to read `EquipMagicData`, `SoloParamRepository` (`Magic` & `EquipParamWeapon`), `ChrAsm` weapon stance, and `FD4PadManager`. Selecting a spell writes `selected_slot` directly and injects the matching native virtual digital press (`R1` / `R2` / `L1` / `L2`) into `CSInGamePad`, supporting **hold-to-charge** on chargeable spells and normal animation input buffering.
-  - **In-Game DX12 Overlay (`overlay.rs`):** Renders a non-interactive dynamic spell wheel showing your currently attuned spell names (Base Game + Shadow of the Erdtree), school color (blue = Sorcery, gold = Incantation), FP cost / insufficient-FP warning, and live thumb cursor.
+  - **In-Game DX12 Overlay (`overlay.rs`):** Renders a non-interactive rounded-square overlay shaped like the Steam Controller trackpad with 1:1 clipped spell regions, attuned spell names (Base Game + Shadow of the Erdtree), school color (blue = Sorcery, gold = Incantation), FP cost / insufficient-FP warning, and distortion-free thumb cursor tracking.
 
 ## Defaults
 

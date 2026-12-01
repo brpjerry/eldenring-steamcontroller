@@ -4,8 +4,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use er_sc_core::{
-    CastHand, DEFAULT_PRIMARY_PAD_MAX_SPELLS, MAX_PRIMARY_PAD_SPELLS, PadSplitOrder, StateConfig,
-    TriggerMode,
+    CastHand, DEFAULT_PRIMARY_PAD_MAX_SPELLS, DEFAULT_TRACKPAD_CORNER_RATIO,
+    MAX_PRIMARY_PAD_SPELLS, PadSplitOrder, StateConfig, TriggerMode,
 };
 use serde::{Deserialize, Serialize};
 
@@ -106,8 +106,10 @@ pub struct OverlayConfig {
     pub always_show: bool,
     /// Fade-out duration (milliseconds) after lifting your thumb off a touchpad.
     pub fade_out_ms: u32,
-    /// Base radius of each radial wheel in 1080p pixels (auto-scaled by viewport height).
+    /// Base half-size of each trackpad overlay in 1080p pixels (auto-scaled by viewport height).
     pub wheel_radius_px: f32,
+    /// Rounded-square trackpad corner radius as a fraction of full side length (`0.0..=0.5`).
+    pub pad_corner_ratio: f32,
     /// Overall alpha multiplier (0.2..1.0).
     pub opacity: f32,
     /// Normalized screen anchor `(x, y)` in `0.0..1.0` for the Right pad wheel.
@@ -129,6 +131,7 @@ impl Default for OverlayConfig {
             always_show: false,
             fade_out_ms: 260,
             wheel_radius_px: 155.0,
+            pad_corner_ratio: DEFAULT_TRACKPAD_CORNER_RATIO,
             opacity: 0.92,
             right_anchor_x: 0.78,
             right_anchor_y: 0.62,
