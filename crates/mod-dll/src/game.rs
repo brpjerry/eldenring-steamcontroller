@@ -122,8 +122,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         .is_some_and(|w| w.main_player.is_some());
 
     if !in_game {
-        let _ = local.sm.step(&input, &cfg.to_state_config(), 0);
-        local.sm.cancel_active_cast();
+        let _ = local.sm.step(&input, &cfg.to_state_config(), 0, false);
         local.last_left_touch = None;
         local.last_right_touch = None;
         local.manual_pulse_remaining = 0;
@@ -243,14 +242,12 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
     }
 
     let state_cfg = cfg.to_state_config();
-    let cast_action = if allow_polling && !settings_open {
-        local.sm.step(&input, &state_cfg, attuned_spells.len())
-    } else {
-        local.sm.cancel_active_cast();
-        let _ = local.sm.step(&input, &state_cfg, 0);
-        local.sm.cancel_active_cast();
-        CastAction::None
-    };
+    let cast_action = local.sm.step(
+        &input,
+        &state_cfg,
+        attuned_spells.len(),
+        allow_polling && !settings_open,
+    );
 
     let effective_cast: Option<(PadSide, usize, bool)> = match cast_action {
         CastAction::Inject(intent) => Some((intent.source_pad, intent.spell_index, intent.is_new_press)),

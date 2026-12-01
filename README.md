@@ -6,21 +6,21 @@ Standalone single-DLL Elden Ring mod (`fromsoftware-rs` + `hudhook` DX12 overlay
 
 Everything runs inside a single Windows DLL (`er_steamcontroller.dll`):
 
-- **`crates/core` (`er-sc-core`)** — Cross-platform pure Rust crate containing the Triton (`0x28de:0x1302/1303/1304/1305`) and legacy Valve HID report parser, radial/grid touchpad zone solver with angular hysteresis, multi-slot spell compaction, and cast state machine.
+- **`crates/core` (`er-sc-core`)** — Cross-platform pure Rust crate containing the Triton (`0x28de:0x1302/1303/1304/1305`) and legacy Valve HID report parser, dynamic N-spell touchpad zone solver with angular hysteresis, catalyst/stance resolver, multi-slot spell compaction, and cast state machine.
 - **`crates/mod-dll` (`er_steamcontroller.dll`)** — 64-bit Windows MSVC DLL loaded via **Mod Engine 3 (`me3`)**:
   - **In-Process Read-Only HID Reader (`hid.rs`):**
     - On **native Windows**, enumerates Valve vendor HID interfaces (`VID 0x28DE`, `UsagePage >= 0xFF00`) via `SetupAPI` + `HidD` and opens them strictly read-only (`GENERIC_READ`, `FILE_SHARE_READ | FILE_SHARE_WRITE`, `FILE_FLAG_OVERLAPPED`).
     - Under **Linux / Proton**, when Steam Input hides the physical controller from `winebus` via `SDL_GAMECONTROLLER_IGNORE_DEVICES` to prevent double inputs, automatically discovers Valve interfaces from `Z:\sys\class\hidraw\hidraw*\device\uevent` and opens `Z:\dev\hidrawN` strictly read-only via Win32 `CreateFileW` + overlapped `ReadFile`.
     - Never writes HID feature reports, so it runs passively alongside Steam Input with zero conflict and no extra environment variables.
   - **Game Integration (`game.rs`):** Hooks `CSTaskGroupIndex::GameFlowStep` (immediately after `PadStep` and before `ChrIns_PreBehavior`) to read `EquipMagicData`, `SoloParamRepository` (`Magic` & `EquipParamWeapon`), `ChrAsm` weapon stance, and `FD4PadManager`. Selecting a spell writes `selected_slot` directly and injects the matching native virtual digital press (`R1` / `R2` / `L1` / `L2`) into `CSInGamePad`, supporting **hold-to-charge** on chargeable spells and normal animation input buffering.
-  - **In-Game DX12 Overlay (`overlay.rs`):** Renders non-interactive radial/grid spell wheels showing your currently attuned spell names (Base Game + Shadow of the Erdtree), school color (blue = Sorcery, gold = Incantation), FP cost / insufficient-FP warning, and live thumb cursor.
+  - **In-Game DX12 Overlay (`overlay.rs`):** Renders a non-interactive dynamic spell wheel showing your currently attuned spell names (Base Game + Shadow of the Erdtree), school color (blue = Sorcery, gold = Incantation), FP cost / insufficient-FP warning, and live thumb cursor.
 
 ## Defaults
 
 - **Cast Hand:** Auto-Detect Catalyst (`Auto`), automatically choosing the active hand and button (`R1`/`L1` for staves & seals, `R2`/`L2` for weapon catalysts like the Carian Sorcery Sword, respecting two-handed stance). Explicit `Right`, `Left`, and `PerPad` overrides remain available via `F9` or `er-steamcontroller.toml`.
-- **Right Touchpad:** `Radial8` — 8 wedges including diagonals (`N, NE, E, SE, S, SW, W, NW`) with a center deadzone (fits 8 spells on the right pad alone; `Radial8WithCenter` and `Grid3x3` fit 9).
-- **Left Touchpad:** `Radial4` — overflow slots 9–12 (`N, E, S, W`).
-- **Trigger Mode:** `Click` — touch to preview spells on the overlay, click the touchpad to cast immediately (and hold to charge). `TouchRelease` casts on lift (on `Radial4` and `Radial8`, move to the center deadzone before lifting to cancel). `TouchImmediate` casts on entering an occupied zone.
+- **Dynamic Spell Partitioning:** Each trackpad splits its usable surface across the exact number of spells assigned to it (1 spell = full pad, 2 spells = two halves, N spells = N equal sectors with no wasted empty slots).
+- **Primary Pad Max Spells:** `8` (configurable `1..=12` via `F9` or `primary_pad_max_spells` in `er-steamcontroller.toml`); attuned spells beyond the cap automatically overflow onto the secondary trackpad (`RightFirst` by default, or `LeftFirst`). Uncheck **Enable Overflow Pad** (`secondary_pad_enabled = false`) to keep the secondary trackpad inert (e.g. for Steam Input D-pad bindings). Note: legacy `right_pad_layout`/`left_pad_layout` keys from earlier prototype configs are ignored.
+- **Trigger Mode:** `Click` — touch to preview spells on the overlay, click the touchpad to cast immediately (and hold to charge). `TouchRelease` casts on lift (move to the center deadzone before lifting to cancel when 2+ spells are on the pad). `TouchImmediate` casts on entering an occupied zone.
 - **Multi-Slot Spells:** Automatically compacted so 2-slot / 3-slot spells never leave empty holes on your touchpads.
 
 ## Building
@@ -56,5 +56,5 @@ Launch Elden Ring through `me3` as usual—no extra helper process needed.
 
 In-game:
 - Touch either touchpad to bring up the spell wheel overlay; click a slice to immediately cast that spell.
-- Press **`F9`** to open the live settings and diagnostics panel (change cast hand, trigger mode, pad layouts, deadzones, overlay position/scale, inspect live HID backend/reports, test-cast spells, and save `er-steamcontroller.toml` next to the DLL).
+- Press **`F9`** to open the live settings and diagnostics panel (change cast hand, trigger mode, primary-pad max spells, split order, deadzones, overlay position/scale, inspect live HID backend/reports, test-cast spells, and save `er-steamcontroller.toml` next to the DLL).
 - Logs are written to `er-steamcontroller.log` next to the DLL. Set `ER_STEAMCONTROLLER_LOG` (a `tracing` `EnvFilter` directive such as `er_steamcontroller=debug`) for more detail; the default is `info`.
