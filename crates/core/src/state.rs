@@ -60,6 +60,8 @@ pub struct TouchpadState {
 pub struct StateConfig {
     /// Maximum number of spells assigned to the primary pad (`1..=12`); extras overflow to secondary.
     pub primary_pad_max_spells: usize,
+    /// Whether overflow spells beyond `primary_pad_max_spells` activate the secondary pad.
+    pub secondary_pad_enabled: bool,
     pub split_order: PadSplitOrder,
     pub trigger_mode: TriggerMode,
     pub center_deadzone: f32,
@@ -74,6 +76,7 @@ impl Default for StateConfig {
     fn default() -> Self {
         Self {
             primary_pad_max_spells: DEFAULT_PRIMARY_PAD_MAX_SPELLS,
+            secondary_pad_enabled: true,
             split_order: PadSplitOrder::RightFirst,
             trigger_mode: TriggerMode::Click,
             center_deadzone: 0.24,
@@ -250,6 +253,7 @@ impl CastStateMachine {
             attuned_spell_count,
             cfg.primary_pad_max_spells,
             cfg.split_order,
+            cfg.secondary_pad_enabled,
         );
 
         let hovered_zone = resolve_zone(
@@ -655,5 +659,20 @@ mod tests {
                 is_new_press: true,
             })
         );
+
+        // When secondary_pad_enabled is false, clicking the secondary pad never casts overflow spells.
+        let disabled_overflow = StateConfig {
+            secondary_pad_enabled: false,
+            ..cfg
+        };
+        assert_eq!(
+            sm.step(&state_left(false, false, 0.0, 0.0), &disabled_overflow, 6, true),
+            CastAction::None
+        );
+        assert_eq!(
+            sm.step(&state_left(true, true, 0.0, 0.8), &disabled_overflow, 6, true),
+            CastAction::None
+        );
+        assert_eq!(sm.left.hovered_zone, None);
     }
 }

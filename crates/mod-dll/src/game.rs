@@ -123,7 +123,6 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
 
     if !in_game {
         let _ = local.sm.step(&input, &cfg.to_state_config(), 0, false);
-        local.sm.cancel_active_cast();
         local.last_left_touch = None;
         local.last_right_touch = None;
         local.manual_pulse_remaining = 0;

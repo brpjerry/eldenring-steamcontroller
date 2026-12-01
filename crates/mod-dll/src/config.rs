@@ -17,6 +17,9 @@ pub struct ModConfig {
     /// Maximum number of spells placed on the primary trackpad (`1..=12`); extras overflow
     /// onto the secondary trackpad. Default: 8.
     pub primary_pad_max_spells: usize,
+    /// Whether spells beyond `primary_pad_max_spells` activate the secondary trackpad.
+    /// Set `false` to keep the secondary trackpad inert (e.g. for Steam Input D-pad bindings).
+    pub secondary_pad_enabled: bool,
     /// Which pad receives the first spell slots (default: RightFirst).
     pub split_order: PadSplitOrder,
     /// How touchpad contact triggers casting (default: Click to cast, hold click to charge).
@@ -43,6 +46,7 @@ impl Default for ModConfig {
         Self {
             cast_hand: CastHand::Auto,
             primary_pad_max_spells: DEFAULT_PRIMARY_PAD_MAX_SPELLS,
+            secondary_pad_enabled: true,
             split_order: PadSplitOrder::RightFirst,
             trigger_mode: TriggerMode::Click,
             center_deadzone: 0.24,
@@ -62,6 +66,7 @@ impl ModConfig {
             primary_pad_max_spells: self
                 .primary_pad_max_spells
                 .clamp(1, MAX_PRIMARY_PAD_SPELLS),
+            secondary_pad_enabled: self.secondary_pad_enabled,
             split_order: self.split_order,
             trigger_mode: self.trigger_mode,
             center_deadzone: self.center_deadzone,

@@ -127,8 +127,12 @@ impl SpellWheelOverlay {
                 snap.attuned_spells.len(),
                 cfg.primary_pad_max_spells,
                 cfg.split_order,
+                cfg.secondary_pad_enabled,
             );
-            if spell_count == 0 && !force_preview {
+            let is_secondary = side != cfg.split_order.primary_pad();
+            if (is_secondary && !cfg.secondary_pad_enabled)
+                || (spell_count == 0 && !force_preview)
+            {
                 continue;
             }
             let (touched, last_touch, anchor_x, anchor_y) = match side {
@@ -250,6 +254,9 @@ impl SpellWheelOverlay {
                 {
                     cfg.primary_pad_max_spells =
                         max_primary.clamp(1, MAX_PRIMARY_PAD_SPELLS as i32) as usize;
+                    *dirty = true;
+                }
+                if ui.checkbox("Enable Overflow Pad", &mut cfg.secondary_pad_enabled) {
                     *dirty = true;
                 }
 
@@ -536,9 +543,11 @@ fn draw_radial_overlay(
         .build();
 
     if zones.is_empty() {
-        let empty_label = match side {
-            PadSide::Right => "R PAD (empty)",
-            PadSide::Left => "L PAD (overflow)",
+        let empty_label = match (side, side == cfg.split_order.primary_pad()) {
+            (PadSide::Right, true) => "R PAD (empty)",
+            (PadSide::Right, false) => "R PAD (overflow)",
+            (PadSide::Left, true) => "L PAD (empty)",
+            (PadSide::Left, false) => "L PAD (overflow)",
         };
         draw_centered_text(
             draw,

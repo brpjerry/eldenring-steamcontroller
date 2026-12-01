@@ -131,16 +131,22 @@ pub struct PadZoneSpec {
 }
 
 /// Returns `(start_spell_index, spell_count)` assigned to `pad` for the given
-/// `attuned_spell_count`, `primary_pad_max_spells` (clamped to `1..=12`), and `split_order`.
+/// `attuned_spell_count`, `primary_pad_max_spells` (clamped to `1..=12`), `split_order`,
+/// and whether overflow onto the secondary pad is enabled.
 pub fn pad_spell_slice(
     pad: PadSide,
     attuned_spell_count: usize,
     primary_pad_max_spells: usize,
     split_order: PadSplitOrder,
+    secondary_pad_enabled: bool,
 ) -> (usize, usize) {
     let cap = primary_pad_max_spells.clamp(1, MAX_PRIMARY_PAD_SPELLS);
     let primary_count = attuned_spell_count.min(cap);
-    let secondary_count = attuned_spell_count.saturating_sub(primary_count);
+    let secondary_count = if secondary_pad_enabled {
+        attuned_spell_count.saturating_sub(primary_count)
+    } else {
+        0
+    };
 
     if pad == split_order.primary_pad() {
         (0, primary_count)
@@ -251,23 +257,6 @@ fn shortest_angular_distance_deg(a: f32, b: f32) -> f32 {
         d = 360.0 - d;
     }
     d
-}
-
-/// Maps `(pad, zone_index)` to a compacted attuned spell index (`0..attuned_spell_count`).
-pub fn spell_index_for_zone(
-    pad: PadSide,
-    zone_index: usize,
-    attuned_spell_count: usize,
-    primary_pad_max_spells: usize,
-    split_order: PadSplitOrder,
-) -> Option<usize> {
-    let (start, count) = pad_spell_slice(
-        pad,
-        attuned_spell_count,
-        primary_pad_max_spells,
-        split_order,
-    );
-    (zone_index < count).then_some(start + zone_index)
 }
 
 /// A single non-empty attuned spell entry compacted from `EquipMagicData.entries[14]`.
@@ -407,69 +396,63 @@ mod tests {
     fn primary_pad_cap_splits_overflow_for_right_first_and_left_first() {
         // 6 spells with primary cap = 4 -> primary gets 0..4, secondary gets 4..6.
         assert_eq!(
-            pad_spell_slice(PadSide::Right, 6, 4, PadSplitOrder::RightFirst),
+            pad_spell_slice(PadSide::Right, 6, 4, PadSplitOrder::RightFirst, true),
             (0, 4)
         );
         assert_eq!(
-            pad_spell_slice(PadSide::Left, 6, 4, PadSplitOrder::RightFirst),
+            pad_spell_slice(PadSide::Left, 6, 4, PadSplitOrder::RightFirst, true),
             (4, 2)
         );
+
+        // Disabling the secondary pad keeps it inert even when attuned spells exceed cap.
         assert_eq!(
-            spell_index_for_zone(PadSide::Right, 3, 6, 4, PadSplitOrder::RightFirst),
-            Some(3)
+            pad_spell_slice(PadSide::Right, 10, 8, PadSplitOrder::RightFirst, false),
+            (0, 8)
         );
         assert_eq!(
-            spell_index_for_zone(PadSide::Right, 4, 6, 4, PadSplitOrder::RightFirst),
-            None
-        );
-        assert_eq!(
-            spell_index_for_zone(PadSide::Left, 0, 6, 4, PadSplitOrder::RightFirst),
-            Some(4)
-        );
-        assert_eq!(
-            spell_index_for_zone(PadSide::Left, 1, 6, 4, PadSplitOrder::RightFirst),
-            Some(5)
-        );
-        assert_eq!(
-            spell_index_for_zone(PadSide::Left, 2, 6, 4, PadSplitOrder::RightFirst),
-            None
+            pad_spell_slice(PadSide::Left, 10, 8, PadSplitOrder::RightFirst, false),
+            (8, 0)
         );
 
         // LeftFirst flips primary and secondary pads.
         assert_eq!(
-            pad_spell_slice(PadSide::Left, 6, 4, PadSplitOrder::LeftFirst),
+            pad_spell_slice(PadSide::Left, 6, 4, PadSplitOrder::LeftFirst, true),
             (0, 4)
         );
         assert_eq!(
-            pad_spell_slice(PadSide::Right, 6, 4, PadSplitOrder::LeftFirst),
+            pad_spell_slice(PadSide::Right, 6, 4, PadSplitOrder::LeftFirst, true),
             (4, 2)
+        );
+        assert_eq!(
+            pad_spell_slice(PadSide::Right, 6, 4, PadSplitOrder::LeftFirst, false),
+            (4, 0)
         );
 
         // Fewer spells than cap -> secondary pad gets 0.
         assert_eq!(
-            pad_spell_slice(PadSide::Right, 2, 8, PadSplitOrder::RightFirst),
+            pad_spell_slice(PadSide::Right, 2, 8, PadSplitOrder::RightFirst, true),
             (0, 2)
         );
         assert_eq!(
-            pad_spell_slice(PadSide::Left, 2, 8, PadSplitOrder::RightFirst),
+            pad_spell_slice(PadSide::Left, 2, 8, PadSplitOrder::RightFirst, true),
             (2, 0)
         );
 
         // Cap clamps cleanly to 1..=12.
         assert_eq!(
-            pad_spell_slice(PadSide::Right, 5, 0, PadSplitOrder::RightFirst),
+            pad_spell_slice(PadSide::Right, 5, 0, PadSplitOrder::RightFirst, true),
             (0, 1)
         );
         assert_eq!(
-            pad_spell_slice(PadSide::Left, 5, 0, PadSplitOrder::RightFirst),
+            pad_spell_slice(PadSide::Left, 5, 0, PadSplitOrder::RightFirst, true),
             (1, 4)
         );
         assert_eq!(
-            pad_spell_slice(PadSide::Right, 14, 99, PadSplitOrder::RightFirst),
+            pad_spell_slice(PadSide::Right, 14, 99, PadSplitOrder::RightFirst, true),
             (0, 12)
         );
         assert_eq!(
-            pad_spell_slice(PadSide::Left, 14, 99, PadSplitOrder::RightFirst),
+            pad_spell_slice(PadSide::Left, 14, 99, PadSplitOrder::RightFirst, true),
             (12, 2)
         );
     }
