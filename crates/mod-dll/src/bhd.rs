@@ -374,7 +374,7 @@ pub fn parse_bhf4_knowledge_index(bhf4: &[u8]) -> Result<HashMap<u16, SoloEntry>
     let entry_size = read_u64_le(bhf4, 32)? as usize;
     let unicode = bhf4[48] != 0;
 
-    if entry_size < 36 {
+    if entry_size != 36 {
         return Err(format!("unsupported BHF4 entry size {entry_size}"));
     }
 
@@ -948,5 +948,93 @@ mod tests {
         assert_eq!(&decoded.rgba[4..8], &[0, 0, 0, 0]);
         assert_eq!(&decoded.rgba[8..12], &[0, 0, 0, 0]);
         assert_eq!(&decoded.rgba[12..16], &[0, 0, 0, 0]);
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn extract_rsa_keys_handles_chunk_boundary_and_decrypts_bhd5_block() {
+        fn der_len(len: usize) -> Vec<u8> {
+            if len < 0x80 {
+                vec![len as u8]
+            } else if len <= 0xff {
+                vec![0x81, len as u8]
+            } else {
+                vec![0x82, (len >> 8) as u8, (len & 0xff) as u8]
+            }
+        }
+        fn der_int(bytes: &[u8]) -> Vec<u8> {
+            let mut v = Vec::new();
+            let needs_zero = bytes.first().is_some_and(|&b| b & 0x80 != 0);
+            let total = bytes.len() + usize::from(needs_zero);
+            v.push(0x02);
+            v.extend_from_slice(&der_len(total));
+            if needs_zero {
+                v.push(0x00);
+            }
+            v.extend_from_slice(bytes);
+            v
+        }
+
+        // Build a synthetic 2048-bit modulus n with e = 1 so textbook modpow is identity on < n,
+        // exercising DER encoding, chunk-boundary PEM scanning, and 256->255 byte block stripping.
+        let mut n_bytes = vec![0x80u8];
+        n_bytes.resize(256, 0xff);
+        let n_der = der_int(&n_bytes);
+        let e_der = der_int(&[0x01]);
+        let mut seq = vec![0x30];
+        seq.extend_from_slice(&der_len(n_der.len() + e_der.len()));
+        seq.extend_from_slice(&n_der);
+        seq.extend_from_slice(&e_der);
+        let pem = format!(
+            "-----BEGIN RSA PUBLIC KEY-----\n{}\n-----END RSA PUBLIC KEY-----",
+            BASE64.encode(&seq)
+        );
+
+        // Place PEM straddling the 256 KiB streaming read boundary.
+        let mut stream = vec![0u8; 256 * 1024 - 16];
+        stream.extend_from_slice(pem.as_bytes());
+        stream.extend_from_slice(&[0u8; 64]);
+
+        let keys = extract_rsa_keys_from_reader(Cursor::new(stream)).expect("PEM scan should succeed");
+        assert_eq!(keys.len(), 1);
+
+        let mut cipher_block = [0u8; 256];
+        cipher_block[1..5].copy_from_slice(b"BHD5");
+        cipher_block[5] = 0x42;
+        let decrypted = decrypt_bhd5(&cipher_block, &keys).expect("BHD5 block should decrypt");
+        assert_eq!(decrypted.len(), 255);
+        assert_eq!(&decrypted[0..5], b"BHD5\x42");
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn decode_png_rgba_converts_rgb_and_grayscale_alpha_with_downscale() {
+        let mut rgb_png = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut rgb_png, 2, 2);
+            enc.set_color(png::ColorType::Rgb);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut w = enc.write_header().expect("png header");
+            w.write_image_data(&[
+                10, 20, 30, 10, 20, 30,
+                10, 20, 30, 10, 20, 30,
+            ])
+            .expect("png data");
+        }
+        let dec = decode_png_rgba(&rgb_png, 1).expect("RGB PNG should decode");
+        assert_eq!((dec.width, dec.height), (1, 1));
+        assert_eq!(dec.rgba, vec![10, 20, 30, 255]);
+
+        let mut ga_png = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut ga_png, 1, 1);
+            enc.set_color(png::ColorType::GrayscaleAlpha);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut w = enc.write_header().expect("png header");
+            w.write_image_data(&[180, 128]).expect("png data");
+        }
+        let dec_ga = decode_png_rgba(&ga_png, 128).expect("GA PNG should decode");
+        assert_eq!((dec_ga.width, dec_ga.height), (1, 1));
+        assert_eq!(dec_ga.rgba, vec![180, 180, 180, 128]);
     }
 }

@@ -131,6 +131,7 @@ impl<T> IconCache<T> {
                     uploaded += 1;
                 }
                 Err(_) => {
+                    self.decoded.remove(&id);
                     self.missing.insert(id);
                 }
             }
@@ -706,7 +707,7 @@ mod tests {
         assert_eq!(cache.get(6020), Some(&101));
     }
 
-    // Bugs caught: 0, False positives: 0
+    // Bugs caught: 1, False positives: 0
     #[test]
     fn icon_cache_marks_failed_gpu_upload_missing_without_retry_loop() {
         let mut cache = IconCache::<u64>::new();
@@ -716,6 +717,12 @@ mod tests {
         let uploaded = cache.upload_pending(2, |_| -> Result<u64, ()> { Err(()) });
         assert_eq!(uploaded, 0);
         assert_eq!(cache.get(6123), None);
+        assert_eq!(cache.stats().pending_upload, 0);
+        assert_eq!(cache.stats().cpu_decoded, 0);
+        assert_eq!(cache.stats().missing, 1);
+
+        // Renderer reset must not re-queue a permanently failed GPU upload.
+        cache.on_renderer_reset();
         assert_eq!(cache.stats().pending_upload, 0);
         assert_eq!(cache.stats().missing, 1);
     }
