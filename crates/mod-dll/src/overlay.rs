@@ -1,6 +1,8 @@
-//! DirectX 12 ImGui radial / grid spell wheel overlay and F9 settings window.
+//! DirectX 12 ImGui trackpad spell overlay styled to match Elden Ring's native HUD,
+//! plus an F9 in-game settings window.
 
 use std::f32::consts::PI;
+use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -8,12 +10,15 @@ use std::time::Duration;
 use er_sc_core::{
     CastHand, MAX_PRIMARY_PAD_SPELLS, PadOverlayActivity, PadSample, PadSide, PadSplitOrder,
     PadZoneSpec, TriggerMode, ZoneGeometry, clamp_to_rounded_square, dynamic_zones,
-    pad_spell_slice, resolve_cast_button, rounded_square_sector_samples, select_shared_overlay_pad,
-    wedge_anchor_from_samples,
+    ease_out_fade_alpha, pad_spell_slice, resolve_cast_button, rounded_square_sector_samples,
+    select_shared_overlay_pad, wedge_anchor_from_samples,
 };
-use hudhook::imgui::{Condition, Context, DrawListMut, ImColor32, TreeNodeFlags, Ui};
+use hudhook::imgui::{
+    Condition, Context, DrawListMut, FontConfig, FontGlyphRanges, FontId, FontSource, ImColor32,
+    StyleColor, TreeNodeFlags, Ui,
+};
 use hudhook::{ImguiRenderLoop, RenderContext};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
@@ -22,9 +27,21 @@ use crate::icons::IconTextureManager;
 use crate::spells::{AttunedSpellInfo, SpellSchool};
 use crate::state::{HudSnapshot, SharedState};
 
+// Elden Ring HUD color palette (restrained obsidian charcoal, parchment ivory, antique gold).
+const COL_OBSIDIAN: [f32; 3] = [0.055, 0.050, 0.044];
+const COL_GOLD_BRIGHT: [f32; 3] = [0.90, 0.77, 0.45];
+const COL_GOLD_MUTED: [f32; 3] = [0.68, 0.58, 0.37];
+const COL_GOLD_DIM: [f32; 3] = [0.48, 0.40, 0.26];
+const COL_IVORY: [f32; 3] = [0.94, 0.90, 0.80];
+const COL_SORCERY_RIM: [f32; 3] = [0.45, 0.74, 0.94];
+const COL_INCANT_RIM: [f32; 3] = [0.90, 0.75, 0.40];
+const COL_LOW_FP: [f32; 3] = [0.88, 0.38, 0.34];
+
 pub struct SpellWheelOverlay {
     shared: Arc<SharedState>,
     icons: IconTextureManager,
+    has_banner_font: bool,
+    font_init_height: f32,
     prev_toggle_down: bool,
     save_status: Option<String>,
 }
@@ -34,6 +51,8 @@ impl SpellWheelOverlay {
         Self {
             shared,
             icons: IconTextureManager::new(dll_dir),
+            has_banner_font: false,
+            font_init_height: 1080.0,
             prev_toggle_down: false,
             save_status: None,
         }
@@ -60,7 +79,12 @@ impl SpellWheelOverlay {
 impl ImguiRenderLoop for SpellWheelOverlay {
     fn initialize(&mut self, ctx: &mut Context, _render_context: &mut dyn RenderContext) {
         ctx.set_ini_filename(None);
-        style_elden_ring_theme(ctx);
+        let disp_h = ctx.io().display_size[1];
+        let effective_h = if disp_h > 100.0 { disp_h } else { 1080.0 };
+        let ui_scale = (effective_h / 1080.0).clamp(0.75, 2.5);
+        self.font_init_height = effective_h;
+        self.has_banner_font = load_elden_ring_fonts(ctx, ui_scale);
+        style_elden_ring_theme(ctx, ui_scale);
         // `hudhook` destroys and recreates its DX12 TextureHeap whenever `initialize` runs
         // (initial setup, swapchain resize, HDR toggle, or device reset).
         self.icons.on_renderer_reset();
@@ -68,9 +92,13 @@ impl ImguiRenderLoop for SpellWheelOverlay {
 
     fn before_render<'a>(
         &'a mut self,
-        _ctx: &mut Context,
+        ctx: &mut Context,
         render_context: &'a mut dyn RenderContext,
     ) {
+        let cur_h = ctx.io().display_size[1];
+        if cur_h > 100.0 && self.font_init_height > 100.0 {
+            ctx.io_mut().font_global_scale = (cur_h / self.font_init_height).clamp(0.5, 2.0);
+        }
         let icon_ids: Vec<u16> = self
             .shared
             .hud
@@ -148,6 +176,10 @@ impl SpellWheelOverlay {
         let fade_dur = Duration::from_millis(cfg.overlay.fade_out_ms.max(1) as u64);
 
         let draw_list = ui.get_background_draw_list();
+        let banner_font = self
+            .has_banner_font
+            .then(|| ui.fonts().fonts().get(1).copied())
+            .flatten();
 
         if cfg.overlay.always_show {
             for side in [PadSide::Right, PadSide::Left] {
@@ -175,6 +207,7 @@ impl SpellWheelOverlay {
                         &draw_list,
                         ui,
                         &self.icons,
+                        banner_font,
                         side,
                         start_spell,
                         spell_count,
@@ -182,6 +215,7 @@ impl SpellWheelOverlay {
                         snap,
                         center,
                         radius,
+                        scale,
                         alpha,
                         false,
                     );
@@ -263,6 +297,7 @@ impl SpellWheelOverlay {
                 &draw_list,
                 ui,
                 &self.icons,
+                banner_font,
                 side,
                 start_spell,
                 spell_count,
@@ -270,6 +305,7 @@ impl SpellWheelOverlay {
                 snap,
                 center,
                 radius,
+                scale,
                 alpha,
                 true,
             );
@@ -284,10 +320,15 @@ impl SpellWheelOverlay {
         settings_open: &mut bool,
         dirty: &mut bool,
     ) {
+        let [disp_w, disp_h] = ui.io().display_size;
+        let scale = (disp_h / 1080.0).clamp(0.75, 2.5);
+        let win_w = 500.0 * scale;
+        let win_h = 620.0 * scale;
+        let pos_x = (disp_w - win_w - 40.0 * scale).max(20.0 * scale);
         ui.window("Steam Controller Spells")
             .opened(settings_open)
-            .size([440.0, 580.0], Condition::FirstUseEver)
-            .position([40.0, 40.0], Condition::FirstUseEver)
+            .size([win_w, win_h], Condition::FirstUseEver)
+            .position([pos_x, 40.0 * scale], Condition::FirstUseEver)
             .build(|| {
                 let status_col = if snap.controller_connected {
                     [0.35, 0.90, 0.45, 1.0]
@@ -601,13 +642,11 @@ fn compute_pad_alpha(
     let Some(t) = last_touch else {
         return 0.0;
     };
-    let elapsed = t.elapsed();
-    if elapsed >= fade_dur {
-        0.0
-    } else {
-        let frac = 1.0 - (elapsed.as_secs_f32() / fade_dur.as_secs_f32());
-        (frac * base_opacity).clamp(0.0, 1.0)
-    }
+    ease_out_fade_alpha(
+        t.elapsed().as_secs_f32() * 1000.0,
+        fade_dur.as_secs_f32() * 1000.0,
+        base_opacity,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -615,6 +654,7 @@ fn draw_pad_overlay(
     draw: &DrawListMut<'_>,
     ui: &Ui,
     icons: &IconTextureManager,
+    banner_font: Option<FontId>,
     side: PadSide,
     start_spell: usize,
     spell_count: usize,
@@ -622,6 +662,7 @@ fn draw_pad_overlay(
     snap: &HudSnapshot,
     center: [f32; 2],
     radius: f32,
+    scale: f32,
     alpha: f32,
     show_top_pad_badge: bool,
 ) {
@@ -639,6 +680,7 @@ fn draw_pad_overlay(
         draw,
         ui,
         icons,
+        banner_font,
         side,
         start_spell,
         &zones,
@@ -648,6 +690,7 @@ fn draw_pad_overlay(
         hovered_zone,
         center,
         radius,
+        scale,
         alpha,
         show_top_pad_badge,
     );
@@ -658,6 +701,7 @@ fn draw_trackpad_overlay(
     draw: &DrawListMut<'_>,
     ui: &Ui,
     icons: &IconTextureManager,
+    banner_font: Option<FontId>,
     side: PadSide,
     start_spell: usize,
     zones: &[PadZoneSpec],
@@ -667,6 +711,7 @@ fn draw_trackpad_overlay(
     hovered_zone: Option<usize>,
     center: [f32; 2],
     half: f32,
+    scale: f32,
     alpha: f32,
     show_top_pad_badge: bool,
 ) {
@@ -674,6 +719,7 @@ fn draw_trackpad_overlay(
     let corner_px = half * 2.0 * corner_ratio;
     let pad_min = [center[0] - half, center[1] - half];
     let pad_max = [center[0] + half, center[1] + half];
+    let pulse = 0.5 + 0.5 * (ui.time() as f32 * 14.0).sin();
 
     let has_wedges = zones.len() >= 2;
     let deadzone = cfg.center_deadzone.clamp(0.0, 0.75);
@@ -684,15 +730,29 @@ fn draw_trackpad_overlay(
     };
     let inner_r = half * inner_norm;
 
-    // Outer backing frame shaped like the physical rounded-square trackpad.
+    // Layer 1: Feathered dark outer shadow + deep obsidian trackpad backing.
+    let outer_halo = 10.0 * scale;
+    let inner_halo = 5.0 * scale;
     draw.add_rect(
-        [pad_min[0] - 6.0, pad_min[1] - 6.0],
-        [pad_max[0] + 6.0, pad_max[1] + 6.0],
-        rgba(0.06, 0.055, 0.05, 0.80 * alpha),
+        [pad_min[0] - outer_halo, pad_min[1] - outer_halo],
+        [pad_max[0] + outer_halo, pad_max[1] + outer_halo],
+        rgba(0.015, 0.014, 0.012, 0.24 * alpha),
     )
     .filled(true)
-    .rounding(corner_px + 5.0)
+    .rounding(corner_px + outer_halo * 0.85)
     .build();
+    draw.add_rect(
+        [pad_min[0] - inner_halo, pad_min[1] - inner_halo],
+        [pad_max[0] + inner_halo, pad_max[1] + inner_halo],
+        rgba(0.025, 0.023, 0.020, 0.50 * alpha),
+    )
+    .filled(true)
+    .rounding(corner_px + inner_halo * 0.85)
+    .build();
+    draw.add_rect(pad_min, pad_max, rgb_a(COL_OBSIDIAN, 0.85 * alpha))
+        .filled(true)
+        .rounding(corner_px)
+        .build();
 
     if zones.is_empty() {
         let empty_label = match (side, side == cfg.split_order.primary_pad()) {
@@ -706,230 +766,292 @@ fn draw_trackpad_overlay(
             ui,
             center,
             empty_label,
-            rgba(0.60, 0.56, 0.48, 0.70 * alpha),
+            rgb_a(COL_GOLD_MUTED, 0.72 * alpha),
+            alpha,
         );
     }
 
-    for spec in zones {
-        let spell_idx = Some(start_spell + spec.zone_index);
-        let spell = spell_idx.and_then(|i| snap.attuned_spells.get(i));
-        let is_hovered = hovered_zone == Some(spec.zone_index);
-        let is_casting = snap
-            .active_cast
-            .is_some_and(|(p, si)| p == side && spell_idx == Some(si));
-        let is_selected_in_game =
-            spell.is_some_and(|s| s.raw_slot_index as i32 == snap.active_raw_slot);
+    // Precompute zone metadata and clipped boundary samples so painter's order stays clean.
+    struct PreparedZone<'a> {
+        spec: PadZoneSpec,
+        spell_idx: Option<usize>,
+        spell: Option<&'a AttunedSpellInfo>,
+        is_hovered: bool,
+        is_casting: bool,
+        is_selected_in_game: bool,
+        samples: Vec<(f32, [f32; 2])>,
+        anchor: [f32; 2],
+    }
 
-        match spec.geometry {
+    let prepared: Vec<PreparedZone<'_>> = zones
+        .iter()
+        .copied()
+        .map(|spec| {
+            let spell_idx = Some(start_spell + spec.zone_index);
+            let spell = spell_idx.and_then(|i| snap.attuned_spells.get(i));
+            let is_hovered = hovered_zone == Some(spec.zone_index);
+            let is_casting = snap
+                .active_cast
+                .is_some_and(|(p, si)| p == side && spell_idx == Some(si));
+            let is_selected_in_game =
+                spell.is_some_and(|s| s.raw_slot_index as i32 == snap.active_raw_slot);
+
+            let (samples, anchor) = match spec.geometry {
+                ZoneGeometry::FullPad => (Vec::new(), center),
+                ZoneGeometry::Wedge {
+                    center_deg,
+                    span_deg,
+                } => {
+                    let start_deg = center_deg - span_deg * 0.5;
+                    let end_deg = center_deg + span_deg * 0.5;
+                    let s = rounded_square_sector_samples(start_deg, end_deg, corner_ratio);
+                    let a_norm =
+                        wedge_anchor_from_samples(center_deg, &s, inner_norm, corner_ratio);
+                    (s, [center[0] + a_norm[0] * half, center[1] + a_norm[1] * half])
+                }
+            };
+
+            PreparedZone {
+                spec,
+                spell_idx,
+                spell,
+                is_hovered,
+                is_casting,
+                is_selected_in_game,
+                samples,
+                anchor,
+            }
+        })
+        .collect();
+
+    // Layer 2: Seamless single-polygon wedge fills + restrained school/hover/active rims.
+    for z in &prepared {
+        let fill_col = slice_fill_color(z.spell, z.is_hovered, z.is_casting, pulse, alpha);
+        match z.spec.geometry {
             ZoneGeometry::FullPad => {
-                let fill_col = slice_fill_color(spell, is_hovered, is_casting, alpha);
                 draw.add_rect(pad_min, pad_max, fill_col)
                     .filled(true)
                     .rounding(corner_px)
                     .build();
-                if is_hovered || is_selected_in_game || is_casting {
-                    let rim_col = if is_casting {
-                        rgba(1.0, 0.88, 0.45, 0.98 * alpha)
-                    } else if is_hovered {
-                        rgba(0.95, 0.80, 0.42, 0.92 * alpha)
-                    } else {
-                        rgba(0.80, 0.68, 0.38, 0.65 * alpha)
-                    };
+                if let Some(school_col) = school_rim_color(z.spell, alpha * 0.45) {
+                    let inset = 2.0 * scale;
                     draw.add_rect(
-                        [pad_min[0] + 1.5, pad_min[1] + 1.5],
-                        [pad_max[0] - 1.5, pad_max[1] - 1.5],
-                        rim_col,
+                        [pad_min[0] + inset, pad_min[1] + inset],
+                        [pad_max[0] - inset, pad_max[1] - inset],
+                        school_col,
                     )
-                    .thickness(if is_hovered || is_casting { 3.0 } else { 1.8 })
-                    .rounding((corner_px - 1.5).max(0.0))
+                    .thickness(1.6 * scale)
+                    .rounding((corner_px - inset).max(0.0))
                     .build();
                 }
-                draw_spell_content(
-                    draw,
-                    ui,
-                    icons,
-                    center,
-                    half,
-                    zones.len(),
-                    spell,
-                    spell_idx,
-                    spec.short_dir,
-                    cfg,
-                    is_hovered,
-                    is_casting,
-                    alpha,
-                );
-            }
-            ZoneGeometry::Wedge {
-                center_deg,
-                span_deg,
-            } => {
-                let start_deg = center_deg - span_deg * 0.5;
-                let end_deg = center_deg + span_deg * 0.5;
-                let samples = rounded_square_sector_samples(start_deg, end_deg, corner_ratio);
-                let wedge_inner_r = if inner_r > 0.0 { inner_r + 1.5 } else { 0.0 };
-
-                let fill_col = slice_fill_color(spell, is_hovered, is_casting, alpha);
-                draw_clipped_wedge(draw, center, half, wedge_inner_r, &samples, fill_col);
-
-                if let Some(&(a0, p0_norm)) = samples.first() {
-                    let p0 = polar_point(center, wedge_inner_r, a0);
-                    let p1 = [center[0] + p0_norm[0] * half, center[1] + p0_norm[1] * half];
-                    draw.add_line(p0, p1, rgba(0.72, 0.60, 0.36, 0.50 * alpha))
-                        .thickness(1.3)
-                        .build();
+                if z.is_hovered || z.is_selected_in_game || z.is_casting {
+                    let (rim_col, thick) = active_rim_style(
+                        z.is_hovered,
+                        z.is_casting,
+                        z.is_selected_in_game,
+                        pulse,
+                        scale,
+                        alpha,
+                    );
+                    let inset = 2.2 * scale;
+                    draw.add_rect(
+                        [pad_min[0] + inset, pad_min[1] + inset],
+                        [pad_max[0] - inset, pad_max[1] - inset],
+                        rim_col,
+                    )
+                    .thickness(thick)
+                    .rounding((corner_px - inset).max(0.0))
+                    .build();
                 }
+            }
+            ZoneGeometry::Wedge { span_deg, .. } => {
+                draw_clipped_wedge(draw, center, half, span_deg, &z.samples, fill_col);
 
-                if is_hovered || is_selected_in_game || is_casting {
-                    let rim_col = if is_casting {
-                        rgba(1.0, 0.88, 0.45, 0.98 * alpha)
-                    } else if is_hovered {
-                        rgba(0.95, 0.80, 0.42, 0.92 * alpha)
-                    } else {
-                        rgba(0.80, 0.68, 0.38, 0.65 * alpha)
-                    };
+                // Subtle school rim glow around the outer perimeter of each zone.
+                if let Some(school_col) = school_rim_color(z.spell, alpha * 0.42) {
                     draw_clipped_rim(
                         draw,
                         center,
                         half,
-                        &samples,
-                        1.5,
-                        rim_col,
-                        if is_hovered || is_casting { 3.0 } else { 1.8 },
+                        &z.samples,
+                        2.5 * scale,
+                        school_col,
+                        1.8 * scale,
                     );
                 }
 
-                let anchor_norm =
-                    wedge_anchor_from_samples(center_deg, &samples, inner_norm, corner_ratio);
-                let anchor = [
-                    center[0] + anchor_norm[0] * half,
-                    center[1] + anchor_norm[1] * half,
-                ];
-                draw_spell_content(
-                    draw,
-                    ui,
-                    icons,
-                    anchor,
-                    half,
-                    zones.len(),
-                    spell,
-                    spell_idx,
-                    spec.short_dir,
-                    cfg,
-                    is_hovered,
-                    is_casting,
-                    alpha,
-                );
+                if z.is_hovered || z.is_selected_in_game || z.is_casting {
+                    let (rim_col, thick) = active_rim_style(
+                        z.is_hovered,
+                        z.is_casting,
+                        z.is_selected_in_game,
+                        pulse,
+                        scale,
+                        alpha,
+                    );
+                    draw_clipped_rim(
+                        draw,
+                        center,
+                        half,
+                        &z.samples,
+                        2.2 * scale,
+                        rim_col,
+                        thick,
+                    );
+                }
             }
         }
     }
 
+    // Layer 3: Subtle antique-gold radial divider hairlines drawn uniformly over all wedges.
+    if has_wedges {
+        let div_col = rgb_a(COL_GOLD_MUTED, 0.34 * alpha);
+        let div_thick = (1.0 * scale).max(1.0);
+        for z in &prepared {
+            if let Some(&(a0, p0_norm)) = z.samples.first() {
+                let p0 = polar_point(center, inner_r, a0);
+                let p1 = [center[0] + p0_norm[0] * half, center[1] + p0_norm[1] * half];
+                draw.add_line(p0, p1, div_col).thickness(div_thick).build();
+            }
+        }
+    }
+
+    // Layer 4: Recessed inner edge vignette + double antique-gold outer frame & cardinal accents.
+    draw.add_rect(pad_min, pad_max, rgb_a(COL_OBSIDIAN, 0.48 * alpha))
+        .thickness(5.0 * scale)
+        .rounding(corner_px)
+        .build();
+    draw.add_rect(pad_min, pad_max, rgb_a(COL_GOLD_MUTED, 0.80 * alpha))
+        .thickness((1.5 * scale).max(1.2))
+        .rounding(corner_px)
+        .build();
+    let inner_inset = 4.0 * scale;
+    draw.add_rect(
+        [pad_min[0] + inner_inset, pad_min[1] + inner_inset],
+        [pad_max[0] - inner_inset, pad_max[1] - inner_inset],
+        rgb_a(COL_GOLD_DIM, 0.48 * alpha),
+    )
+    .thickness((0.9 * scale).max(0.8))
+    .rounding((corner_px - inner_inset * 0.85).max(0.0))
+    .build();
+
+    // Subtle cardinal filigree diamonds echoing Elden Ring's equipment frame / compass accents.
+    let diamond_r = 3.2 * scale;
+    let diamond_col = rgb_a(COL_GOLD_BRIGHT, 0.72 * alpha);
+    for pt in [
+        [center[0], pad_min[1]],
+        [pad_max[0], center[1]],
+        [center[0], pad_max[1]],
+        [pad_min[0], center[1]],
+    ] {
+        draw_diamond(draw, pt, diamond_r, diamond_col);
+    }
+
+    // Layer 5: Center deadzone medallion (covers wedge apexes cleanly for zero seam artifacts).
     if inner_r > 0.0 {
-        let dead_fill = if sample.touched && hovered_zone.is_none() {
-            rgba(0.18, 0.16, 0.13, 0.92 * alpha)
+        let centered_hover = sample.touched && hovered_zone.is_none();
+        let dead_fill = if centered_hover {
+            rgba(0.13, 0.115, 0.09, 0.94 * alpha)
         } else {
-            rgba(0.08, 0.075, 0.07, 0.92 * alpha)
+            rgb_a(COL_OBSIDIAN, 0.94 * alpha)
         };
         draw.add_circle(center, inner_r, dead_fill)
             .filled(true)
-            .num_segments(36)
+            .num_segments(40)
             .build();
-        draw.add_circle(center, inner_r, rgba(0.75, 0.62, 0.36, 0.65 * alpha))
-            .thickness(1.5)
-            .num_segments(36)
+        draw.add_circle(center, inner_r, rgb_a(COL_GOLD_MUTED, 0.72 * alpha))
+            .thickness((1.3 * scale).max(1.0))
+            .num_segments(40)
             .build();
+        if inner_r > 6.0 * scale {
+            draw.add_circle(
+                center,
+                inner_r - 3.5 * scale,
+                rgb_a(COL_GOLD_DIM, 0.42 * alpha),
+            )
+            .thickness((0.9 * scale).max(0.8))
+            .num_segments(40)
+            .build();
+        }
 
-        let hovered_spell = hovered_zone
-            .filter(|&z| z < zones.len())
-            .and_then(|z| snap.attuned_spells.get(start_spell + z));
-
-        let center_text = if let Some(sp) = hovered_spell {
-            abbreviate_name(&sp.name, 13)
+        if hovered_zone.is_some() {
+            draw_diamond(draw, center, 4.0 * scale, rgb_a(COL_GOLD_BRIGHT, 0.80 * alpha));
         } else {
-            match side {
-                PadSide::Right => "R PAD".to_string(),
-                PadSide::Left => "L PAD".to_string(),
-            }
-        };
-        draw_centered_text(
+            let emblem = match side {
+                PadSide::Right => "R",
+                PadSide::Left => "L",
+            };
+            draw_centered_text(
+                draw,
+                ui,
+                center,
+                emblem,
+                rgb_a(COL_GOLD_BRIGHT, 0.85 * alpha),
+                alpha,
+            );
+        }
+    }
+
+    // Layer 6: Native spell icons, active-slot diamond pip, and crisp compact labels.
+    for z in &prepared {
+        draw_spell_content(
             draw,
             ui,
-            center,
-            &center_text,
-            rgba(0.95, 0.88, 0.72, 0.92 * alpha),
+            icons,
+            z.anchor,
+            [pad_min[1], pad_max[1]],
+            half,
+            scale,
+            zones.len(),
+            z.spell,
+            z.spell_idx,
+            z.spec.short_dir,
+            cfg,
+            z.is_hovered,
+            z.is_casting,
+            z.is_selected_in_game,
+            pulse,
+            alpha,
         );
     }
 
-    // Outer trackpad outline.
-    draw.add_rect(pad_min, pad_max, rgba(0.78, 0.65, 0.38, 0.78 * alpha))
-        .thickness(2.0)
-        .rounding(corner_px)
-        .build();
-
+    // Layer 7: Top pad ribbon (when sharing bottom-left HUD area).
     if show_top_pad_badge {
         let badge = match side {
             PadSide::Right => "R PAD",
             PadSide::Left => "L PAD",
         };
         let [tw, th] = ui.calc_text_size(badge);
-        let pill_w = tw + 14.0;
-        let pill_h = th + 6.0;
-        let pill_center = [center[0], pad_min[1] - pill_h * 0.5 - 6.0];
-        let p0 = [
-            pill_center[0] - pill_w * 0.5,
-            pill_center[1] - pill_h * 0.5,
-        ];
-        let p1 = [
-            pill_center[0] + pill_w * 0.5,
-            pill_center[1] + pill_h * 0.5,
-        ];
-        draw.add_rect(p0, p1, rgba(0.08, 0.075, 0.065, 0.88 * alpha))
-            .filled(true)
-            .rounding(4.0)
-            .build();
-        draw.add_rect(p0, p1, rgba(0.76, 0.63, 0.38, 0.75 * alpha))
-            .thickness(1.2)
-            .rounding(4.0)
-            .build();
+        let ribbon_w = (tw + 44.0 * scale).max(110.0 * scale);
+        let ribbon_h = th + 8.0 * scale;
+        let ribbon_center = [center[0], pad_min[1] - ribbon_h * 0.5 - 8.0 * scale];
+        draw_elden_ring_ribbon(draw, ribbon_center, ribbon_w, ribbon_h, scale, alpha);
         draw_centered_text(
             draw,
             ui,
-            pill_center,
+            ribbon_center,
             badge,
-            rgba(0.95, 0.88, 0.72, 0.95 * alpha),
+            rgb_a(COL_IVORY, 0.94 * alpha),
+            alpha,
         );
     }
 
-    if sample.touched {
-        let effective_clicked = match side {
-            PadSide::Left => snap.left_effective_clicked,
-            PadSide::Right => snap.right_effective_clicked,
-        };
-        let [tx, ty] = clamp_to_rounded_square(sample.x, sample.y, corner_ratio);
-        let dot = [center[0] + tx * half, center[1] + ty * half];
-        let dot_col = if effective_clicked {
-            rgba(1.0, 0.90, 0.45, 1.0 * alpha)
-        } else {
-            rgba(0.95, 0.95, 0.95, 0.92 * alpha)
-        };
-        draw.add_circle(dot, if effective_clicked { 7.5 } else { 5.5 }, dot_col)
-            .filled(true)
-            .num_segments(16)
-            .build();
-        draw.add_circle(dot, 8.5, rgba(0.1, 0.08, 0.06, 0.85 * alpha))
-            .thickness(1.5)
-            .num_segments(16)
-            .build();
-    }
-
+    // Layer 8: Elden Ring spell name + FP vignette banner below the trackpad.
     let hovered_spell_info = match side {
         PadSide::Left => snap.left_hovered_spell,
         PadSide::Right => snap.right_hovered_spell,
     }
     .and_then(|i| snap.attuned_spells.get(i));
 
+    let banner_spell = hovered_spell_info.or_else(|| {
+        prepared
+            .iter()
+            .find(|z| z.is_selected_in_game)
+            .and_then(|z| z.spell)
+    });
+
     let hand_hint: String = match cfg.cast_hand {
-        CastHand::Auto => match hovered_spell_info {
+        CastHand::Auto => match banner_spell {
             Some(spell) => match resolve_cast_button(
                 cfg.cast_hand,
                 side,
@@ -938,15 +1060,13 @@ fn draw_trackpad_overlay(
                 snap.diag.right_catalyst,
                 snap.diag.left_catalyst,
             ) {
-                Some(btn) => format!("AUTO:{}", btn.label()),
-                None => "AUTO:--".to_string(),
+                Some(btn) => format!("AUTO {}", btn.label()),
+                None => "NO CATALYST".to_string(),
             },
             None => "AUTO".to_string(),
         },
         _ => {
-            let school = hovered_spell_info
-                .map(|s| s.school)
-                .unwrap_or(SpellSchool::Other);
+            let school = banner_spell.map(|s| s.school).unwrap_or(SpellSchool::Other);
             resolve_cast_button(
                 cfg.cast_hand,
                 side,
@@ -959,23 +1079,128 @@ fn draw_trackpad_overlay(
             .unwrap_or_else(|| "--".to_string())
         }
     };
-    let footer = format!(
-        "{} Pad [{}]  FP {}/{}",
+
+    let sub_line = format!(
+        "{}  |  {}  |  FP {}/{}",
         match side {
-            PadSide::Right => "Right",
-            PadSide::Left => "Left",
+            PadSide::Right => "R PAD",
+            PadSide::Left => "L PAD",
         },
         hand_hint,
         snap.current_fp,
         snap.max_fp
     );
-    draw_centered_text(
-        draw,
-        ui,
-        [center[0], center[1] + half + 16.0],
-        &footer,
-        rgba(0.86, 0.78, 0.60, 0.88 * alpha),
-    );
+    let [sub_w, sub_h] = ui.calc_text_size(&sub_line);
+
+    let title_line = banner_spell.map(|sp| {
+        if sp.fp_cost > 0 {
+            format!("{}   ({} FP)", sp.name, sp.fp_cost)
+        } else {
+            sp.name.clone()
+        }
+    });
+    let [title_w, title_h] = if let Some(ref title) = title_line {
+        let _font_tok = banner_font.map(|f| ui.push_font(f));
+        ui.calc_text_size(title)
+    } else {
+        [0.0, 0.0]
+    };
+
+    let disp_w = ui.io().display_size[0];
+    let banner_w = (title_w.max(sub_w) + 64.0 * scale).max(half * 1.9);
+    let banner_h = if title_line.is_some() {
+        title_h + sub_h + 16.0 * scale
+    } else {
+        sub_h + 12.0 * scale
+    };
+    let margin_x = banner_w * 0.5 + 12.0 * scale;
+    let banner_x = if disp_w > margin_x * 2.0 {
+        center[0].clamp(margin_x, disp_w - margin_x)
+    } else {
+        center[0]
+    };
+    let banner_center = [banner_x, pad_max[1] + 12.0 * scale + banner_h * 0.5];
+    draw_elden_ring_ribbon(draw, banner_center, banner_w, banner_h, scale, alpha);
+
+    if let Some(ref title) = title_line {
+        let title_col = if banner_spell.is_some_and(|sp| !sp.has_enough_fp) {
+            rgb_a(COL_LOW_FP, 0.96 * alpha)
+        } else if hovered_spell_info.is_some() {
+            rgb_a(COL_IVORY, 0.98 * alpha)
+        } else {
+            rgb_a(COL_IVORY, 0.78 * alpha)
+        };
+        let title_y = banner_center[1] - sub_h * 0.5 - 2.0 * scale;
+        {
+            let _font_tok = banner_font.map(|f| ui.push_font(f));
+            draw_centered_text(draw, ui, [banner_center[0], title_y], title, title_col, alpha);
+        }
+        let sub_y = banner_center[1] + title_h * 0.5 + 1.0 * scale;
+        draw_centered_text(
+            draw,
+            ui,
+            [banner_center[0], sub_y],
+            &sub_line,
+            rgb_a(COL_GOLD_MUTED, 0.86 * alpha),
+            alpha,
+        );
+    } else {
+        draw_centered_text(
+            draw,
+            ui,
+            banner_center,
+            &sub_line,
+            rgb_a(COL_GOLD_MUTED, 0.86 * alpha),
+            alpha,
+        );
+    }
+
+    // Layer 9: Tactile thumb cursor dot + golden active-cast pulse ring.
+    if sample.touched {
+        let effective_clicked = match side {
+            PadSide::Left => snap.left_effective_clicked,
+            PadSide::Right => snap.right_effective_clicked,
+        };
+        let pad_casting = snap.active_cast.is_some_and(|(p, _)| p == side);
+        let [tx, ty] = clamp_to_rounded_square(sample.x, sample.y, corner_ratio);
+        let dot = [center[0] + tx * half, center[1] + ty * half];
+        let active_press = effective_clicked || pad_casting;
+
+        if active_press {
+            let glow_r = (11.5 + 3.5 * pulse) * scale;
+            draw.add_circle(
+                dot,
+                glow_r,
+                rgb_a(COL_GOLD_BRIGHT, (0.28 + 0.24 * pulse) * alpha),
+            )
+            .filled(true)
+            .num_segments(20)
+            .build();
+            draw.add_circle(
+                dot,
+                glow_r,
+                rgb_a(COL_GOLD_BRIGHT, (0.72 + 0.24 * pulse) * alpha),
+            )
+            .thickness((1.5 * scale).max(1.2))
+            .num_segments(20)
+            .build();
+        }
+
+        let core_r = (if active_press { 6.5 } else { 4.8 }) * scale;
+        let dot_col = if active_press {
+            rgb_a(COL_GOLD_BRIGHT, 0.98 * alpha)
+        } else {
+            rgb_a(COL_IVORY, 0.92 * alpha)
+        };
+        draw.add_circle(dot, core_r + 1.6 * scale, rgb_a(COL_OBSIDIAN, 0.88 * alpha))
+            .filled(true)
+            .num_segments(18)
+            .build();
+        draw.add_circle(dot, core_r, dot_col)
+            .filled(true)
+            .num_segments(18)
+            .build();
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -984,7 +1209,9 @@ fn draw_spell_content(
     ui: &Ui,
     icons: &IconTextureManager,
     anchor: [f32; 2],
+    pad_y_bounds: [f32; 2],
     half: f32,
+    scale: f32,
     zone_count: usize,
     spell: Option<&AttunedSpellInfo>,
     spell_idx: Option<usize>,
@@ -992,44 +1219,83 @@ fn draw_spell_content(
     cfg: &ModConfig,
     is_hovered: bool,
     is_casting: bool,
+    is_selected_in_game: bool,
+    pulse: f32,
     alpha: f32,
 ) {
     if let Some(spell) = spell
         && let Some(tex_id) = icons.texture_for(spell.icon_id)
     {
-        let size_ratio = match zone_count {
-            0..=1 => 0.88,
-            2..=4 => 0.56,
+        let base_ratio = match zone_count {
+            0..=1 => 0.90,
+            2..=4 => 0.54,
             5..=8 => 0.40,
             _ => 0.30,
         };
-        let icon_side = (half * size_ratio).clamp(24.0, 220.0);
+        let hover_boost = if is_casting {
+            1.06 + 0.03 * pulse
+        } else if is_hovered {
+            1.04
+        } else {
+            1.0
+        };
+        let icon_side = (half * base_ratio * hover_boost).clamp(24.0 * scale, 240.0 * scale);
         let has_caption = cfg.overlay.show_fp_cost || cfg.overlay.show_slot_badges;
-        let y_shift = if has_caption { -6.0 } else { 0.0 };
-        let icon_center = [anchor[0], anchor[1] + y_shift];
         let half_icon = icon_side * 0.5;
+        let caption_clearance = if has_caption { 21.0 * scale } else { 0.0 };
+        let y_shift = if has_caption { -9.0 * scale } else { 0.0 };
+        let min_cy = pad_y_bounds[0] + 10.0 * scale + half_icon;
+        let max_cy = pad_y_bounds[1] - 10.0 * scale - half_icon - caption_clearance;
+        let icon_cy = if max_cy >= min_cy {
+            (anchor[1] + y_shift).clamp(min_cy, max_cy)
+        } else {
+            anchor[1] + y_shift
+        };
+        let icon_center = [anchor[0], icon_cy];
         let img_min = [icon_center[0] - half_icon, icon_center[1] - half_icon];
         let img_max = [icon_center[0] + half_icon, icon_center[1] + half_icon];
 
-        let tint = if !spell.has_enough_fp {
-            rgba(0.45, 0.42, 0.42, 0.65 * alpha)
-        } else if is_casting {
-            rgba(1.0, 0.96, 0.80, alpha)
-        } else if is_hovered {
-            rgba(1.0, 1.0, 1.0, alpha)
+        // Soft recessed halo behind icon (warm gold glow when hovered/casting).
+        let halo_col = if is_casting && spell.has_enough_fp {
+            rgb_a(COL_GOLD_BRIGHT, (0.24 + 0.14 * pulse) * alpha)
+        } else if is_hovered && spell.has_enough_fp {
+            rgb_a(COL_GOLD_BRIGHT, 0.16 * alpha)
         } else {
-            rgba(0.92, 0.90, 0.86, 0.94 * alpha)
+            rgb_a(COL_OBSIDIAN, 0.34 * alpha)
+        };
+        draw.add_circle(icon_center, half_icon * 1.05, halo_col)
+            .filled(true)
+            .num_segments(24)
+            .build();
+
+        let tint = if !spell.has_enough_fp {
+            // Clearly dimmed/desaturated look when player lacks FP to cast.
+            rgba(0.36, 0.34, 0.35, 0.46 * alpha)
+        } else if is_casting {
+            rgba(1.0, 0.96, 0.84, alpha)
+        } else if is_hovered {
+            rgba(1.0, 0.99, 0.95, alpha)
+        } else {
+            rgba(0.86, 0.84, 0.80, 0.90 * alpha)
         };
 
         draw.add_image(tex_id, img_min, img_max).col(tint).build();
+
+        // Subtle golden diamond pip indicating Elden Ring's currently active top D-pad spell.
+        if is_selected_in_game {
+            let pip_pos = [img_max[0] - 4.0 * scale, img_min[1] + 4.0 * scale];
+            draw_diamond(draw, pip_pos, 5.2 * scale, rgb_a(COL_OBSIDIAN, 0.90 * alpha));
+            draw_diamond(draw, pip_pos, 3.6 * scale, rgb_a(COL_GOLD_BRIGHT, 0.95 * alpha));
+        }
 
         if has_caption {
             draw_spell_sub_caption(
                 draw,
                 ui,
-                [icon_center[0], img_max[1] + 7.0],
+                [icon_center[0], img_max[1] + 7.5 * scale],
                 spell,
                 cfg,
+                scale,
                 alpha,
             );
         }
@@ -1044,6 +1310,7 @@ fn draw_spell_content(
         spell_idx,
         short_dir,
         cfg,
+        scale,
         is_hovered,
         alpha,
     );
@@ -1058,6 +1325,7 @@ fn draw_spell_label(
     spell_idx: Option<usize>,
     short_dir: &str,
     cfg: &ModConfig,
+    scale: f32,
     is_hovered: bool,
     alpha: f32,
 ) {
@@ -1067,23 +1335,45 @@ fn draw_spell_label(
             (true, Some(i)) => format!("#{}", i + 1),
             (_, None) => short_dir.to_string(),
         };
-        draw_centered_text(draw, ui, anchor, &empty, rgba(0.48, 0.45, 0.40, 0.55 * alpha));
+        draw_centered_text(
+            draw,
+            ui,
+            anchor,
+            &empty,
+            rgb_a(COL_GOLD_DIM, 0.60 * alpha),
+            alpha,
+        );
         return;
     };
 
     let short_name = abbreviate_name(&spell.name, 14);
     let name_col = if !spell.has_enough_fp {
-        rgba(0.95, 0.42, 0.38, 0.92 * alpha)
+        rgb_a(COL_LOW_FP, 0.92 * alpha)
     } else if is_hovered {
-        rgba(1.0, 0.97, 0.86, 1.0 * alpha)
+        rgb_a(COL_IVORY, 1.0 * alpha)
     } else {
-        rgba(0.92, 0.88, 0.78, 0.92 * alpha)
+        rgb_a(COL_IVORY, 0.88 * alpha)
     };
 
-    draw_centered_text(draw, ui, [anchor[0], anchor[1] - 7.0], &short_name, name_col);
+    draw_centered_text(
+        draw,
+        ui,
+        [anchor[0], anchor[1] - 7.0 * scale],
+        &short_name,
+        name_col,
+        alpha,
+    );
 
     if cfg.overlay.show_fp_cost || cfg.overlay.show_slot_badges {
-        draw_spell_sub_caption(draw, ui, [anchor[0], anchor[1] + 9.0], spell, cfg, alpha);
+        draw_spell_sub_caption(
+            draw,
+            ui,
+            [anchor[0], anchor[1] + 10.0 * scale],
+            spell,
+            cfg,
+            scale,
+            alpha,
+        );
     }
 }
 
@@ -1093,6 +1383,7 @@ fn draw_spell_sub_caption(
     pos: [f32; 2],
     spell: &AttunedSpellInfo,
     cfg: &ModConfig,
+    scale: f32,
     alpha: f32,
 ) {
     let mut sub = String::new();
@@ -1101,87 +1392,136 @@ fn draw_spell_sub_caption(
     }
     if cfg.overlay.show_fp_cost && spell.fp_cost > 0 {
         if !sub.is_empty() {
-            sub.push(' ');
+            sub.push_str("  ");
         }
-        sub.push_str(&format!("{}FP", spell.fp_cost));
+        sub.push_str(&format!("{} FP", spell.fp_cost));
     }
     if sub.is_empty() {
         return;
     }
+
+    let [tw, th] = ui.calc_text_size(&sub);
+    let pad_x = 5.0 * scale;
+    let pad_y = 1.5 * scale;
+    draw.add_rect(
+        [pos[0] - tw * 0.5 - pad_x, pos[1] - th * 0.5 - pad_y],
+        [pos[0] + tw * 0.5 + pad_x, pos[1] + th * 0.5 + pad_y],
+        rgb_a(COL_OBSIDIAN, 0.62 * alpha),
+    )
+    .filled(true)
+    .rounding(2.5 * scale)
+    .build();
+
     let sub_col = if !spell.has_enough_fp {
-        rgba(0.95, 0.45, 0.40, 0.90 * alpha)
+        rgb_a(COL_LOW_FP, 0.94 * alpha)
     } else {
         match spell.school {
-            SpellSchool::Sorcery => rgba(0.55, 0.82, 1.0, 0.88 * alpha),
-            SpellSchool::Incantation => rgba(0.98, 0.84, 0.48, 0.88 * alpha),
-            SpellSchool::Other => rgba(0.78, 0.75, 0.70, 0.80 * alpha),
+            SpellSchool::Sorcery => rgba(0.68, 0.84, 0.96, 0.90 * alpha),
+            SpellSchool::Incantation => rgb_a(COL_GOLD_BRIGHT, 0.90 * alpha),
+            SpellSchool::Other => rgb_a(COL_IVORY, 0.82 * alpha),
         }
     };
-    draw_centered_text(draw, ui, pos, &sub, sub_col);
+    draw_centered_text(draw, ui, pos, &sub, sub_col, alpha);
 }
 
 fn slice_fill_color(
     spell: Option<&AttunedSpellInfo>,
     is_hovered: bool,
     is_casting: bool,
+    pulse: f32,
     alpha: f32,
 ) -> ImColor32 {
     if is_casting {
-        return rgba(0.66, 0.52, 0.20, 0.85 * alpha);
+        return rgba(
+            0.46 + 0.14 * pulse,
+            0.37 + 0.11 * pulse,
+            0.16 + 0.05 * pulse,
+            (0.76 + 0.14 * pulse) * alpha,
+        );
     }
     let Some(spell) = spell else {
         return if is_hovered {
-            rgba(0.18, 0.17, 0.15, 0.55 * alpha)
+            rgba(0.14, 0.13, 0.11, 0.52 * alpha)
         } else {
-            rgba(0.10, 0.095, 0.085, 0.45 * alpha)
+            rgba(0.07, 0.065, 0.058, 0.42 * alpha)
         };
     };
 
     if !spell.has_enough_fp {
         return if is_hovered {
-            rgba(0.38, 0.14, 0.13, 0.78 * alpha)
+            rgba(0.24, 0.09, 0.09, 0.72 * alpha)
         } else {
-            rgba(0.22, 0.09, 0.09, 0.55 * alpha)
+            rgba(0.14, 0.065, 0.065, 0.58 * alpha)
         };
     }
 
-    match (spell.school, is_hovered) {
-        (SpellSchool::Sorcery, true) => rgba(0.16, 0.34, 0.50, 0.85 * alpha),
-        (SpellSchool::Sorcery, false) => rgba(0.10, 0.18, 0.28, 0.58 * alpha),
-        (SpellSchool::Incantation, true) => rgba(0.46, 0.36, 0.14, 0.85 * alpha),
-        (SpellSchool::Incantation, false) => rgba(0.24, 0.19, 0.09, 0.58 * alpha),
-        (SpellSchool::Other, true) => rgba(0.32, 0.30, 0.26, 0.80 * alpha),
-        (SpellSchool::Other, false) => rgba(0.15, 0.14, 0.12, 0.55 * alpha),
+    if is_hovered {
+        return rgba(0.30, 0.24, 0.12, 0.74 * alpha);
+    }
+
+    match spell.school {
+        SpellSchool::Sorcery => rgba(0.075, 0.098, 0.128, 0.54 * alpha),
+        SpellSchool::Incantation => rgba(0.115, 0.098, 0.068, 0.54 * alpha),
+        SpellSchool::Other => rgba(0.088, 0.082, 0.074, 0.50 * alpha),
     }
 }
 
+fn school_rim_color(spell: Option<&AttunedSpellInfo>, alpha: f32) -> Option<ImColor32> {
+    let spell = spell?;
+    if !spell.has_enough_fp {
+        return Some(rgb_a(COL_LOW_FP, 0.65 * alpha));
+    }
+    match spell.school {
+        SpellSchool::Sorcery => Some(rgb_a(COL_SORCERY_RIM, alpha)),
+        SpellSchool::Incantation => Some(rgb_a(COL_INCANT_RIM, alpha)),
+        SpellSchool::Other => None,
+    }
+}
+
+fn active_rim_style(
+    is_hovered: bool,
+    is_casting: bool,
+    is_selected_in_game: bool,
+    pulse: f32,
+    scale: f32,
+    alpha: f32,
+) -> (ImColor32, f32) {
+    if is_casting {
+        (
+            rgba(1.0, 0.89 + 0.06 * pulse, 0.52 + 0.10 * pulse, 0.98 * alpha),
+            (3.0 + 0.8 * pulse) * scale,
+        )
+    } else if is_hovered {
+        (rgb_a(COL_GOLD_BRIGHT, 0.92 * alpha), 2.5 * scale)
+    } else if is_selected_in_game {
+        (rgb_a(COL_GOLD_MUTED, 0.76 * alpha), 1.8 * scale)
+    } else {
+        (rgb_a(COL_GOLD_DIM, 0.50 * alpha), 1.2 * scale)
+    }
+}
+
+/// Draws a single seamless convex polygon for a rounded-square sector (`span_deg <= 180`),
+/// avoiding the translucent anti-aliasing fringe seams caused by per-segment quad strips.
+/// Any center deadzone circle is drawn cleanly over the apex in Layer 5.
 fn draw_clipped_wedge(
     draw: &DrawListMut<'_>,
     center: [f32; 2],
     half: f32,
-    inner_r: f32,
+    span_deg: f32,
     samples: &[(f32, [f32; 2])],
     color: ImColor32,
 ) {
-    for w in samples.windows(2) {
-        let (a0, o0_norm) = w[0];
-        let (a1, o1_norm) = w[1];
-        let o0 = [center[0] + o0_norm[0] * half, center[1] + o0_norm[1] * half];
-        let o1 = [center[0] + o1_norm[0] * half, center[1] + o1_norm[1] * half];
-
-        if inner_r > 0.0 {
-            let pts = [
-                polar_point(center, inner_r, a0),
-                o0,
-                o1,
-                polar_point(center, inner_r, a1),
-            ];
-            draw.add_polyline(pts.to_vec(), color).filled(true).build();
-        } else {
-            let pts = [center, o0, o1];
-            draw.add_polyline(pts.to_vec(), color).filled(true).build();
-        }
+    if samples.len() < 2 {
+        return;
     }
+    let mut pts = Vec::with_capacity(samples.len() + 1);
+    if span_deg < 179.9 {
+        pts.push(center);
+    }
+    for &(_, p_norm) in samples {
+        pts.push([center[0] + p_norm[0] * half, center[1] + p_norm[1] * half]);
+    }
+    draw.add_polyline(pts, color).filled(true).build();
 }
 
 fn draw_clipped_rim(
@@ -1199,13 +1539,79 @@ fn draw_clipped_rim(
             let vx = p_norm[0] * half;
             let vy = p_norm[1] * half;
             let len = (vx * vx + vy * vy).sqrt().max(1.0);
-            let scale = ((len - inset_px) / len).max(0.0);
-            [center[0] + vx * scale, center[1] + vy * scale]
+            let s = ((len - inset_px) / len).max(0.0);
+            [center[0] + vx * s, center[1] + vy * s]
         })
         .collect();
     if pts.len() >= 2 {
         draw.add_polyline(pts, color).thickness(thickness).build();
     }
+}
+
+/// Draws an Elden Ring–style horizontal vignette ribbon (transparent edges fading smoothly into
+/// obsidian charcoal, framed top and bottom by fading antique-gold hairlines).
+fn draw_elden_ring_ribbon(
+    draw: &DrawListMut<'_>,
+    center: [f32; 2],
+    width: f32,
+    height: f32,
+    scale: f32,
+    alpha: f32,
+) {
+    let half_w = width * 0.5;
+    let half_h = height * 0.5;
+    let fade_w = (width * 0.24).clamp(18.0 * scale, 96.0 * scale);
+    let x0 = center[0] - half_w;
+    let x1 = x0 + fade_w;
+    let x2 = center[0] + half_w - fade_w;
+    let x3 = center[0] + half_w;
+    let y0 = center[1] - half_h;
+    let y1 = center[1] + half_h;
+
+    let bg_solid = rgb_a(COL_OBSIDIAN, 0.84 * alpha);
+    let bg_clear = rgb_a(COL_OBSIDIAN, 0.0);
+    draw.add_rect_filled_multicolor([x0, y0], [x1, y1], bg_clear, bg_solid, bg_solid, bg_clear);
+    if x2 > x1 {
+        draw.add_rect([x1, y0], [x2, y1], bg_solid).filled(true).build();
+    }
+    draw.add_rect_filled_multicolor([x2, y0], [x3, y1], bg_solid, bg_clear, bg_clear, bg_solid);
+
+    let line_h = (1.1 * scale).max(1.0);
+    let line_solid = rgb_a(COL_GOLD_MUTED, 0.64 * alpha);
+    let line_clear = rgb_a(COL_GOLD_MUTED, 0.0);
+    for ly in [y0, y1 - line_h] {
+        draw.add_rect_filled_multicolor(
+            [x0, ly],
+            [x1, ly + line_h],
+            line_clear,
+            line_solid,
+            line_solid,
+            line_clear,
+        );
+        if x2 > x1 {
+            draw.add_rect([x1, ly], [x2, ly + line_h], line_solid)
+                .filled(true)
+                .build();
+        }
+        draw.add_rect_filled_multicolor(
+            [x2, ly],
+            [x3, ly + line_h],
+            line_solid,
+            line_clear,
+            line_clear,
+            line_solid,
+        );
+    }
+}
+
+fn draw_diamond(draw: &DrawListMut<'_>, center: [f32; 2], r: f32, color: ImColor32) {
+    let pts = vec![
+        [center[0], center[1] - r],
+        [center[0] + r, center[1]],
+        [center[0], center[1] + r],
+        [center[0] - r, center[1]],
+    ];
+    draw.add_polyline(pts, color).filled(true).build();
 }
 
 fn polar_point(center: [f32; 2], radius: f32, angle_deg: f32) -> [f32; 2] {
@@ -1219,12 +1625,13 @@ fn draw_centered_text(
     pos: [f32; 2],
     text: &str,
     color: ImColor32,
+    alpha: f32,
 ) {
     let [tw, th] = ui.calc_text_size(text);
     let top_left = [pos[0] - tw * 0.5, pos[1] - th * 0.5];
     draw.add_text(
-        [top_left[0] + 1.0, top_left[1] + 1.0],
-        rgba(0.0, 0.0, 0.0, 0.78),
+        [top_left[0] + 1.2, top_left[1] + 1.2],
+        rgba(0.0, 0.0, 0.0, 0.80 * alpha),
         text,
     );
     draw.add_text(top_left, color, text);
@@ -1240,14 +1647,100 @@ fn abbreviate_name(name: &str, max_chars: usize) -> String {
     s
 }
 
+fn rgb_a(rgb: [f32; 3], a: f32) -> ImColor32 {
+    rgba(rgb[0], rgb[1], rgb[2], a)
+}
+
 fn rgba(r: f32, g: f32, b: f32, a: f32) -> ImColor32 {
     ImColor32::from_rgba_f32s(r, g, b, a.clamp(0.0, 1.0))
 }
 
-fn style_elden_ring_theme(ctx: &mut Context) {
+/// Loads a crisp Windows system serif font (e.g., Georgia or Times New Roman) scaled for the
+/// current display resolution, falling back automatically to ImGui's built-in font if unavailable.
+/// Returns `true` when a second larger banner font (`fonts()[1]`) was registered.
+fn load_elden_ring_fonts(ctx: &mut Context, ui_scale: f32) -> bool {
+    let base_px = (15.5 * ui_scale).round().clamp(13.0, 36.0);
+    let banner_px = (21.5 * ui_scale).round().clamp(17.0, 48.0);
+    let fonts_dir = std::env::var_os("WINDIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+        .join("Fonts");
+
+    for candidate in ["georgia.ttf", "times.ttf", "pala.ttf", "sylfaen.ttf"] {
+        let path = fonts_dir.join(candidate);
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        if bytes.len() < 1024 {
+            continue;
+        }
+        ctx.fonts().add_font(&[FontSource::TtfData {
+            data: &bytes,
+            size_pixels: base_px,
+            config: Some(FontConfig {
+                size_pixels: base_px,
+                oversample_h: 2,
+                oversample_v: 1,
+                glyph_ranges: FontGlyphRanges::default(),
+                ..FontConfig::default()
+            }),
+        }]);
+        ctx.fonts().add_font(&[FontSource::TtfData {
+            data: &bytes,
+            size_pixels: banner_px,
+            config: Some(FontConfig {
+                size_pixels: banner_px,
+                oversample_h: 2,
+                oversample_v: 1,
+                glyph_ranges: FontGlyphRanges::default(),
+                ..FontConfig::default()
+            }),
+        }]);
+        debug!(font = candidate, base_px, banner_px, "Loaded system serif font for HUD overlay");
+        return true;
+    }
+
+    let fallback_px = (13.0 * ui_scale).round().clamp(13.0, 32.0);
+    ctx.fonts().add_font(&[FontSource::DefaultFontData {
+        config: Some(FontConfig {
+            size_pixels: fallback_px,
+            ..FontConfig::default()
+        }),
+    }]);
+    debug!(fallback_px, "No system serif TTF found; using scaled ImGui default font");
+    false
+}
+
+fn style_elden_ring_theme(ctx: &mut Context, ui_scale: f32) {
     let style = ctx.style_mut();
-    style.window_rounding = 6.0;
-    style.frame_rounding = 4.0;
-    style.grab_rounding = 4.0;
+    style.window_rounding = 3.0;
+    style.frame_rounding = 2.0;
+    style.grab_rounding = 2.0;
     style.window_border_size = 1.2;
+    style.frame_border_size = 0.8;
+
+    let c = &mut style.colors;
+    c[StyleColor::Text as usize] = [COL_IVORY[0], COL_IVORY[1], COL_IVORY[2], 0.96];
+    c[StyleColor::TextDisabled as usize] = [0.56, 0.52, 0.44, 0.85];
+    c[StyleColor::WindowBg as usize] = [0.06, 0.055, 0.048, 0.94];
+    c[StyleColor::ChildBg as usize] = [0.05, 0.046, 0.040, 0.88];
+    c[StyleColor::PopupBg as usize] = [0.07, 0.064, 0.055, 0.96];
+    c[StyleColor::Border as usize] = [COL_GOLD_MUTED[0], COL_GOLD_MUTED[1], COL_GOLD_MUTED[2], 0.58];
+    c[StyleColor::FrameBg as usize] = [0.12, 0.11, 0.095, 0.88];
+    c[StyleColor::FrameBgHovered as usize] = [0.20, 0.175, 0.13, 0.92];
+    c[StyleColor::FrameBgActive as usize] = [0.28, 0.23, 0.14, 0.96];
+    c[StyleColor::TitleBg as usize] = [0.08, 0.072, 0.06, 0.96];
+    c[StyleColor::TitleBgActive as usize] = [0.14, 0.12, 0.085, 0.98];
+    c[StyleColor::CheckMark as usize] = [COL_GOLD_BRIGHT[0], COL_GOLD_BRIGHT[1], COL_GOLD_BRIGHT[2], 1.0];
+    c[StyleColor::SliderGrab as usize] = [COL_GOLD_MUTED[0], COL_GOLD_MUTED[1], COL_GOLD_MUTED[2], 0.92];
+    c[StyleColor::SliderGrabActive as usize] = [COL_GOLD_BRIGHT[0], COL_GOLD_BRIGHT[1], COL_GOLD_BRIGHT[2], 1.0];
+    c[StyleColor::Button as usize] = [0.16, 0.14, 0.105, 0.90];
+    c[StyleColor::ButtonHovered as usize] = [0.28, 0.23, 0.14, 0.96];
+    c[StyleColor::ButtonActive as usize] = [0.36, 0.29, 0.16, 1.0];
+    c[StyleColor::Header as usize] = [0.18, 0.155, 0.11, 0.86];
+    c[StyleColor::HeaderHovered as usize] = [0.28, 0.23, 0.14, 0.94];
+    c[StyleColor::HeaderActive as usize] = [0.35, 0.28, 0.16, 0.98];
+    c[StyleColor::Separator as usize] = [COL_GOLD_DIM[0], COL_GOLD_DIM[1], COL_GOLD_DIM[2], 0.55];
+
+    style.scale_all_sizes(ui_scale);
 }
