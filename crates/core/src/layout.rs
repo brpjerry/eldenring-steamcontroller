@@ -483,6 +483,19 @@ pub fn select_shared_overlay_pad(
     }
 }
 
+/// Computes a smooth quadratic ease-out opacity during post-release fade-out (`elapsed_ms` in
+/// `0..fade_out_ms`), reaching `0.0` with zero slope so the overlay dissolves cleanly like
+/// Elden Ring's native HUD prompts.
+pub fn ease_out_fade_alpha(elapsed_ms: f32, fade_out_ms: f32, base_opacity: f32) -> f32 {
+    let base = base_opacity.clamp(0.0, 1.0);
+    if fade_out_ms <= 0.0 {
+        return 0.0;
+    }
+    let t = (elapsed_ms / fade_out_ms).clamp(0.0, 1.0);
+    let remaining = 1.0 - t;
+    (remaining * remaining * base).clamp(0.0, 1.0)
+}
+
 /// A single non-empty attuned spell entry compacted from `EquipMagicData.entries[14]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SpellSlotRef {
@@ -911,5 +924,22 @@ mod tests {
             ),
             Some((PadSide::Right, 0.92))
         );
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn ease_out_fade_alpha_decays_monotonically_and_smoothly_to_zero() {
+        let base = 0.92;
+        let a0 = ease_out_fade_alpha(0.0, 260.0, base);
+        let a_mid = ease_out_fade_alpha(130.0, 260.0, base);
+        let a_end = ease_out_fade_alpha(260.0, 260.0, base);
+        let a_past = ease_out_fade_alpha(500.0, 260.0, base);
+
+        assert!((a0 - base).abs() < 1e-6);
+        // Quadratic ease-out at t=0.5 is 0.25 * base (faster initial decay, soft tail).
+        assert!((a_mid - 0.25 * base).abs() < 1e-5);
+        assert_eq!(a_end, 0.0);
+        assert_eq!(a_past, 0.0);
+        assert_eq!(ease_out_fade_alpha(10.0, 0.0, base), 0.0);
     }
 }
