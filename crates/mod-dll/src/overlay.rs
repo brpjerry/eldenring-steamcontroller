@@ -40,7 +40,9 @@ const COL_LOW_FP: [f32; 3] = [0.88, 0.38, 0.34];
 pub struct SpellWheelOverlay {
     shared: Arc<SharedState>,
     icons: IconTextureManager,
-    has_banner_font: bool,
+    /// Atlas index of the larger banner serif font (stored as `usize` because `imgui::FontId`
+    /// wraps `*const Font` and is `!Send + !Sync`, while `hudhook` requires `Send + Sync`).
+    banner_font_index: Option<usize>,
     font_init_height: f32,
     prev_toggle_down: bool,
     save_status: Option<String>,
@@ -51,7 +53,7 @@ impl SpellWheelOverlay {
         Self {
             shared,
             icons: IconTextureManager::new(dll_dir),
-            has_banner_font: false,
+            banner_font_index: None,
             font_init_height: 1080.0,
             prev_toggle_down: false,
             save_status: None,
@@ -81,9 +83,9 @@ impl ImguiRenderLoop for SpellWheelOverlay {
         ctx.set_ini_filename(None);
         let disp_h = ctx.io().display_size[1];
         let effective_h = if disp_h > 100.0 { disp_h } else { 1080.0 };
-        let ui_scale = (effective_h / 1080.0).clamp(0.75, 2.5);
+        let ui_scale = overlay_ui_scale(effective_h);
         self.font_init_height = effective_h;
-        self.has_banner_font = load_elden_ring_fonts(ctx, ui_scale);
+        self.banner_font_index = load_elden_ring_fonts(ctx, ui_scale);
         style_elden_ring_theme(ctx, ui_scale);
         // `hudhook` destroys and recreates its DX12 TextureHeap whenever `initialize` runs
         // (initial setup, swapchain resize, HDR toggle, or device reset).
@@ -171,15 +173,14 @@ impl SpellWheelOverlay {
         if disp_w <= 1.0 || disp_h <= 1.0 {
             return;
         }
-        let scale = (disp_h / 1080.0).clamp(0.65, 2.5);
+        let scale = overlay_ui_scale(disp_h);
         let radius = cfg.overlay.wheel_radius_px * scale;
         let fade_dur = Duration::from_millis(cfg.overlay.fade_out_ms.max(1) as u64);
 
         let draw_list = ui.get_background_draw_list();
         let banner_font = self
-            .has_banner_font
-            .then(|| ui.fonts().fonts().get(1).copied())
-            .flatten();
+            .banner_font_index
+            .and_then(|idx| ui.fonts().fonts().get(idx).copied());
 
         if cfg.overlay.always_show {
             for side in [PadSide::Right, PadSide::Left] {
@@ -321,7 +322,7 @@ impl SpellWheelOverlay {
         dirty: &mut bool,
     ) {
         let [disp_w, disp_h] = ui.io().display_size;
-        let scale = (disp_h / 1080.0).clamp(0.75, 2.5);
+        let scale = overlay_ui_scale(disp_h);
         let win_w = 500.0 * scale;
         let win_h = 620.0 * scale;
         let pos_x = (disp_w - win_w - 40.0 * scale).max(20.0 * scale);
@@ -1655,10 +1656,14 @@ fn rgba(r: f32, g: f32, b: f32, a: f32) -> ImColor32 {
     ImColor32::from_rgba_f32s(r, g, b, a.clamp(0.0, 1.0))
 }
 
+fn overlay_ui_scale(disp_h: f32) -> f32 {
+    (disp_h / 1080.0).clamp(0.65, 2.5)
+}
+
 /// Loads a crisp Windows system serif font (e.g., Georgia or Times New Roman) scaled for the
 /// current display resolution, falling back automatically to ImGui's built-in font if unavailable.
-/// Returns `true` when a second larger banner font (`fonts()[1]`) was registered.
-fn load_elden_ring_fonts(ctx: &mut Context, ui_scale: f32) -> bool {
+/// Returns the atlas index of the larger banner font when a system serif font was registered.
+fn load_elden_ring_fonts(ctx: &mut Context, ui_scale: f32) -> Option<usize> {
     let base_px = (15.5 * ui_scale).round().clamp(13.0, 36.0);
     let banner_px = (21.5 * ui_scale).round().clamp(17.0, 48.0);
     let fonts_dir = std::env::var_os("WINDIR")
@@ -1685,6 +1690,7 @@ fn load_elden_ring_fonts(ctx: &mut Context, ui_scale: f32) -> bool {
                 ..FontConfig::default()
             }),
         }]);
+        let banner_idx = ctx.fonts().fonts().len();
         ctx.fonts().add_font(&[FontSource::TtfData {
             data: &bytes,
             size_pixels: banner_px,
@@ -1696,8 +1702,14 @@ fn load_elden_ring_fonts(ctx: &mut Context, ui_scale: f32) -> bool {
                 ..FontConfig::default()
             }),
         }]);
-        debug!(font = candidate, base_px, banner_px, "Loaded system serif font for HUD overlay");
-        return true;
+        debug!(
+            font = candidate,
+            base_px,
+            banner_px,
+            banner_idx,
+            "Loaded system serif font for HUD overlay"
+        );
+        return Some(banner_idx);
     }
 
     let fallback_px = (13.0 * ui_scale).round().clamp(13.0, 32.0);
@@ -1708,7 +1720,7 @@ fn load_elden_ring_fonts(ctx: &mut Context, ui_scale: f32) -> bool {
         }),
     }]);
     debug!(fallback_px, "No system serif TTF found; using scaled ImGui default font");
-    false
+    None
 }
 
 fn style_elden_ring_theme(ctx: &mut Context, ui_scale: f32) {
