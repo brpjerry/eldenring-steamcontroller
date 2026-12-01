@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 
 use er_sc_core::{CastHand, PadLayout, PadSplitOrder, StateConfig, TriggerMode};
 use serde::{Deserialize, Serialize};
@@ -32,7 +33,7 @@ pub struct ModConfig {
     pub overlay: OverlayConfig,
     /// Optional custom spell names keyed by `MAGIC_PARAM_ST` ID (for overhaul mods).
     #[serde(with = "i32_key_map")]
-    pub custom_spell_names: BTreeMap<i32, String>,
+    pub custom_spell_names: Arc<BTreeMap<i32, String>>,
 }
 
 impl Default for ModConfig {
@@ -49,7 +50,7 @@ impl Default for ModConfig {
             min_cast_pulse_frames: 4,
             settings_toggle_vk: 0x78, // VK_F9
             overlay: OverlayConfig::default(),
-            custom_spell_names: BTreeMap::new(),
+            custom_spell_names: Arc::default(),
         }
     }
 }
@@ -134,6 +135,7 @@ impl Default for OverlayConfig {
 
 mod i32_key_map {
     use std::collections::BTreeMap;
+    use std::sync::Arc;
 
     use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
@@ -148,15 +150,18 @@ mod i32_key_map {
 
     pub fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
-    ) -> Result<BTreeMap<i32, String>, D::Error> {
+    ) -> Result<Arc<BTreeMap<i32, String>>, D::Error> {
         let raw = BTreeMap::<String, String>::deserialize(deserializer)?;
-        raw.into_iter()
-            .map(|(k, v)| {
-                k.parse::<i32>()
-                    .map(|id| (id, v))
-                    .map_err(|e| de::Error::custom(format!("invalid spell ID '{k}': {e}")))
-            })
-            .collect()
+        let mut parsed = BTreeMap::new();
+        for (key, name) in raw {
+            let id = key
+                .parse::<i32>()
+                .map_err(|e| de::Error::custom(format!("invalid spell ID '{key}': {e}")))?;
+            if parsed.insert(id, name).is_some() {
+                return Err(de::Error::custom(format!("duplicate spell ID {id}")));
+            }
+        }
+        Ok(Arc::new(parsed))
     }
 }
 
@@ -174,8 +179,7 @@ mod tests {
         assert_eq!(cfg.split_order, PadSplitOrder::RightFirst);
         assert_eq!(cfg.trigger_mode, TriggerMode::Click);
 
-        cfg.custom_spell_names
-            .insert(4000, "Custom Pebble".to_string());
+        Arc::make_mut(&mut cfg.custom_spell_names).insert(4000, "Custom Pebble".to_string());
         let serialized = toml::to_string_pretty(&cfg).expect("config should serialize");
         let parsed: ModConfig = toml::from_str(&serialized).expect("serialized config should parse");
         assert_eq!(parsed.cast_hand, CastHand::Right);
@@ -184,17 +188,32 @@ mod tests {
             parsed.custom_spell_names.get(&4000).map(String::as_str),
             Some("Custom Pebble")
         );
+
+        let dup_toml = "[custom_spell_names]\n4000 = \"A\"\n04000 = \"B\"\n";
+        assert!(
+            toml::from_str::<ModConfig>(dup_toml).is_err(),
+            "duplicate numeric spell IDs must be rejected"
+        );
     }
 
     // Bugs caught: 0, False positives: 0
     #[test]
     fn load_or_create_preserves_malformed_file_without_overwriting() {
+        use std::io::Write;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
         let tmp = std::env::temp_dir().join(format!(
-            "er_sc_test_malformed_{}.toml",
-            std::process::id()
+            "er_sc_test_malformed_{}_{}.toml",
+            std::process::id(),
+            nanos
         ));
         let bad_toml = "cast_hand = \"NotAValidHand\"\n[custom_spell_names]\n4000 = \"Keep Me\"\n";
-        fs::write(&tmp, bad_toml).expect("should write test file");
+        fs::File::create_new(&tmp)
+            .expect("should create fresh test file")
+            .write_all(bad_toml.as_bytes())
+            .expect("should write test file");
 
         let res = ModConfig::load_or_create(&tmp);
         assert!(res.is_err(), "malformed TOML should return Err");

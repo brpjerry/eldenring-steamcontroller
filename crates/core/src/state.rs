@@ -90,7 +90,6 @@ pub struct PadRuntimeState {
     pub effective_clicked: bool,
     prev_touched: bool,
     prev_clicked: bool,
-    last_immediate_zone: Option<usize>,
 }
 
 /// Active cast command emitted by [`CastStateMachine::step`] on each game frame.
@@ -209,6 +208,7 @@ impl CastStateMachine {
         };
 
         active.remaining_min_frames = active.remaining_min_frames.saturating_sub(1);
+        active.hold_while_clicked &= pad_still_clicked;
         self.active_cast = Some(active);
 
         CastAction::Inject(intent)
@@ -253,10 +253,6 @@ impl CastStateMachine {
         state.prev_touched = sample.touched;
         state.prev_clicked = effective_clicked;
 
-        if !sample.touched {
-            state.last_immediate_zone = None;
-        }
-
         match cfg.trigger_mode {
             TriggerMode::Click => {
                 if effective_clicked && !prev_clicked {
@@ -272,16 +268,10 @@ impl CastStateMachine {
                     None
                 }
             }
-            TriggerMode::TouchImmediate => {
-                if let (Some(zone), Some(spell_idx)) = (hovered_zone, hovered_spell_index)
-                    && state.last_immediate_zone != Some(zone)
-                {
-                    state.last_immediate_zone = Some(zone);
-                    Some((side, spell_idx, false))
-                } else {
-                    None
-                }
+            TriggerMode::TouchImmediate if hovered_zone != prev_zone => {
+                hovered_spell_index.map(|idx| (side, idx, false))
             }
+            TriggerMode::TouchImmediate => None,
         }
     }
 }
@@ -527,6 +517,65 @@ mod tests {
         // Lift on the very first frame after resuming casting -> must not cast.
         assert_eq!(
             sm.step(&state_right(false, false, 0.0, 0.0), &cfg, 10),
+            CastAction::None
+        );
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn touch_immediate_stationary_preview_does_not_cast_on_resume() {
+        let mut sm = CastStateMachine::new();
+        let cfg = StateConfig {
+            trigger_mode: TriggerMode::TouchImmediate,
+            min_cast_pulse_frames: 2,
+            ..Default::default()
+        };
+
+        let s_north = state_right(true, false, 0.0, -0.8);
+        assert_eq!(sm.step(&s_north, &cfg, 0), CastAction::None);
+        assert_eq!(sm.right.hovered_zone, Some(0));
+
+        // Keeping thumb stationary on the first enabled frame must NOT cast.
+        assert_eq!(sm.step(&s_north, &cfg, 10), CastAction::None);
+
+        // Moving into center deadzone and re-entering North MUST cast.
+        assert_eq!(
+            sm.step(&state_right(true, false, 0.0, 0.0), &cfg, 10),
+            CastAction::None
+        );
+        assert_eq!(
+            sm.step(&s_north, &cfg, 10),
+            CastAction::Inject(CastIntent {
+                source_pad: PadSide::Right,
+                spell_index: 0,
+                is_new_press: true,
+            })
+        );
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn empty_zone_click_after_release_does_not_keep_old_spell_charging() {
+        let mut sm = CastStateMachine::new();
+        let cfg = StateConfig {
+            trigger_mode: TriggerMode::Click,
+            min_cast_pulse_frames: 2,
+            ..Default::default()
+        };
+
+        // Click spell 0, then release during the minimum pulse.
+        assert!(matches!(
+            sm.step(&state_right(true, true, 0.0, -0.8), &cfg, 1),
+            CastAction::Inject(i) if i.spell_index == 0 && i.is_new_press
+        ));
+        assert!(matches!(
+            sm.step(&state_right(true, false, 0.0, 0.0), &cfg, 1),
+            CastAction::Inject(i) if i.spell_index == 0 && !i.is_new_press
+        ));
+
+        // Click in the center deadzone (no spell) right after final pulse -> must NOT keep charging spell 0.
+        assert_eq!(
+            sm.step(&state_right(true, true, 0.0, 0.0), &cfg, 1),
             CastAction::None
         );
     }

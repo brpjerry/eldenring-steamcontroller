@@ -203,7 +203,7 @@ impl SpellWheelOverlay {
                     )
                 } else if snap.hid_attached {
                     format!(
-                        "HID: {} ({} iface) | Waiting for controller wake...",
+                        "HID: {} ({} iface) | Waiting for controller state...",
                         snap.diag.hid_backend, snap.diag.hid_open_devices
                     )
                 } else {

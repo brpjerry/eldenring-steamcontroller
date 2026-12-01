@@ -128,6 +128,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         local.manual_pulse_remaining = 0;
         local.manual_pulse_spell = None;
         local.manual_pulse_first = false;
+        local.last_cast_summary = "None yet".to_string();
         if let Ok(mut manual) = shared.manual_test_cast.lock() {
             *manual = None;
         }
