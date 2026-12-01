@@ -14,16 +14,18 @@ mod entrypoint {
     use std::ffi::{OsString, c_void};
     use std::os::windows::ffi::OsStringExt;
     use std::path::PathBuf;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use eldenring::cs::CSTaskImp;
     use eldenring::util::system::wait_for_system_init;
     use fromsoftware_shared::program::Program;
+    use fromsoftware_shared::{FromStatic, InstanceError};
     use hudhook::Hudhook;
     use hudhook::hooks::dx12::ImguiDx12Hooks;
     use hudhook::windows::Win32::Foundation::HINSTANCE as HudHinstance;
-    use tracing::{error, info};
+    use tracing::{error, info, warn};
     use tracing_panic::panic_hook;
+    use tracing_subscriber::EnvFilter;
     use windows::Win32::Foundation::HMODULE;
     use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
     use windows::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
@@ -53,7 +55,16 @@ mod entrypoint {
                 .unwrap_or_else(|| PathBuf::from("."));
 
             std::panic::set_hook(Box::new(panic_hook));
-            let logger = tracing_subscriber::fmt().with_ansi(false);
+            let (env_filter, invalid_log_env) = match std::env::var("ER_STEAMCONTROLLER_LOG") {
+                Ok(raw) if !raw.trim().is_empty() => match EnvFilter::try_new(&raw) {
+                    Ok(filter) => (filter, None),
+                    Err(err) => (EnvFilter::new("info"), Some((raw, err.to_string()))),
+                },
+                _ => (EnvFilter::new("info"), None),
+            };
+            let logger = tracing_subscriber::fmt()
+                .with_env_filter(env_filter)
+                .with_ansi(false);
             match tracing_appender::rolling::RollingFileAppender::builder()
                 .rotation(tracing_appender::rolling::Rotation::NEVER)
                 .filename_prefix("er-steamcontroller.log")
@@ -67,6 +78,13 @@ mod entrypoint {
                     error!(dir = %dll_dir.display(), "Could not open mod log file: {e}");
                 }
             }
+            if let Some((raw, err)) = invalid_log_env {
+                warn!(
+                    env = %raw,
+                    error = %err,
+                    "Invalid ER_STEAMCONTROLLER_LOG filter; falling back to info"
+                );
+            }
 
             info!(dir = %dll_dir.display(), "er_steamcontroller.dll attached");
 
@@ -78,14 +96,10 @@ mod entrypoint {
             let shared = SharedState::new(config_path, config);
 
             // Wait for Elden Ring's core engine singletons and task scheduler.
-            if let Err(e) = wait_for_system_init(&Program::current(), Duration::from_secs(60)) {
-                error!("wait_for_system_init failed: {e:?}");
-                return;
-            }
-            let cs_task = match CSTaskImp::wait_for_instance(Duration::from_secs(60)) {
+            let cs_task = match wait_for_cs_task(Duration::from_secs(60)) {
                 Ok(t) => t,
                 Err(e) => {
-                    error!("CSTaskImp::wait_for_instance failed: {e:?}");
+                    error!("{e}");
                     return;
                 }
             };
@@ -109,6 +123,26 @@ mod entrypoint {
         });
 
         1
+    }
+
+    fn wait_for_cs_task(timeout: Duration) -> Result<&'static CSTaskImp, String> {
+        let start = Instant::now();
+        wait_for_system_init(&Program::current(), timeout)
+            .map_err(|e| format!("wait_for_system_init failed: {e:?}"))?;
+
+        loop {
+            match unsafe { CSTaskImp::instance() } {
+                Ok(instance) => return Ok(instance),
+                // `from-singleton` returns `NotFound` until Dantelion2 initializes at least one
+                // singleton pointer, so retry both `NotFound` and `Null` until timeout.
+                Err(e @ (InstanceError::NotFound(_) | InstanceError::Null(_))) => {
+                    if start.elapsed() >= timeout {
+                        return Err(format!("CSTaskImp unavailable after {timeout:?}: {e:?}"));
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
     }
 
     fn resolve_dll_dir(hmodule: HMODULE) -> Option<PathBuf> {
