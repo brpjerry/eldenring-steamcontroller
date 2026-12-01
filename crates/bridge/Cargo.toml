@@ -1,0 +1,11 @@
+[package]
+name = "er-sc-bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+er-sc-protocol = { path = "../protocol" }
+libc = "0.2"
+tracing.workspace = true
+tracing-subscriber.workspace = true

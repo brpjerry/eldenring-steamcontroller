@@ -1,0 +1,29 @@
+[package]
+name = "er-steamcontroller-mod"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "er_steamcontroller"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+er-sc-protocol = { path = "../protocol" }
+serde.workspace = true
+toml.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+eldenring = { git = "https://github.com/vswarte/fromsoftware-rs", rev = "57023153d786c4b13fe95d9170e6dcd9d35093ea" }
+fromsoftware-shared = { git = "https://github.com/vswarte/fromsoftware-rs", rev = "57023153d786c4b13fe95d9170e6dcd9d35093ea" }
+hudhook = { version = "0.9.3", features = ["imgui-tables-api"] }
+tracing.workspace = true
+tracing-appender = "0.2"
+tracing-panic = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_LibraryLoader",
+    "Win32_System_SystemServices",
+    "Win32_UI_Input_KeyboardAndMouse",
+] }
