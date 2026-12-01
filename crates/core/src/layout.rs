@@ -10,6 +10,10 @@ pub const MAX_PRIMARY_PAD_SPELLS: usize = 12;
 /// Default maximum spells assigned to the primary touchpad before overflowing.
 pub const DEFAULT_PRIMARY_PAD_MAX_SPELLS: usize = 8;
 
+/// Default Steam Controller 2 ("Triton") rounded-square trackpad corner radius as a fraction
+/// of full pad side length (`0.0` = sharp square, `0.5` = circle).
+pub const DEFAULT_TRACKPAD_CORNER_RATIO: f32 = 0.18;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PadSide {
     Left,
@@ -259,6 +263,169 @@ fn shortest_angular_distance_deg(a: f32, b: f32) -> f32 {
     d
 }
 
+/// Exact distance from the center `(0, 0)` to the perimeter of the normalized `[-1, 1] x [-1, 1]`
+/// rounded-square trackpad along screen-space clockwise ray `angle_deg` (`0 deg` = North).
+///
+/// `corner_ratio` is the corner radius as a fraction of full side length (`0.0..=0.5`).
+pub fn ray_rounded_square_distance(angle_deg: f32, corner_ratio: f32) -> f32 {
+    let rad = angle_deg.to_radians();
+    let ax = rad.sin().abs();
+    let ay = (-rad.cos()).abs();
+    let t_box = 1.0 / ax.max(ay);
+
+    let c = (corner_ratio.clamp(0.0, 0.5)) * 2.0;
+    if c <= 0.0 {
+        return t_box;
+    }
+    let k = 1.0 - c;
+    if t_box * ax <= k || t_box * ay <= k {
+        return t_box;
+    }
+
+    let b = k * (ax + ay);
+    let diff = ax - ay;
+    let disc = (c * c - k * k * diff * diff).max(0.0);
+    b + disc.sqrt()
+}
+
+/// Returns the normalized point `[x, y]` in `[-1, 1] x [-1, 1]` where the ray at `angle_deg`
+/// intersects the rounded-square trackpad perimeter.
+pub fn rounded_square_boundary_point(angle_deg: f32, corner_ratio: f32) -> [f32; 2] {
+    let rad = angle_deg.to_radians();
+    let dist = ray_rounded_square_distance(angle_deg, corner_ratio);
+    [rad.sin() * dist, -rad.cos() * dist]
+}
+
+/// Clamps a raw normalized touchpad sample `(x, y)` cleanly inside the rounded-square trackpad
+/// silhouette with zero distortion anywhere inside the flat-edged interior.
+pub fn clamp_to_rounded_square(x: f32, y: f32, corner_ratio: f32) -> [f32; 2] {
+    let cx = x.clamp(-1.0, 1.0);
+    let cy = y.clamp(-1.0, 1.0);
+    let c = (corner_ratio.clamp(0.0, 0.5)) * 2.0;
+    if c <= 0.0 {
+        return [cx, cy];
+    }
+    let k = 1.0 - c;
+    if cx.abs() > k && cy.abs() > k {
+        let sx = cx.signum();
+        let sy = cy.signum();
+        let vx = cx - sx * k;
+        let vy = cy - sy * k;
+        let len = (vx * vx + vy * vy).sqrt();
+        if len > c {
+            return [sx * k + vx * (c / len), sy * k + vy * (c / len)];
+        }
+    }
+    [cx, cy]
+}
+
+/// Samples ordered angles `(angle_deg, [x, y])` along the rounded-square perimeter for a sector
+/// spanning `[start_deg, end_deg]`, preserving exact endpoints and any diagonal corners inside.
+pub fn rounded_square_sector_samples(
+    start_deg: f32,
+    end_deg: f32,
+    corner_ratio: f32,
+) -> Vec<(f32, [f32; 2])> {
+    let span = (end_deg - start_deg).abs();
+    let steps = (span / 4.0).ceil().clamp(6.0, 64.0) as usize;
+    let mut angles = Vec::with_capacity(steps + 5);
+    for i in 0..=steps {
+        let t = i as f32 / steps as f32;
+        angles.push(start_deg + (end_deg - start_deg) * t);
+    }
+
+    // Include exact 45-degree diagonal corners inside `(start_deg, end_deg)` so sharp/low-radius
+    // corners never clip off vertices.
+    let lo = start_deg.min(end_deg);
+    let hi = start_deg.max(end_deg);
+    let k_start = ((lo - 45.0) / 90.0).floor() as i32;
+    let k_end = ((hi - 45.0) / 90.0).ceil() as i32;
+    for k in k_start..=k_end {
+        let corner = 45.0 + 90.0 * k as f32;
+        if corner > lo + 0.05 && corner < hi - 0.05 {
+            angles.push(corner);
+        }
+    }
+
+    angles.sort_by(|a, b| a.total_cmp(b));
+    let mut deduped: Vec<f32> = Vec::with_capacity(angles.len());
+    for a in angles {
+        if deduped.last().is_none_or(|&prev| (a - prev).abs() > 0.02) {
+            deduped.push(a);
+        }
+    }
+    if end_deg < start_deg {
+        deduped.reverse();
+    }
+
+    deduped
+        .into_iter()
+        .map(|a| (a, rounded_square_boundary_point(a, corner_ratio)))
+        .collect()
+}
+
+/// Computes the visual label/icon anchor `[x, y]` in normalized `[-1, 1] x [-1, 1]` trackpad
+/// coordinates for `geometry`, using the area-weighted centroid of the clipped rounded-square
+/// sector while keeping labels clear of the inner deadzone and outer border.
+pub fn zone_anchor_normalized(
+    geometry: ZoneGeometry,
+    center_deadzone: f32,
+    corner_ratio: f32,
+) -> [f32; 2] {
+    match geometry {
+        ZoneGeometry::FullPad => [0.0, 0.0],
+        ZoneGeometry::Wedge {
+            center_deg,
+            span_deg,
+        } => {
+            let deadzone = center_deadzone.clamp(0.0, 0.75);
+            let start_deg = center_deg - span_deg * 0.5;
+            let end_deg = center_deg + span_deg * 0.5;
+            let samples = rounded_square_sector_samples(start_deg, end_deg, corner_ratio);
+
+            let mut net_area = 0.0_f32;
+            let mut sum_x = 0.0_f32;
+            let mut sum_y = 0.0_f32;
+            for w in samples.windows(2) {
+                let (a0, o0) = w[0];
+                let (a1, o1) = w[1];
+                let area_out = 0.5 * (o0[0] * o1[1] - o0[1] * o1[0]).abs();
+                net_area += area_out;
+                sum_x += area_out * (o0[0] + o1[0]) / 3.0;
+                sum_y += area_out * (o0[1] + o1[1]) / 3.0;
+
+                if deadzone > 0.0 {
+                    let r0 = a0.to_radians();
+                    let r1 = a1.to_radians();
+                    let i0 = [r0.sin() * deadzone, -r0.cos() * deadzone];
+                    let i1 = [r1.sin() * deadzone, -r1.cos() * deadzone];
+                    let area_in = 0.5 * (i0[0] * i1[1] - i0[1] * i1[0]).abs();
+                    net_area -= area_in;
+                    sum_x -= area_in * (i0[0] + i1[0]) / 3.0;
+                    sum_y -= area_in * (i0[1] + i1[1]) / 3.0;
+                }
+            }
+
+            let center_rad = center_deg.to_radians();
+            let outer_center = ray_rounded_square_distance(center_deg, corner_ratio);
+            let min_r = deadzone + (outer_center - deadzone) * 0.45;
+
+            if net_area <= 1e-5 {
+                return [center_rad.sin() * min_r, -center_rad.cos() * min_r];
+            }
+
+            let cx = sum_x / net_area;
+            let cy = sum_y / net_area;
+            let r = (cx * cx + cy * cy).sqrt();
+            if r < min_r {
+                [center_rad.sin() * min_r, -center_rad.cos() * min_r]
+            } else {
+                [cx, cy]
+            }
+        }
+    }
+}
+
 /// A single non-empty attuned spell entry compacted from `EquipMagicData.entries[14]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SpellSlotRef {
@@ -495,5 +662,84 @@ mod tests {
                 param_id: 6700
             }
         );
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn rounded_square_ray_intersection_matches_edges_corners_and_limits() {
+        // Cardinal axes always hit flat edges at distance 1.0 regardless of corner ratio.
+        for deg in [0.0_f32, 90.0, 180.0, 270.0] {
+            let d = ray_rounded_square_distance(deg, DEFAULT_TRACKPAD_CORNER_RATIO);
+            assert!((d - 1.0).abs() < 1e-5, "cardinal {deg} deg got {d}");
+        }
+
+        // Sharp square (ratio = 0.0) reaches sqrt(2) on diagonals; circle (ratio = 0.5) stays 1.0.
+        let diag_sharp = ray_rounded_square_distance(45.0, 0.0);
+        assert!((diag_sharp - std::f32::consts::SQRT_2).abs() < 1e-5);
+        let diag_circle = ray_rounded_square_distance(45.0, 0.5);
+        assert!((diag_circle - 1.0).abs() < 1e-5);
+
+        // Rounded square corner at 45 deg: distance = (1 - c) * sqrt(2) + c where c = 2 * ratio.
+        let c = DEFAULT_TRACKPAD_CORNER_RATIO * 2.0;
+        let expected_diag = (1.0 - c) * std::f32::consts::SQRT_2 + c;
+        for deg in [45.0_f32, 135.0, 225.0, 315.0] {
+            let d = ray_rounded_square_distance(deg, DEFAULT_TRACKPAD_CORNER_RATIO);
+            assert!((d - expected_diag).abs() < 1e-5, "diag {deg} deg got {d}");
+        }
+
+        // C1 continuity across the corner tangent angle atan2(1, 1 - c).
+        let tangent_deg = (1.0_f32).atan2(1.0 - c).to_degrees();
+        let d_before = ray_rounded_square_distance(tangent_deg - 0.01, DEFAULT_TRACKPAD_CORNER_RATIO);
+        let d_after = ray_rounded_square_distance(tangent_deg + 0.01, DEFAULT_TRACKPAD_CORNER_RATIO);
+        assert!((d_before - d_after).abs() < 1e-3);
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn clamp_to_rounded_square_is_identity_on_interior_and_projects_corners() {
+        let r = DEFAULT_TRACKPAD_CORNER_RATIO;
+        // Flat edges & interior map 1:1 with zero distortion.
+        for [x, y] in [[0.0, 0.0], [1.0, 0.0], [-1.0, 0.5], [0.5, -1.0], [0.6, 0.6]] {
+            let clamped = clamp_to_rounded_square(x, y, r);
+            assert!((clamped[0] - x).abs() < 1e-5 && (clamped[1] - y).abs() < 1e-5);
+        }
+
+        // Raw corner (1.0, 1.0) projects directly onto the 45-degree rounded corner arc.
+        let corner = clamp_to_rounded_square(1.0, 1.0, r);
+        let boundary = rounded_square_boundary_point(135.0, r);
+        assert!((corner[0] - boundary[0]).abs() < 1e-4);
+        assert!((corner[1] - boundary[1]).abs() < 1e-4);
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn zone_anchors_stay_strictly_inside_their_own_hit_tested_zone() {
+        let deadzone = 0.24;
+        let ratio = DEFAULT_TRACKPAD_CORNER_RATIO;
+        for n in 1..=12 {
+            let zones = dynamic_zones(n);
+            for spec in &zones {
+                let anchor = zone_anchor_normalized(spec.geometry, deadzone, ratio);
+                let resolved = resolve_zone(n, touch(anchor[0], anchor[1]), deadzone, 0.0, None);
+                assert_eq!(
+                    resolved,
+                    Some(spec.zone_index),
+                    "n={n} zone={} anchor={anchor:?} resolved to {resolved:?}",
+                    spec.zone_index
+                );
+                // Anchor must also lie strictly inside the rounded square boundary.
+                let clamped = clamp_to_rounded_square(anchor[0], anchor[1], ratio);
+                assert!((clamped[0] - anchor[0]).abs() < 1e-4);
+                assert!((clamped[1] - anchor[1]).abs() < 1e-4);
+            }
+        }
+        // Extreme deadzone on n = 2 still keeps both anchors outside the deadzone.
+        for spec in dynamic_zones(2) {
+            let anchor = zone_anchor_normalized(spec.geometry, 0.70, ratio);
+            assert_eq!(
+                resolve_zone(2, touch(anchor[0], anchor[1]), 0.70, 0.0, None),
+                Some(spec.zone_index)
+            );
+        }
     }
 }

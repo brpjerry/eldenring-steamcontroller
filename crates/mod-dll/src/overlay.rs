@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use er_sc_core::{
     CastHand, MAX_PRIMARY_PAD_SPELLS, PadSample, PadSide, PadSplitOrder, PadZoneSpec, TriggerMode,
-    ZoneGeometry, dynamic_zones, pad_spell_slice, resolve_cast_button,
+    ZoneGeometry, clamp_to_rounded_square, dynamic_zones, pad_spell_slice, resolve_cast_button,
+    rounded_square_sector_samples, zone_anchor_normalized,
 };
 use hudhook::ImguiRenderLoop;
 use hudhook::imgui::{Condition, Context, DrawListMut, ImColor32, TreeNodeFlags, Ui};
@@ -301,9 +302,16 @@ impl SpellWheelOverlay {
                     *dirty = true;
                 }
                 if ui
-                    .slider_config("Wheel Radius (1080p px)", 95.0, 260.0)
+                    .slider_config("Overlay Size (1080p px)", 95.0, 260.0)
                     .display_format("%.0f")
                     .build(&mut cfg.overlay.wheel_radius_px)
+                {
+                    *dirty = true;
+                }
+                if ui
+                    .slider_config("Pad Corner Rounding", 0.0, 0.50)
+                    .display_format("%.2f")
+                    .build(&mut cfg.overlay.pad_corner_ratio)
                 {
                     *dirty = true;
                 }
@@ -498,7 +506,7 @@ fn draw_pad_overlay(
     };
     let zones = dynamic_zones(spell_count);
 
-    draw_radial_overlay(
+    draw_trackpad_overlay(
         draw,
         ui,
         side,
@@ -515,7 +523,7 @@ fn draw_pad_overlay(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_radial_overlay(
+fn draw_trackpad_overlay(
     draw: &DrawListMut<'_>,
     ui: &Ui,
     side: PadSide,
@@ -526,21 +534,32 @@ fn draw_radial_overlay(
     sample: PadSample,
     hovered_zone: Option<usize>,
     center: [f32; 2],
-    radius: f32,
+    half: f32,
     alpha: f32,
 ) {
+    let corner_ratio = cfg.overlay.pad_corner_ratio.clamp(0.0, 0.5);
+    let corner_px = half * 2.0 * corner_ratio;
+    let pad_min = [center[0] - half, center[1] - half];
+    let pad_max = [center[0] + half, center[1] + half];
+
     let has_wedges = zones.len() >= 2;
     let deadzone = cfg.center_deadzone.clamp(0.0, 0.75);
-    let inner_r = if has_wedges && deadzone > 0.0 {
-        radius * deadzone
+    let inner_norm = if has_wedges && deadzone > 0.0 {
+        deadzone
     } else {
         0.0
     };
+    let inner_r = half * inner_norm;
 
-    draw.add_circle(center, radius + 6.0, rgba(0.06, 0.055, 0.05, 0.80 * alpha))
-        .filled(true)
-        .num_segments(64)
-        .build();
+    // Outer backing frame shaped like the physical rounded-square trackpad.
+    draw.add_rect(
+        [pad_min[0] - 6.0, pad_min[1] - 6.0],
+        [pad_max[0] + 6.0, pad_max[1] + 6.0],
+        rgba(0.06, 0.055, 0.05, 0.80 * alpha),
+    )
+    .filled(true)
+    .rounding(corner_px + 5.0)
+    .build();
 
     if zones.is_empty() {
         let empty_label = match (side, side == cfg.split_order.primary_pad()) {
@@ -571,9 +590,9 @@ fn draw_radial_overlay(
         match spec.geometry {
             ZoneGeometry::FullPad => {
                 let fill_col = slice_fill_color(spell, is_hovered, is_casting, alpha);
-                draw.add_circle(center, radius, fill_col)
+                draw.add_rect(pad_min, pad_max, fill_col)
                     .filled(true)
-                    .num_segments(64)
+                    .rounding(corner_px)
                     .build();
                 if is_hovered || is_selected_in_game || is_casting {
                     let rim_col = if is_casting {
@@ -583,10 +602,14 @@ fn draw_radial_overlay(
                     } else {
                         rgba(0.80, 0.68, 0.38, 0.65 * alpha)
                     };
-                    draw.add_circle(center, radius - 1.5, rim_col)
-                        .thickness(if is_hovered || is_casting { 3.0 } else { 1.8 })
-                        .num_segments(64)
-                        .build();
+                    draw.add_rect(
+                        [pad_min[0] + 1.5, pad_min[1] + 1.5],
+                        [pad_max[0] - 1.5, pad_max[1] - 1.5],
+                        rim_col,
+                    )
+                    .thickness(if is_hovered || is_casting { 3.0 } else { 1.8 })
+                    .rounding((corner_px - 1.5).max(0.0))
+                    .build();
                 }
                 draw_spell_label(
                     draw,
@@ -606,24 +629,19 @@ fn draw_radial_overlay(
             } => {
                 let start_deg = center_deg - span_deg * 0.5;
                 let end_deg = center_deg + span_deg * 0.5;
-                let wedge_inner = if inner_r > 0.0 { inner_r + 2.0 } else { 0.0 };
+                let samples = rounded_square_sector_samples(start_deg, end_deg, corner_ratio);
+                let wedge_inner_r = if inner_r > 0.0 { inner_r + 1.5 } else { 0.0 };
 
                 let fill_col = slice_fill_color(spell, is_hovered, is_casting, alpha);
-                draw_annular_wedge(
-                    draw,
-                    center,
-                    wedge_inner,
-                    radius,
-                    start_deg,
-                    end_deg,
-                    fill_col,
-                );
+                draw_clipped_wedge(draw, center, half, wedge_inner_r, &samples, fill_col);
 
-                let p0 = polar_point(center, wedge_inner, start_deg);
-                let p1 = polar_point(center, radius, start_deg);
-                draw.add_line(p0, p1, rgba(0.72, 0.60, 0.36, 0.48 * alpha))
-                    .thickness(1.2)
-                    .build();
+                if let Some(&(a0, p0_norm)) = samples.first() {
+                    let p0 = polar_point(center, wedge_inner_r, a0);
+                    let p1 = [center[0] + p0_norm[0] * half, center[1] + p0_norm[1] * half];
+                    draw.add_line(p0, p1, rgba(0.72, 0.60, 0.36, 0.50 * alpha))
+                        .thickness(1.3)
+                        .build();
+                }
 
                 if is_hovered || is_selected_in_game || is_casting {
                     let rim_col = if is_casting {
@@ -633,19 +651,22 @@ fn draw_radial_overlay(
                     } else {
                         rgba(0.80, 0.68, 0.38, 0.65 * alpha)
                     };
-                    draw_arc_outline(
+                    draw_clipped_rim(
                         draw,
                         center,
-                        radius - 1.5,
-                        start_deg + 1.5,
-                        end_deg - 1.5,
+                        half,
+                        &samples,
+                        1.5,
                         rim_col,
                         if is_hovered || is_casting { 3.0 } else { 1.8 },
                     );
                 }
 
-                let label_r = inner_r + (radius - inner_r) * 0.56;
-                let anchor = polar_point(center, label_r, center_deg);
+                let anchor_norm = zone_anchor_normalized(spec.geometry, inner_norm, corner_ratio);
+                let anchor = [
+                    center[0] + anchor_norm[0] * half,
+                    center[1] + anchor_norm[1] * half,
+                ];
                 draw_spell_label(
                     draw,
                     ui,
@@ -697,9 +718,10 @@ fn draw_radial_overlay(
         );
     }
 
-    draw.add_circle(center, radius, rgba(0.78, 0.65, 0.38, 0.75 * alpha))
+    // Outer trackpad outline.
+    draw.add_rect(pad_min, pad_max, rgba(0.78, 0.65, 0.38, 0.78 * alpha))
         .thickness(2.0)
-        .num_segments(64)
+        .rounding(corner_px)
         .build();
 
     if sample.touched {
@@ -707,11 +729,8 @@ fn draw_radial_overlay(
             PadSide::Left => snap.left_effective_clicked,
             PadSide::Right => snap.right_effective_clicked,
         };
-        let cursor_scale = radius / sample.radius().max(1.0);
-        let dot = [
-            center[0] + sample.x * cursor_scale,
-            center[1] + sample.y * cursor_scale,
-        ];
+        let [tx, ty] = clamp_to_rounded_square(sample.x, sample.y, corner_ratio);
+        let dot = [center[0] + tx * half, center[1] + ty * half];
         let dot_col = if effective_clicked {
             rgba(1.0, 0.90, 0.45, 1.0 * alpha)
         } else {
@@ -777,7 +796,7 @@ fn draw_radial_overlay(
     draw_centered_text(
         draw,
         ui,
-        [center[0], center[1] + radius + 16.0],
+        [center[0], center[1] + half + 16.0],
         &footer,
         rgba(0.86, 0.78, 0.60, 0.88 * alpha),
     );
@@ -871,62 +890,57 @@ fn slice_fill_color(
     }
 }
 
-fn draw_annular_wedge(
+fn draw_clipped_wedge(
     draw: &DrawListMut<'_>,
     center: [f32; 2],
+    half: f32,
     inner_r: f32,
-    outer_r: f32,
-    start_deg: f32,
-    end_deg: f32,
+    samples: &[(f32, [f32; 2])],
     color: ImColor32,
 ) {
-    let steps = ((end_deg - start_deg).abs() / 6.0)
-        .ceil()
-        .clamp(6.0, 40.0) as usize;
-    for i in 0..steps {
-        let t0 = i as f32 / steps as f32;
-        let t1 = (i + 1) as f32 / steps as f32;
-        let a0 = start_deg + (end_deg - start_deg) * t0;
-        let a1 = start_deg + (end_deg - start_deg) * t1;
+    for w in samples.windows(2) {
+        let (a0, o0_norm) = w[0];
+        let (a1, o1_norm) = w[1];
+        let o0 = [center[0] + o0_norm[0] * half, center[1] + o0_norm[1] * half];
+        let o1 = [center[0] + o1_norm[0] * half, center[1] + o1_norm[1] * half];
 
         if inner_r > 0.0 {
             let pts = [
                 polar_point(center, inner_r, a0),
-                polar_point(center, outer_r, a0),
-                polar_point(center, outer_r, a1),
+                o0,
+                o1,
                 polar_point(center, inner_r, a1),
             ];
             draw.add_polyline(pts.to_vec(), color).filled(true).build();
         } else {
-            let pts = [
-                center,
-                polar_point(center, outer_r, a0),
-                polar_point(center, outer_r, a1),
-            ];
+            let pts = [center, o0, o1];
             draw.add_polyline(pts.to_vec(), color).filled(true).build();
         }
     }
 }
 
-fn draw_arc_outline(
+fn draw_clipped_rim(
     draw: &DrawListMut<'_>,
     center: [f32; 2],
-    radius: f32,
-    start_deg: f32,
-    end_deg: f32,
+    half: f32,
+    samples: &[(f32, [f32; 2])],
+    inset_px: f32,
     color: ImColor32,
     thickness: f32,
 ) {
-    let steps = ((end_deg - start_deg).abs() / 6.0)
-        .ceil()
-        .clamp(8.0, 40.0) as usize;
-    let pts: Vec<[f32; 2]> = (0..=steps)
-        .map(|i| {
-            let t = i as f32 / steps as f32;
-            polar_point(center, radius, start_deg + (end_deg - start_deg) * t)
+    let pts: Vec<[f32; 2]> = samples
+        .iter()
+        .map(|&(_, p_norm)| {
+            let vx = p_norm[0] * half;
+            let vy = p_norm[1] * half;
+            let len = (vx * vx + vy * vy).sqrt().max(1.0);
+            let scale = ((len - inset_px) / len).max(0.0);
+            [center[0] + vx * scale, center[1] + vy * scale]
         })
         .collect();
-    draw.add_polyline(pts, color).thickness(thickness).build();
+    if pts.len() >= 2 {
+        draw.add_polyline(pts, color).thickness(thickness).build();
+    }
 }
 
 fn polar_point(center: [f32; 2], radius: f32, angle_deg: f32) -> [f32; 2] {
