@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use er_sc_core::{
-    CastHand, MAX_FULL_CHARGE_HOLD_MS, MAX_PRESSURE, MAX_PRIMARY_PAD_SPELLS,
+    CastHand, HapticEvent, MAX_FULL_CHARGE_HOLD_MS, MAX_PRESSURE, MAX_PRIMARY_PAD_SPELLS,
     MIN_FULL_CHARGE_HOLD_MS, MIN_STAGE2_PRESSURE_GAP, PadOverlayActivity, PadSample, PadSide,
     PadSplitOrder, PadZoneSpec, TriggerMode, ZoneGeometry, clamp_to_rounded_square, dynamic_zones,
     ease_out_fade_alpha, pad_spell_slice, resolve_cast_button, rounded_square_sector_samples,
@@ -151,10 +151,19 @@ impl ImguiRenderLoop for SpellWheelOverlay {
                 &mut config_dirty,
             );
 
-            if config_dirty
-                && let Ok(mut guard) = self.shared.config.lock()
-            {
-                *guard = cfg;
+            if config_dirty {
+                let mut haptics_transition = None;
+                if let Ok(mut guard) = self.shared.config.lock() {
+                    if guard.haptics_enabled != cfg.haptics_enabled {
+                        haptics_transition = Some(cfg.haptics_enabled);
+                    }
+                    *guard = cfg;
+                }
+                match haptics_transition {
+                    Some(true) => self.shared.probe_haptics(),
+                    Some(false) => self.shared.disable_haptics_handle(),
+                    None => {}
+                }
             }
             if let Ok(mut guard) = self.shared.settings_open.lock() {
                 *guard = settings_open;
@@ -326,7 +335,7 @@ impl SpellWheelOverlay {
         let [disp_w, disp_h] = ui.io().display_size;
         let scale = overlay_ui_scale(disp_h);
         let win_w = 500.0 * scale;
-        let win_h = 620.0 * scale;
+        let win_h = 720.0 * scale;
         let pos_x = (disp_w - win_w - 40.0 * scale).max(20.0 * scale);
         ui.window("Steam Controller Spells")
             .opened(settings_open)
@@ -488,6 +497,50 @@ impl SpellWheelOverlay {
                 }
 
                 ui.separator();
+                ui.text("Haptics (Triton)");
+                let haptics_col = if snap.diag.hid_haptics_ok {
+                    [0.35, 0.90, 0.45, 1.0]
+                } else {
+                    [0.95, 0.80, 0.30, 1.0]
+                };
+                if ui.checkbox("Enable Aligned Haptics", &mut cfg.haptics_enabled) {
+                    *dirty = true;
+                }
+                if cfg.haptics_enabled {
+                    ui.same_line();
+                    if ui.checkbox("Zone-Crossing Ticks", &mut cfg.haptic_hover_ticks) {
+                        *dirty = true;
+                    }
+                    if ui
+                        .slider_config("Haptic Strength", 0.0, 1.0)
+                        .display_format("%.2f")
+                        .build(&mut cfg.haptic_strength)
+                    {
+                        *dirty = true;
+                    }
+                    if ui.small_button("Test Left") {
+                        self.shared.send_haptic(
+                            PadSide::Left,
+                            HapticEvent::CastClick,
+                            cfg.haptic_strength,
+                        );
+                    }
+                    ui.same_line();
+                    if ui.small_button("Test Right") {
+                        self.shared.send_haptic(
+                            PadSide::Right,
+                            HapticEvent::CastClick,
+                            cfg.haptic_strength,
+                        );
+                    }
+                    ui.same_line();
+                    ui.text_colored(haptics_col, &snap.diag.hid_haptics_status);
+                } else {
+                    ui.same_line();
+                    ui.text_colored(haptics_col, &snap.diag.hid_haptics_status);
+                }
+
+                ui.separator();
                 ui.text("Overlay");
                 if ui.checkbox("Enable Overlay", &mut cfg.overlay.enabled) {
                     *dirty = true;
@@ -606,6 +659,7 @@ impl SpellWheelOverlay {
                         snap.diag.hid_open_devices,
                         snap.diag.hid_last_report_id.map(|id| format!("0x{id:02x}")),
                     ));
+                    ui.text(format!("Haptics: {}", snap.diag.hid_haptics_status));
                     if let Some(ref err) = snap.diag.hid_last_error {
                         ui.text_colored([0.95, 0.45, 0.40, 1.0], format!("Last HID Err: {err}"));
                     }

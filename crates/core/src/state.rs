@@ -4,6 +4,7 @@ use crate::layout::{
     DEFAULT_CENTER_DEADZONE, DEFAULT_PRIMARY_PAD_MAX_SPELLS, PadSide, PadSplitOrder, TriggerMode,
     pad_spell_slice, resolve_zone,
 };
+use crate::triton::HapticEvent;
 
 /// Upper bound of normalized Triton trackpad pressure (`u16::MAX / 32768.0 ≈ 2.0`).
 pub const MAX_PRESSURE: f32 = 2.0;
@@ -158,10 +159,73 @@ pub struct PadRuntimeState {
     pub effective_charge_pressed: bool,
     /// True while this pad owns an active latched full-charge cast.
     pub is_charge_locked: bool,
+    /// True only on a frame where an active touch crossed a zone or center-deadzone boundary
+    /// while casting is enabled (used for optional hover-tick haptics).
+    pub zone_crossed: bool,
     prev_touched: bool,
     prev_clicked: bool,
     prev_armed_spell: Option<usize>,
     touch_release_consumed: bool,
+}
+
+/// Inputs to [`select_frame_haptic`] for a single game tick.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FrameHapticInput {
+    pub intent: Option<CastIntent>,
+    pub cast_succeeded: bool,
+    pub cast_blocked: bool,
+    pub primary_pad: Option<PadSide>,
+    pub left_zone_crossed: bool,
+    pub right_zone_crossed: bool,
+    pub haptics_enabled: bool,
+    pub hover_ticks_enabled: bool,
+}
+
+/// Selects at most one `(pad, HapticEvent)` cue for a game frame so cast clicks, Stage 2
+/// charge locks, blocked-cast cues, and zone-crossing ticks never double-fire or overlap.
+pub fn select_frame_haptic(input: FrameHapticInput) -> Option<(PadSide, HapticEvent)> {
+    if !input.haptics_enabled {
+        return None;
+    }
+
+    if let Some(intent) = input.intent {
+        if input.cast_succeeded {
+            if intent.charge_lock_engaged {
+                return Some((intent.source_pad, HapticEvent::ChargeLock));
+            }
+            if intent.is_new_press {
+                return Some((intent.source_pad, HapticEvent::CastClick));
+            }
+        } else if input.cast_blocked && intent.is_new_press {
+            return Some((intent.source_pad, HapticEvent::BlockedSoft));
+        }
+        return None;
+    }
+
+    if !input.hover_ticks_enabled {
+        return None;
+    }
+
+    match input.primary_pad.unwrap_or(PadSide::Right) {
+        PadSide::Right => {
+            if input.right_zone_crossed {
+                Some((PadSide::Right, HapticEvent::HoverTick))
+            } else if input.left_zone_crossed {
+                Some((PadSide::Left, HapticEvent::HoverTick))
+            } else {
+                None
+            }
+        }
+        PadSide::Left => {
+            if input.left_zone_crossed {
+                Some((PadSide::Left, HapticEvent::HoverTick))
+            } else if input.right_zone_crossed {
+                Some((PadSide::Right, HapticEvent::HoverTick))
+            } else {
+                None
+            }
+        }
+    }
 }
 
 /// Active cast command emitted by [`CastStateMachine::step`] on each game frame.
@@ -351,6 +415,10 @@ impl CastStateMachine {
                 self.active_cast = None;
                 self.pending_cast = Some(trig);
                 self.sync_pad_charge_flags();
+                // The requeued cast will emit its CastClick/ChargeLock on the next frame;
+                // suppress HoverTick on this release-gap frame so the two cues never double-fire.
+                self.left.zone_crossed = false;
+                self.right.zone_crossed = false;
                 return CastAction::None;
             }
             let lock = trig.wants_charge_lock && is_chargeable(trig.spell_index);
@@ -540,6 +608,7 @@ impl CastStateMachine {
         state.hovered_spell_index = hovered_spell_index;
         state.effective_clicked = effective_clicked;
         state.effective_charge_pressed = effective_charge_pressed;
+        state.zone_crossed = casting_enabled && sample.touched && hovered_zone != prev_zone;
         state.prev_touched = sample.touched;
         state.prev_clicked = effective_clicked;
         state.prev_armed_spell = if casting_enabled && !state.touch_release_consumed {
@@ -1463,5 +1532,246 @@ mod tests {
             sm.step_with_timing(&state_right_p(true, true, 0.8, 0.0, 0.98), &cfg, 4, true, 20.0, |_| true),
             CastAction::Inject(i) if i.spell_index == 1 && !i.is_new_press && i.is_charge_locked && !i.charge_lock_engaged
         ));
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn zone_crossed_and_frame_haptic_selection_follow_event_edges_without_overlap() {
+        let mut sm = CastStateMachine::new();
+        let cfg = StateConfig::default();
+
+        // Resting in deadzone does not cross a zone.
+        let _ = sm.step(&state_right(true, false, 0.0, 0.0), &cfg, 4, true);
+        assert!(!sm.right.zone_crossed);
+
+        // Moving into North crosses a zone once; staying stationary does not re-emit.
+        let _ = sm.step(&state_right(true, false, 0.0, -0.8), &cfg, 4, true);
+        assert!(sm.right.zone_crossed);
+        let _ = sm.step(&state_right(true, false, 0.0, -0.8), &cfg, 4, true);
+        assert!(!sm.right.zone_crossed);
+
+        // Moving into center deadzone while still touching crosses; lifting off does not.
+        let _ = sm.step(&state_right(true, false, 0.0, 0.0), &cfg, 4, true);
+        assert!(sm.right.zone_crossed);
+        let _ = sm.step(&state_right(true, false, 0.8, 0.0), &cfg, 4, true);
+        assert!(sm.right.zone_crossed);
+        let _ = sm.step(&state_right(false, false, 0.0, 0.0), &cfg, 4, true);
+        assert!(!sm.right.zone_crossed);
+
+        // While menus / F9 are open (`casting_enabled = false`), zone_crossed stays suppressed.
+        let _ = sm.step(&state_right(true, false, 0.0, -0.8), &cfg, 4, false);
+        assert!(!sm.right.zone_crossed);
+
+        // select_frame_haptic precedence: ChargeLock > CastClick > BlockedSoft > HoverTick.
+        let stage1 = plain_intent(PadSide::Right, 0, true);
+        let stage2_immediate = CastIntent {
+            source_pad: PadSide::Right,
+            spell_index: 0,
+            is_new_press: true,
+            is_charge_locked: true,
+            charge_lock_engaged: true,
+        };
+        let stage2_escalate = CastIntent {
+            source_pad: PadSide::Right,
+            spell_index: 0,
+            is_new_press: false,
+            is_charge_locked: true,
+            charge_lock_engaged: true,
+        };
+        let hold_frame = plain_intent(PadSide::Right, 0, false);
+
+        assert_eq!(
+            select_frame_haptic(FrameHapticInput {
+                intent: Some(stage1),
+                cast_succeeded: true,
+                primary_pad: Some(PadSide::Right),
+                left_zone_crossed: true,
+                right_zone_crossed: true,
+                haptics_enabled: true,
+                hover_ticks_enabled: true,
+                ..Default::default()
+            }),
+            Some((PadSide::Right, HapticEvent::CastClick))
+        );
+        assert_eq!(
+            select_frame_haptic(FrameHapticInput {
+                intent: Some(stage2_immediate),
+                cast_succeeded: true,
+                primary_pad: Some(PadSide::Right),
+                right_zone_crossed: true,
+                haptics_enabled: true,
+                hover_ticks_enabled: true,
+                ..Default::default()
+            }),
+            Some((PadSide::Right, HapticEvent::ChargeLock))
+        );
+        assert_eq!(
+            select_frame_haptic(FrameHapticInput {
+                intent: Some(stage2_escalate),
+                cast_succeeded: true,
+                primary_pad: Some(PadSide::Right),
+                haptics_enabled: true,
+                hover_ticks_enabled: true,
+                ..Default::default()
+            }),
+            Some((PadSide::Right, HapticEvent::ChargeLock))
+        );
+        // Active hold suppresses hover ticks so sliding mid-charge stays clean.
+        assert_eq!(
+            select_frame_haptic(FrameHapticInput {
+                intent: Some(hold_frame),
+                cast_succeeded: true,
+                primary_pad: Some(PadSide::Right),
+                left_zone_crossed: true,
+                right_zone_crossed: true,
+                haptics_enabled: true,
+                hover_ticks_enabled: true,
+                ..Default::default()
+            }),
+            None
+        );
+        // Missing catalyst or insufficient FP emits BlockedSoft on new press only.
+        assert_eq!(
+            select_frame_haptic(FrameHapticInput {
+                intent: Some(stage1),
+                cast_blocked: true,
+                primary_pad: Some(PadSide::Right),
+                haptics_enabled: true,
+                hover_ticks_enabled: true,
+                ..Default::default()
+            }),
+            Some((PadSide::Right, HapticEvent::BlockedSoft))
+        );
+        assert_eq!(
+            select_frame_haptic(FrameHapticInput {
+                intent: Some(hold_frame),
+                cast_blocked: true,
+                primary_pad: Some(PadSide::Right),
+                haptics_enabled: true,
+                hover_ticks_enabled: true,
+                ..Default::default()
+            }),
+            None
+        );
+        // Hover ticks follow primary-pad precedence and honor toggles.
+        assert_eq!(
+            select_frame_haptic(FrameHapticInput {
+                primary_pad: Some(PadSide::Right),
+                left_zone_crossed: true,
+                right_zone_crossed: true,
+                haptics_enabled: true,
+                hover_ticks_enabled: true,
+                ..Default::default()
+            }),
+            Some((PadSide::Right, HapticEvent::HoverTick))
+        );
+        assert_eq!(
+            select_frame_haptic(FrameHapticInput {
+                primary_pad: Some(PadSide::Left),
+                left_zone_crossed: true,
+                right_zone_crossed: true,
+                haptics_enabled: true,
+                hover_ticks_enabled: true,
+                ..Default::default()
+            }),
+            Some((PadSide::Left, HapticEvent::HoverTick))
+        );
+        assert_eq!(
+            select_frame_haptic(FrameHapticInput {
+                primary_pad: Some(PadSide::Right),
+                left_zone_crossed: true,
+                haptics_enabled: true,
+                hover_ticks_enabled: true,
+                ..Default::default()
+            }),
+            Some((PadSide::Left, HapticEvent::HoverTick))
+        );
+        assert_eq!(
+            select_frame_haptic(FrameHapticInput {
+                primary_pad: Some(PadSide::Right),
+                left_zone_crossed: true,
+                right_zone_crossed: true,
+                haptics_enabled: true,
+                hover_ticks_enabled: false,
+                ..Default::default()
+            }),
+            None
+        );
+        assert_eq!(
+            select_frame_haptic(FrameHapticInput {
+                intent: Some(stage1),
+                cast_succeeded: true,
+                primary_pad: Some(PadSide::Right),
+                left_zone_crossed: true,
+                right_zone_crossed: true,
+                haptics_enabled: false,
+                hover_ticks_enabled: true,
+                ..Default::default()
+            }),
+            None
+        );
+
+        // TouchImmediate rapid slide during active pulse must stay silent on the 1-frame release
+        // gap and emit only CastClick on the next frame (never HoverTick followed by CastClick).
+        let mut imm_sm = CastStateMachine::new();
+        let imm_cfg = StateConfig {
+            trigger_mode: TriggerMode::TouchImmediate,
+            min_cast_pulse_frames: 4,
+            ..Default::default()
+        };
+        let first = imm_sm.step(&state_right(true, false, 0.0, -0.8), &imm_cfg, 4, true);
+        let first_intent = match first {
+            CastAction::Inject(i) => Some(i),
+            CastAction::None => None,
+        };
+        assert_eq!(
+            select_frame_haptic(FrameHapticInput {
+                intent: first_intent,
+                cast_succeeded: true,
+                primary_pad: Some(PadSide::Right),
+                left_zone_crossed: imm_sm.left.zone_crossed,
+                right_zone_crossed: imm_sm.right.zone_crossed,
+                haptics_enabled: true,
+                hover_ticks_enabled: true,
+                ..Default::default()
+            }),
+            Some((PadSide::Right, HapticEvent::CastClick))
+        );
+        // Slide immediately into East during active pulse -> 1-frame release gap, zero haptic.
+        assert_eq!(
+            imm_sm.step(&state_right(true, false, 0.8, 0.0), &imm_cfg, 4, true),
+            CastAction::None
+        );
+        assert!(!imm_sm.right.zone_crossed);
+        assert_eq!(
+            select_frame_haptic(FrameHapticInput {
+                primary_pad: Some(PadSide::Right),
+                left_zone_crossed: imm_sm.left.zone_crossed,
+                right_zone_crossed: imm_sm.right.zone_crossed,
+                haptics_enabled: true,
+                hover_ticks_enabled: true,
+                ..Default::default()
+            }),
+            None
+        );
+        // Next frame fires the requeued spell with a single CastClick.
+        let second = imm_sm.step(&state_right(true, false, 0.8, 0.0), &imm_cfg, 4, true);
+        let second_intent = match second {
+            CastAction::Inject(i) => Some(i),
+            CastAction::None => None,
+        };
+        assert_eq!(
+            select_frame_haptic(FrameHapticInput {
+                intent: second_intent,
+                cast_succeeded: true,
+                primary_pad: Some(PadSide::Right),
+                left_zone_crossed: imm_sm.left.zone_crossed,
+                right_zone_crossed: imm_sm.right.zone_crossed,
+                haptics_enabled: true,
+                hover_ticks_enabled: true,
+                ..Default::default()
+            }),
+            Some((PadSide::Right, HapticEvent::CastClick))
+        );
     }
 }

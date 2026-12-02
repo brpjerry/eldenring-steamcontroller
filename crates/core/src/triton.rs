@@ -5,6 +5,7 @@
 //! Field offsets and button masks follow SDL3's `SDL_hidapi_steam_triton.c` and
 //! `steam/controller_structs.h`.
 
+use crate::layout::PadSide;
 use crate::state::PadSample;
 
 pub const VALVE_VENDOR_ID: u16 = 0x28de;
@@ -38,6 +39,112 @@ pub const TRITON_LEFT_TOUCHPAD_TOUCH: u32 = 0x0200_0000;
 pub const TRITON_LEFT_TOUCHPAD_CLICK: u32 = 0x0400_0000;
 pub const TRITON_RIGHT_GRIP_TOUCH: u32 = 0x1000_0000;
 pub const TRITON_LEFT_GRIP_TOUCH: u32 = 0x2000_0000;
+
+// Triton HID output report IDs & lengths (`ValveTritonOutReportMessageIDs` in SDL3
+// `steam/controller_structs.h`, verified against Triton Puck `0x28DE:0x1304` HID descriptors).
+pub const ID_OUT_REPORT_HAPTIC_RUMBLE: u8 = 0x80;
+pub const ID_OUT_REPORT_HAPTIC_PULSE: u8 = 0x81;
+pub const ID_OUT_REPORT_HAPTIC_COMMAND: u8 = 0x82;
+
+pub const HID_HAPTIC_PULSE_REPORT_BYTES: usize = 8;
+pub const HID_HAPTIC_COMMAND_REPORT_BYTES: usize = 4;
+
+// Triton haptic actuator side bitmask (`MsgHapticCommand::side` / `MsgHapticPulse::side`).
+pub const TRITON_HAPTIC_SIDE_LEFT: u8 = 0x01;
+pub const TRITON_HAPTIC_SIDE_RIGHT: u8 = 0x02;
+pub const TRITON_HAPTIC_SIDE_BOTH: u8 = 0x03;
+
+// Triton discrete haptic command IDs (`haptic_type_t` in SDL3 `steam/controller_structs.h`).
+pub const TRITON_HAPTIC_CMD_OFF: u8 = 0;
+pub const TRITON_HAPTIC_CMD_TICK: u8 = 1;
+pub const TRITON_HAPTIC_CMD_CLICK: u8 = 2;
+
+/// Default normalized haptic strength (`0.0..=1.0`).
+pub const DEFAULT_HAPTIC_STRENGTH: f32 = 0.75;
+
+/// Discrete haptic cue emitted on spell-wheel input events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HapticEvent {
+    /// Crisp click aligned 1:1 with a Stage 1 spell cast trigger.
+    CastClick,
+    /// Distinct firmer double-click aligned 1:1 with Stage 2 full-charge lock.
+    ChargeLock,
+    /// Subtle tick when crossing spell zone or center deadzone boundaries.
+    HoverTick,
+    /// Soft muted cue when a cast press cannot fire (missing catalyst or low FP).
+    BlockedSoft,
+}
+
+/// Maps a [`PadSide`] to Triton's haptic actuator side bitmask (`0x01 = Left`, `0x02 = Right`).
+pub fn triton_haptic_side(side: PadSide) -> u8 {
+    match side {
+        PadSide::Left => TRITON_HAPTIC_SIDE_LEFT,
+        PadSide::Right => TRITON_HAPTIC_SIDE_RIGHT,
+    }
+}
+
+/// Maps normalized haptic strength (`0.0..=1.0`) plus a per-event dB offset to Triton's signed
+/// `gain_db` byte (clamped to `[-24, +6]` dB).
+pub fn haptic_strength_to_gain_db(strength: f32, offset_db: i8) -> i8 {
+    let s = if strength.is_finite() {
+        strength.clamp(0.0, 1.0)
+    } else {
+        DEFAULT_HAPTIC_STRENGTH
+    };
+    let base_db = (-18.0 + 21.0 * s).round() as i32;
+    (base_db + offset_db as i32).clamp(-24, 6) as i8
+}
+
+/// Encodes a 4-byte Triton `ID_OUT_REPORT_HAPTIC_COMMAND` (`0x82`) output report.
+pub fn encode_triton_haptic_command(
+    side: PadSide,
+    command: u8,
+    gain_db: i8,
+) -> [u8; HID_HAPTIC_COMMAND_REPORT_BYTES] {
+    [
+        ID_OUT_REPORT_HAPTIC_COMMAND,
+        triton_haptic_side(side),
+        command,
+        gain_db as u8,
+    ]
+}
+
+/// Encodes an 8-byte Triton `ID_OUT_REPORT_HAPTIC_PULSE` (`0x81`) output report.
+pub fn encode_triton_haptic_pulse(
+    side: PadSide,
+    on_us: u16,
+    off_us: u16,
+    repeat_count: u16,
+) -> [u8; HID_HAPTIC_PULSE_REPORT_BYTES] {
+    let on = on_us.to_le_bytes();
+    let off = off_us.to_le_bytes();
+    let rep = repeat_count.to_le_bytes();
+    [
+        ID_OUT_REPORT_HAPTIC_PULSE,
+        triton_haptic_side(side),
+        on[0],
+        on[1],
+        off[0],
+        off[1],
+        rep[0],
+        rep[1],
+    ]
+}
+
+/// Frames a HID output report for either Linux `hidraw` (exact descriptor payload size) or
+/// native Win32 HID (`WriteFile` requires buffers padded to `caps.OutputReportByteLength`).
+pub fn frame_hid_output_report(
+    payload: &[u8],
+    output_report_len: usize,
+    pad_to_report_len: bool,
+) -> Vec<u8> {
+    if !pad_to_report_len || output_report_len <= payload.len() {
+        return payload.to_vec();
+    }
+    let mut buf = vec![0u8; output_report_len];
+    buf[..payload.len()].copy_from_slice(payload);
+    buf
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ParsedReport {
@@ -427,5 +534,57 @@ HID_UNIQ=
         assert_eq!(info.vendor_id, 0x28de);
         assert_eq!(info.product_id, 0x1304);
         assert_eq!(info.interface_num, Some(2));
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn encodes_triton_haptic_command_and_pulse_reports_accurately() {
+        assert_eq!(
+            encode_triton_haptic_command(PadSide::Left, TRITON_HAPTIC_CMD_CLICK, -2),
+            [0x82, 0x01, 0x02, (-2i8) as u8]
+        );
+        assert_eq!(
+            encode_triton_haptic_command(PadSide::Right, TRITON_HAPTIC_CMD_TICK, 3),
+            [0x82, 0x02, 0x01, 0x03]
+        );
+
+        let pulse = encode_triton_haptic_pulse(PadSide::Right, 1200, 45000, 2);
+        assert_eq!(pulse.len(), HID_HAPTIC_PULSE_REPORT_BYTES);
+        assert_eq!(pulse[0], ID_OUT_REPORT_HAPTIC_PULSE);
+        assert_eq!(pulse[1], TRITON_HAPTIC_SIDE_RIGHT);
+        assert_eq!(u16::from_le_bytes([pulse[2], pulse[3]]), 1200);
+        assert_eq!(u16::from_le_bytes([pulse[4], pulse[5]]), 45000);
+        assert_eq!(u16::from_le_bytes([pulse[6], pulse[7]]), 2);
+
+        // Gain mapping scales monotonically and clamps within [-24, +6] dB.
+        assert_eq!(haptic_strength_to_gain_db(0.0, 0), -18);
+        assert_eq!(haptic_strength_to_gain_db(0.75, 0), -2);
+        assert_eq!(haptic_strength_to_gain_db(1.0, 0), 3);
+        assert_eq!(haptic_strength_to_gain_db(1.0, 10), 6);
+        assert_eq!(haptic_strength_to_gain_db(0.0, -20), -24);
+        assert_eq!(
+            haptic_strength_to_gain_db(f32::NAN, 0),
+            haptic_strength_to_gain_db(DEFAULT_HAPTIC_STRENGTH, 0)
+        );
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn frames_hid_output_reports_for_hidraw_and_win32_padding() {
+        let cmd = encode_triton_haptic_command(PadSide::Right, TRITON_HAPTIC_CMD_CLICK, 0);
+
+        // Linux / Wine hidraw sends the exact descriptor-sized 4-byte report.
+        let hidraw = frame_hid_output_report(&cmd, 64, false);
+        assert_eq!(hidraw, cmd);
+
+        // Native Win32 HID zero-pads to OutputReportByteLength (64 bytes).
+        let win32 = frame_hid_output_report(&cmd, 64, true);
+        assert_eq!(win32.len(), 64);
+        assert_eq!(&win32[..4], &cmd);
+        assert!(win32[4..].iter().all(|&b| b == 0));
+
+        // Never truncates if output_report_len is smaller than the payload.
+        let short = frame_hid_output_report(&cmd, 2, true);
+        assert_eq!(short, cmd);
     }
 }
