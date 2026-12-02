@@ -1,5 +1,6 @@
-//! Spell metadata and verified Base Game + Shadow of the Erdtree spell names
-//! (sourced from SoulsMods/Paramdex `ER/Names/Magic.txt`).
+//! Spell metadata and Base Game + Shadow of the Erdtree spell ID → in-game
+//! English title lookup table (cross-referenced against SoulsMods/Paramdex
+//! `ER/Names/Magic.txt`).
 
 use std::collections::BTreeMap;
 

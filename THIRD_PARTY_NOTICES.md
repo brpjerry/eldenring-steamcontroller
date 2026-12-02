@@ -1,6 +1,8 @@
 # Third-Party Notices & Attributions
 
-This document lists third-party libraries, vendored components, and protocol/data references used by `eldenring-steamcontroller` (`er_steamcontroller.dll`). Include this file alongside `LICENSE` and `LICENSE-EXCEPTION` when redistributing compiled binaries.
+This document reproduces required copyright and license notices for non-standard, vendored, and core third-party components in `eldenring-steamcontroller` (`er_steamcontroller.dll`), and summarizes the remaining Rust crate dependencies pinned in `Cargo.lock`.
+
+When redistributing compiled binaries (`er_steamcontroller.dll`), ship `LICENSE`, `LICENSE-EXCEPTION`, and this file **together with** a complete third-party crate license bundle generated from `Cargo.lock` for the `x86_64-pc-windows-msvc` target (for example via `cargo-about` or `cargo-bundle-licenses`) so that every statically linked MIT, BSD, Zlib, and Apache-2.0 crate's copyright notice and license text is included.
 
 No FromSoftware or Bandai Namco game assets, textures, spell icons, fonts, binaries, or encryption keys are bundled in this repository. Spell icons and system serif fonts are read locally from the user's own installation at runtime.
 
@@ -9,7 +11,8 @@ No FromSoftware or Bandai Namco game assets, textures, spell icons, fonts, binar
 ## 1. `fromsoftware-rs` (`eldenring`, `fromsoftware-shared`, `fromsoftware-shared-macros`, `fromsoftware-shared-stl`)
 
 - **Repository:** https://github.com/vswarte/fromsoftware-rs (also `vswarte/eldenring-rs`)
-- **License:** Dual-licensed under `MIT NON-AI License` or `Apache NON-AI License, Version 2.0`
+- **Pinned Revision:** `57023153d786c4b13fe95d9170e6dcd9d35093ea` (`Cargo.lock`)
+- **License:** Dual-licensed under `MIT NON-AI License` or `Apache NON-AI License, Version 2.0` (verified verbatim against `LICENSE-MIT-NON-AI` at the pinned revision)
 - **Upstream credits noted by `fromsoftware-rs`:** Tremwil, Dasaav (`libER`, `from-singleton`), Sfix, Yui, Vawser, and contributors to TGA / Paramdex.
 
 ```text
@@ -45,6 +48,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OU
 ## 2. `hudhook`
 
 - **Repository:** https://github.com/veeenu/hudhook
+- **Pinned Version:** `0.9.3` (`Cargo.lock`)
 - **License:** MIT License
 
 ```text
@@ -76,6 +80,7 @@ SOFTWARE.
 ## 3. Dear ImGui (via `imgui` / `imgui-sys`)
 
 - **Repositories:** https://github.com/ocornut/imgui, https://github.com/imgui-rs/imgui-rs
+- **Pinned Crate Version:** `imgui-sys 0.12.0` (`Cargo.lock`)
 - **License:** MIT License (`imgui-rs` is dual-licensed `MIT OR Apache-2.0`)
 
 ```text
@@ -104,7 +109,7 @@ SOFTWARE.
 
 ---
 
-## 4. MinHook & Hacker Disassembler Engine (vendored in `hudhook`)
+## 4. MinHook & Hacker Disassembler Engine (vendored in `hudhook 0.9.3`)
 
 - **Repository:** https://github.com/TsudaKageyu/minhook
 - **License:** BSD-2-Clause License
@@ -112,10 +117,6 @@ SOFTWARE.
 ```text
 MinHook - The Minimalistic API Hooking Library for x64/x86
 Copyright (C) 2009-2017 Tsuda Kageyu.
-All rights reserved.
-
-Portions of this software (Hacker Disassembler Engine 32/64 C) are
-Copyright (c) 2008-2009, Vyacheslav Patkov.
 All rights reserved.
 
 Redistribution and use in source and binary forms, with or without
@@ -139,15 +140,71 @@ PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
 LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
 NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+================================================================================
+Portions of this software are Copyright (c) 2008-2009, Vyacheslav Patkov.
+================================================================================
+Hacker Disassembler Engine 32 C
+Copyright (c) 2008-2009, Vyacheslav Patkov.
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+
+ 1. Redistributions of source code must retain the above copyright
+    notice, this list of conditions and the following disclaimer.
+ 2. Redistributions in binary form must reproduce the above copyright
+    notice, this list of conditions and the following disclaimer in the
+    documentation and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED
+TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A
+PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE REGENTS OR
+CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
+LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
+NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+-------------------------------------------------------------------------------
+Hacker Disassembler Engine 64 C
+Copyright (c) 2008-2009, Vyacheslav Patkov.
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+
+ 1. Redistributions of source code must retain the above copyright
+    notice, this list of conditions and the following disclaimer.
+ 2. Redistributions in binary form must reproduce the above copyright
+    notice, this list of conditions and the following disclaimer in the
+    documentation and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED
+TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A
+PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE REGENTS OR
+CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
+LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
+NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
 ---
 
-## 5. Direct Rust Crate Dependencies
+## 5. Other Rust Crate Dependencies
 
-All remaining direct and transitive Rust crates in `Cargo.lock` are licensed under standard permissive licenses (`MIT`, `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `Zlib`, `0BSD`, `Unlicense`, `Unicode-3.0`, and `Apache-2.0 WITH LLVM-exception`):
+Across all 154 third-party Rust packages pinned in `Cargo.lock` for the `x86_64-pc-windows-msvc` target (120 statically linked runtime crates, 0 crate `NOTICE` files), every package outside Section 1 (`fromsoftware-rs`) is licensed under standard permissive licenses (`MIT`, `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `Zlib`, `0BSD`, `Unlicense`, `Unicode-3.0`, and `Apache-2.0 WITH LLVM-exception`):
 
-| Crate | License | Repository |
+| Direct Crate | License | Repository |
 | --- | --- | --- |
 | `aes` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/block-ciphers |
 | `base64` | `MIT OR Apache-2.0` | https://github.com/marshallpierce/rust-base64 |
@@ -161,17 +218,22 @@ All remaining direct and transitive Rust crates in `Cargo.lock` are licensed und
 | `tracing-panic` | `MIT OR Apache-2.0` | https://github.com/LukeMathWalker/officina |
 | `windows` | `MIT OR Apache-2.0` | https://github.com/microsoft/windows-rs |
 
-Notable transitive permissive notices:
+Notable non-`MIT`-only / non-`MIT OR Apache-2.0` transitive crates:
+- `astc-decode` (`Apache-2.0`) — https://github.com/i-am-tom/astc-decode
 - `encoding_rs` (`(Apache-2.0 OR MIT) AND BSD-3-Clause`) — https://github.com/hsivonen/encoding_rs
-- `zlib-rs` (`Zlib`) — https://github.com/trifectatechfoundation/zlib-rs
 - `undname` (`Apache-2.0 WITH LLVM-exception`) — https://github.com/Ryan-rsm-McKenzie/undname-rs
+- `unicode-ident` (`(MIT OR Apache-2.0) AND Unicode-3.0`, build/proc-macro dependency) — https://github.com/dtolnay/unicode-ident
+- `zlib-rs` (`Zlib`) — https://github.com/trifectatechfoundation/zlib-rs
 
 ---
 
 ## 6. Protocol, Data & Format References
 
-No source code was copied from the following projects; their public specifications and ID tables were referenced for compatibility:
+### Protocol & Binary Format Specifications (no code copied)
 
-- **SoulsMods/Paramdex** (`MIT License`, https://github.com/soulsmods/Paramdex) — Base Game and Shadow of the Erdtree spell ID → English display name table (`ER/Names/Magic.txt`) referenced in `crates/mod-dll/src/spells.rs`.
 - **Simple DirectMedia Layer (SDL3)** (`zlib License`, https://github.com/libsdl-org/SDL) — Steam Controller 2 ("Triton") HID input report field offsets and button masks (`SDL_hidapi_steam_triton.c`, `steam/controller_structs.h`) referenced in `crates/core/src/triton.rs`.
-- **SoulsFormats & the Souls modding community** (https://github.com/JKAnderson/SoulsFormats) — Documentation of FromSoftware's BHD5, BHF4, DCX, and TPF container formats referenced in `crates/mod-dll/src/bhd.rs`.
+- **SoulsFormats & the Souls modding community** (https://github.com/JKAnderson/SoulsFormats) — Public documentation of FromSoftware's BHD5, BHF4, DCX, and TPF container formats referenced in `crates/mod-dll/src/bhd.rs`.
+
+### Game Data ID Mapping
+
+- **SoulsMods/Paramdex** (https://github.com/soulsmods/Paramdex — repository carries no explicit `LICENSE` file) — Cross-referenced `ER/Names/Magic.txt` for the factual mapping from numeric `MAGIC_PARAM_ST` row IDs to Elden Ring's in-game English spell titles in `crates/mod-dll/src/spells.rs`. No Paramdex XML param definitions or source code are included in this repository.
