@@ -372,7 +372,6 @@ impl CastStateMachine {
         if !input.connected {
             self.left = PadRuntimeState::default();
             self.right = PadRuntimeState::default();
-            self.prev_hover_target = None;
             self.cancel_active_cast();
             return CastAction::None;
         }
@@ -405,12 +404,21 @@ impl CastStateMachine {
             PadSplitOrder::RightFirst => (&self.right, &self.left),
             PadSplitOrder::LeftFirst => (&self.left, &self.right),
         };
-        let hover_candidate = if primary_count > 0 && primary_pad.sample.touched {
-            primary_pad.hovered_spell_index
+        let (hover_candidate, hover_source_pad) = if (primary_count > 0
+            && primary_pad.sample.touched)
+            || primary_pad.hovered_spell_index.is_some()
+        {
+            (
+                primary_pad.hovered_spell_index,
+                Some(cfg.split_order.primary_pad()),
+            )
+        } else if secondary_pad.hovered_spell_index.is_some() {
+            (
+                secondary_pad.hovered_spell_index,
+                Some(cfg.split_order.secondary_pad()),
+            )
         } else {
-            primary_pad
-                .hovered_spell_index
-                .or(secondary_pad.hovered_spell_index)
+            (None, None)
         };
 
         if !casting_enabled {
@@ -513,9 +521,7 @@ impl CastStateMachine {
         if active.emitted_first_frame && active.remaining_min_frames == 0 && !still_holding {
             self.active_cast = None;
             self.sync_pad_charge_flags();
-            if self.pending_cast.is_none() {
-                self.apply_hover_select(cfg, hover_candidate);
-            }
+            self.apply_hover_select(cfg, hover_candidate);
             return CastAction::None;
         }
 
@@ -538,10 +544,12 @@ impl CastStateMachine {
         active.remaining_min_frames = active.remaining_min_frames.saturating_sub(1);
         active.hold_while_clicked &= pad_still_clicked;
         self.active_cast = Some(active);
-        // Record the spell currently owned by the active cast rather than swallowing whatever
-        // zone the thumb may slide onto mid-cast, so moving to a follow-up spell during the
-        // pulse switches cleanly the instant the cast finishes.
-        self.prev_hover_target = Some(intent.spell_index);
+        // Record the spell owned by the active cast only when hover belongs to the casting pad
+        // (or neither pad is touched); leaving `prev_hover_target` untouched when the other pad
+        // owns hover prevents a stationary primary thumb from reverting a secondary-pad cast.
+        if hover_source_pad.is_none() || hover_source_pad == Some(active.source_pad) {
+            self.prev_hover_target = Some(intent.spell_index);
+        }
         self.sync_pad_charge_flags();
 
         CastAction::Inject(intent)
@@ -1223,6 +1231,195 @@ mod tests {
             CastAction::None
         );
         assert_eq!(sm.hover_select_spell(), Some(6));
+
+        // Dual-pad: casting from the secondary pad while the primary thumb rests stationary on
+        // spell 1 must NOT revert back to spell 1 when the secondary cast finishes; moving the
+        // primary thumb to spell 2 mid-cast DOES switch once the cast finishes.
+        let dual_cfg = StateConfig {
+            primary_pad_max_spells: 4,
+            split_order: PadSplitOrder::RightFirst,
+            switch_spell_on_hover: true,
+            min_cast_pulse_frames: 2,
+            ..Default::default()
+        };
+        let mut dual_sm = CastStateMachine::new();
+        let primary_east = PadSample {
+            touched: true,
+            clicked: false,
+            x: 0.8,
+            y: 0.0,
+            pressure: 0.4,
+        };
+        let secondary_click_bottom = PadSample {
+            touched: true,
+            clicked: true,
+            x: 0.0,
+            y: 0.8,
+            pressure: 1.0,
+        };
+        let secondary_idle_bottom = PadSample {
+            clicked: false,
+            pressure: 0.4,
+            ..secondary_click_bottom
+        };
+        // Primary thumb settles on spell 1 (East).
+        let _ = dual_sm.step(
+            &TouchpadState {
+                connected: true,
+                right: primary_east,
+                left: secondary_idle_bottom,
+                ..Default::default()
+            },
+            &dual_cfg,
+            6,
+            true,
+        );
+        assert_eq!(dual_sm.hover_select_spell(), Some(1));
+        // Secondary pad clicks spell 5 (bottom of 2-spell overflow pad) while primary stays still.
+        assert!(matches!(
+            dual_sm.step(
+                &TouchpadState {
+                    connected: true,
+                    right: primary_east,
+                    left: secondary_click_bottom,
+                    ..Default::default()
+                },
+                &dual_cfg,
+                6,
+                true,
+            ),
+            CastAction::Inject(i) if i.source_pad == PadSide::Left && i.spell_index == 5 && i.is_new_press
+        ));
+        assert!(matches!(
+            dual_sm.step(
+                &TouchpadState {
+                    connected: true,
+                    right: primary_east,
+                    left: secondary_idle_bottom,
+                    ..Default::default()
+                },
+                &dual_cfg,
+                6,
+                true,
+            ),
+            CastAction::Inject(i) if i.source_pad == PadSide::Left && i.spell_index == 5 && !i.is_new_press
+        ));
+        // Secondary cast ends while primary thumb never moved -> must stay silent (keeps spell 5).
+        assert_eq!(
+            dual_sm.step(
+                &TouchpadState {
+                    connected: true,
+                    right: primary_east,
+                    left: secondary_idle_bottom,
+                    ..Default::default()
+                },
+                &dual_cfg,
+                6,
+                true,
+            ),
+            CastAction::None
+        );
+        assert_eq!(dual_sm.hover_select_spell(), None);
+
+        // If the primary thumb moves to South (spell 2) during a secondary cast, it switches on end.
+        let primary_south = PadSample {
+            x: 0.0,
+            y: 0.8,
+            ..primary_east
+        };
+        assert!(matches!(
+            dual_sm.step(
+                &TouchpadState {
+                    connected: true,
+                    right: primary_east,
+                    left: secondary_click_bottom,
+                    ..Default::default()
+                },
+                &dual_cfg,
+                6,
+                true,
+            ),
+            CastAction::Inject(i) if i.spell_index == 5 && i.is_new_press
+        ));
+        assert!(matches!(
+            dual_sm.step(
+                &TouchpadState {
+                    connected: true,
+                    right: primary_south,
+                    left: secondary_idle_bottom,
+                    ..Default::default()
+                },
+                &dual_cfg,
+                6,
+                true,
+            ),
+            CastAction::Inject(i) if i.spell_index == 5 && !i.is_new_press
+        ));
+        assert_eq!(
+            dual_sm.step(
+                &TouchpadState {
+                    connected: true,
+                    right: primary_south,
+                    left: secondary_idle_bottom,
+                    ..Default::default()
+                },
+                &dual_cfg,
+                6,
+                true,
+            ),
+            CastAction::None
+        );
+        assert_eq!(dual_sm.hover_select_spell(), Some(2));
+
+        // Stage 2 full-charge hold: sliding to spell 1 before charge completes switches once charge ends.
+        let mut charge_sm = CastStateMachine::new();
+        let charge_cfg = StateConfig {
+            trigger_mode: TriggerMode::Click,
+            hard_press_charge_enabled: true,
+            charge_pressure_threshold: 0.70,
+            full_charge_hold_ms: 300,
+            switch_spell_on_hover: true,
+            min_cast_pulse_frames: 2,
+            ..Default::default()
+        };
+        assert!(matches!(
+            charge_sm.step_with_timing(
+                &state_right_p(true, false, 0.0, -0.8, 0.80),
+                &charge_cfg,
+                4,
+                true,
+                100.0,
+                |_| true,
+            ),
+            CastAction::Inject(i) if i.spell_index == 0 && i.is_charge_locked
+        ));
+        // Slide to East (spell 1) mid-charge; stays silent until the 300ms hold completes.
+        for _ in 0..2 {
+            assert!(matches!(
+                charge_sm.step_with_timing(
+                    &state_right_p(true, false, 0.8, 0.0, 0.30),
+                    &charge_cfg,
+                    4,
+                    true,
+                    100.0,
+                    |_| true,
+                ),
+                CastAction::Inject(i) if i.spell_index == 0
+            ));
+            assert_eq!(charge_sm.hover_select_spell(), None);
+        }
+        assert_eq!(
+            charge_sm.step_with_timing(
+                &state_right_p(true, false, 0.8, 0.0, 0.30),
+                &charge_cfg,
+                4,
+                true,
+                100.0,
+                |_| true,
+            ),
+            CastAction::None
+        );
+        assert_eq!(charge_sm.hover_select_spell(), Some(1));
     }
 
     // Bugs caught: 0, False positives: 0
