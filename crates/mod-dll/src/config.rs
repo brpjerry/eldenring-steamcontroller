@@ -25,6 +25,9 @@ pub struct ModConfig {
     pub split_order: PadSplitOrder,
     /// How touchpad contact triggers casting (default: Click to cast, hold click to charge).
     pub trigger_mode: TriggerMode,
+    /// When true, rotate all spell sectors clockwise by `(360 / N) / 2` degrees (e.g. 4 spells
+    /// align to NE/SE/SW/NW corner quadrants). Default: false.
+    pub rotate_zones_half_step: bool,
     /// Normalized center deadzone radius (`0.0..=0.75`, F9 slider `0.0..=0.65`).
     pub center_deadzone: f32,
     /// Angular hysteresis in degrees to prevent boundary flicker near diagonals.
@@ -65,6 +68,7 @@ impl Default for ModConfig {
             secondary_pad_enabled: true,
             split_order: PadSplitOrder::RightFirst,
             trigger_mode: TriggerMode::Click,
+            rotate_zones_half_step: false,
             center_deadzone: DEFAULT_CENTER_DEADZONE,
             hysteresis_deg: 6.0,
             pressure_click_threshold: 0.0,
@@ -92,6 +96,7 @@ impl ModConfig {
             secondary_pad_enabled: self.secondary_pad_enabled,
             split_order: self.split_order,
             trigger_mode: self.trigger_mode,
+            rotate_zones_half_step: self.rotate_zones_half_step,
             center_deadzone: self.center_deadzone,
             hysteresis_deg: self.hysteresis_deg,
             pressure_click_threshold: self.pressure_click_threshold,
@@ -220,6 +225,7 @@ mod tests {
         assert_eq!(cfg.primary_pad_max_spells, DEFAULT_PRIMARY_PAD_MAX_SPELLS);
         assert_eq!(cfg.split_order, PadSplitOrder::RightFirst);
         assert_eq!(cfg.trigger_mode, TriggerMode::Click);
+        assert!(!cfg.rotate_zones_half_step);
         assert!((cfg.center_deadzone - DEFAULT_CENTER_DEADZONE).abs() < 1e-6);
         assert!(!cfg.switch_spell_on_hover);
         assert!(!cfg.hard_press_charge_enabled);
@@ -232,6 +238,7 @@ mod tests {
         assert!((cfg.haptic_strength - DEFAULT_HAPTIC_STRENGTH).abs() < 1e-6);
 
         cfg.primary_pad_max_spells = 4;
+        cfg.rotate_zones_half_step = true;
         cfg.switch_spell_on_hover = true;
         cfg.hard_press_charge_enabled = true;
         cfg.charge_pressure_threshold = 1.15;
@@ -244,6 +251,8 @@ mod tests {
         let parsed: ModConfig = toml::from_str(&serialized).expect("serialized config should parse");
         assert_eq!(parsed.cast_hand, CastHand::Auto);
         assert_eq!(parsed.primary_pad_max_spells, 4);
+        assert!(parsed.rotate_zones_half_step);
+        assert!(parsed.to_state_config().rotate_zones_half_step);
         assert!(parsed.switch_spell_on_hover);
         assert!(parsed.to_state_config().switch_spell_on_hover);
         assert!(parsed.hard_press_charge_enabled);
