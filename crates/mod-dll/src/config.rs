@@ -23,7 +23,8 @@ pub struct ModConfig {
     pub secondary_pad_enabled: bool,
     /// Which pad receives the first spell slots (default: RightFirst).
     pub split_order: PadSplitOrder,
-    /// How touchpad contact triggers casting (default: Click to cast, hold click to charge).
+    /// How touchpad contact selects and/or casts spells (default: Click to cast, hold click to
+    /// charge; `HoverOnly` only switches the active spell slot).
     pub trigger_mode: TriggerMode,
     /// When true, rotate all spell sectors clockwise by `(360 / N) / 2` degrees (e.g. 4 spells
     /// align to NE/SE/SW/NW corner quadrants). Default: false.
@@ -43,8 +44,6 @@ pub struct ModConfig {
     pub full_charge_hold_ms: u32,
     /// Minimum number of game ticks to hold the injected cast button on a tap.
     pub min_cast_pulse_frames: u8,
-    /// When true, hovering over a spell zone switches Elden Ring's equipped active spell.
-    pub switch_spell_on_hover: bool,
     /// When true, emit direct Triton HID haptic pulses aligned 1:1 with cast and charge events.
     pub haptics_enabled: bool,
     /// When true (and `haptics_enabled`), emit subtle ticks when crossing zone/deadzone edges.
@@ -76,7 +75,6 @@ impl Default for ModConfig {
             charge_pressure_threshold: DEFAULT_CHARGE_PRESSURE_THRESHOLD,
             full_charge_hold_ms: DEFAULT_FULL_CHARGE_HOLD_MS,
             min_cast_pulse_frames: 4,
-            switch_spell_on_hover: false,
             haptics_enabled: true,
             haptic_hover_ticks: true,
             haptic_strength: DEFAULT_HAPTIC_STRENGTH,
@@ -104,7 +102,6 @@ impl ModConfig {
             charge_pressure_threshold: self.charge_pressure_threshold,
             full_charge_hold_ms: self.full_charge_hold_ms,
             min_cast_pulse_frames: self.min_cast_pulse_frames,
-            switch_spell_on_hover: self.switch_spell_on_hover,
         }
     }
 
@@ -227,7 +224,6 @@ mod tests {
         assert_eq!(cfg.trigger_mode, TriggerMode::Click);
         assert!(!cfg.rotate_zones_half_step);
         assert!((cfg.center_deadzone - DEFAULT_CENTER_DEADZONE).abs() < 1e-6);
-        assert!(!cfg.switch_spell_on_hover);
         assert!(!cfg.hard_press_charge_enabled);
         assert!(
             (cfg.charge_pressure_threshold - DEFAULT_CHARGE_PRESSURE_THRESHOLD).abs() < 1e-6
@@ -238,8 +234,8 @@ mod tests {
         assert!((cfg.haptic_strength - DEFAULT_HAPTIC_STRENGTH).abs() < 1e-6);
 
         cfg.primary_pad_max_spells = 4;
+        cfg.trigger_mode = TriggerMode::HoverOnly;
         cfg.rotate_zones_half_step = true;
-        cfg.switch_spell_on_hover = true;
         cfg.hard_press_charge_enabled = true;
         cfg.charge_pressure_threshold = 1.15;
         cfg.full_charge_hold_ms = 2100;
@@ -251,10 +247,10 @@ mod tests {
         let parsed: ModConfig = toml::from_str(&serialized).expect("serialized config should parse");
         assert_eq!(parsed.cast_hand, CastHand::Auto);
         assert_eq!(parsed.primary_pad_max_spells, 4);
+        assert_eq!(parsed.trigger_mode, TriggerMode::HoverOnly);
+        assert!(!parsed.trigger_mode.casts_from_touchpad());
         assert!(parsed.rotate_zones_half_step);
         assert!(parsed.to_state_config().rotate_zones_half_step);
-        assert!(parsed.switch_spell_on_hover);
-        assert!(parsed.to_state_config().switch_spell_on_hover);
         assert!(parsed.hard_press_charge_enabled);
         assert!((parsed.charge_pressure_threshold - 1.15).abs() < 1e-6);
         assert_eq!(parsed.full_charge_hold_ms, 2100);
@@ -262,6 +258,7 @@ mod tests {
         assert!(!parsed.haptic_hover_ticks);
         assert!((parsed.haptic_strength - 0.45).abs() < 1e-6);
         let parsed_state = parsed.to_state_config();
+        assert_eq!(parsed_state.trigger_mode, TriggerMode::HoverOnly);
         assert!(parsed_state.hard_press_charge_enabled);
         assert!((parsed_state.charge_pressure_threshold - 1.15).abs() < 1e-6);
         assert_eq!(parsed_state.full_charge_hold_ms, 2100);
@@ -270,13 +267,13 @@ mod tests {
             Some("Custom Pebble")
         );
 
-        // Legacy prototype config files containing removed layout keys or older deadzone values still load cleanly.
-        let legacy_toml = "cast_hand = \"Auto\"\ncenter_deadzone = 0.24\nright_pad_layout = \"Radial8\"\nleft_pad_layout = \"Radial4\"\n";
+        // Legacy config files containing removed keys (layout enums, switch_spell_on_hover) still load cleanly.
+        let legacy_toml = "cast_hand = \"Auto\"\ncenter_deadzone = 0.24\nswitch_spell_on_hover = true\nright_pad_layout = \"Radial8\"\nleft_pad_layout = \"Radial4\"\n";
         let legacy: ModConfig =
             toml::from_str(legacy_toml).expect("legacy config keys should be ignored cleanly");
         assert_eq!(legacy.primary_pad_max_spells, DEFAULT_PRIMARY_PAD_MAX_SPELLS);
         assert!((legacy.center_deadzone - 0.24).abs() < 1e-6);
-        assert!(!legacy.switch_spell_on_hover);
+        assert_eq!(legacy.trigger_mode, TriggerMode::Click);
 
         // Out-of-range primary_pad_max_spells clamps safely in StateConfig.
         let mut clamped = ModConfig {

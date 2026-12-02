@@ -62,7 +62,7 @@ impl CastHand {
     }
 }
 
-/// How touchpad interaction triggers an immediate spell cast.
+/// How touchpad interaction selects and/or casts spells.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TriggerMode {
     /// Touch to preview/aim on the overlay; press/click the touchpad to immediately cast.
@@ -74,13 +74,17 @@ pub enum TriggerMode {
     TouchRelease,
     /// Cast immediately the moment your thumb touches a non-deadzone spell slice.
     TouchImmediate,
+    /// Disable touchpad casting entirely; hovering a slice switches Elden Ring's equipped
+    /// spell slot so normal shoulder buttons/triggers (`R1`/`L1`/`R2`/`L2`) handle casting.
+    HoverOnly,
 }
 
 impl TriggerMode {
-    pub const ALL: [TriggerMode; 3] = [
+    pub const ALL: [TriggerMode; 4] = [
         TriggerMode::Click,
         TriggerMode::TouchRelease,
         TriggerMode::TouchImmediate,
+        TriggerMode::HoverOnly,
     ];
 
     pub fn label(self) -> &'static str {
@@ -88,7 +92,14 @@ impl TriggerMode {
             TriggerMode::Click => "Click to Cast (Hold to Charge)",
             TriggerMode::TouchRelease => "Release to Cast (Deadzone Cancels)",
             TriggerMode::TouchImmediate => "Touch Immediate",
+            TriggerMode::HoverOnly => "Hover to Select Only (Shoulder Buttons Cast)",
         }
+    }
+
+    /// Returns `true` when this mode injects virtual cast inputs directly from the touchpad,
+    /// or `false` for [`TriggerMode::HoverOnly`].
+    pub fn casts_from_touchpad(self) -> bool {
+        !matches!(self, TriggerMode::HoverOnly)
     }
 }
 
