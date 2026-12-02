@@ -26,6 +26,9 @@ pub struct ModConfig {
     /// How touchpad contact selects and/or casts spells (default: Click to cast, hold click to
     /// charge; `HoverOnly` only switches the active spell slot).
     pub trigger_mode: TriggerMode,
+    /// When true, lock Elden Ring's default active spell to Slot 1 for regular shoulder-button
+    /// casts (reverting to Slot 1 on lift in `HoverOnly`) and hide Slot 1 from the wheel.
+    pub lock_slot1_default_spell: bool,
     /// When true, rotate all spell sectors clockwise by `(360 / N) / 2` degrees (e.g. 4 spells
     /// align to NE/SE/SW/NW corner quadrants). Default: false.
     pub rotate_zones_half_step: bool,
@@ -33,7 +36,8 @@ pub struct ModConfig {
     pub center_deadzone: f32,
     /// Angular hysteresis in degrees to prevent boundary flicker near diagonals.
     pub hysteresis_deg: f32,
-    /// Optional pressure threshold (0.0 = disabled, hardware click bit only).
+    /// Optional Click-mode pressure threshold (0.0 = disabled, hardware click bit only).
+    /// Ignored in non-Click trigger modes.
     pub pressure_click_threshold: f32,
     /// When true, pressing harder past `charge_pressure_threshold` automatically latches a
     /// full-charge cast on chargeable spells.
@@ -67,6 +71,7 @@ impl Default for ModConfig {
             secondary_pad_enabled: true,
             split_order: PadSplitOrder::RightFirst,
             trigger_mode: TriggerMode::Click,
+            lock_slot1_default_spell: false,
             rotate_zones_half_step: false,
             center_deadzone: DEFAULT_CENTER_DEADZONE,
             hysteresis_deg: 6.0,
@@ -94,6 +99,7 @@ impl ModConfig {
             secondary_pad_enabled: self.secondary_pad_enabled,
             split_order: self.split_order,
             trigger_mode: self.trigger_mode,
+            lock_slot1_default_spell: self.lock_slot1_default_spell,
             rotate_zones_half_step: self.rotate_zones_half_step,
             center_deadzone: self.center_deadzone,
             hysteresis_deg: self.hysteresis_deg,
@@ -222,6 +228,7 @@ mod tests {
         assert_eq!(cfg.primary_pad_max_spells, DEFAULT_PRIMARY_PAD_MAX_SPELLS);
         assert_eq!(cfg.split_order, PadSplitOrder::RightFirst);
         assert_eq!(cfg.trigger_mode, TriggerMode::Click);
+        assert!(!cfg.lock_slot1_default_spell);
         assert!(!cfg.rotate_zones_half_step);
         assert!((cfg.center_deadzone - DEFAULT_CENTER_DEADZONE).abs() < 1e-6);
         assert!(!cfg.hard_press_charge_enabled);
@@ -235,6 +242,7 @@ mod tests {
 
         cfg.primary_pad_max_spells = 4;
         cfg.trigger_mode = TriggerMode::HoverOnly;
+        cfg.lock_slot1_default_spell = true;
         cfg.rotate_zones_half_step = true;
         cfg.hard_press_charge_enabled = true;
         cfg.charge_pressure_threshold = 1.15;
@@ -249,6 +257,8 @@ mod tests {
         assert_eq!(parsed.primary_pad_max_spells, 4);
         assert_eq!(parsed.trigger_mode, TriggerMode::HoverOnly);
         assert!(!parsed.trigger_mode.casts_from_touchpad());
+        assert!(parsed.lock_slot1_default_spell);
+        assert!(parsed.to_state_config().lock_slot1_default_spell);
         assert!(parsed.rotate_zones_half_step);
         assert!(parsed.to_state_config().rotate_zones_half_step);
         assert!(parsed.hard_press_charge_enabled);

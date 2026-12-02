@@ -12,7 +12,7 @@ use er_sc_core::{
     CastHand, HapticEvent, MAX_FULL_CHARGE_HOLD_MS, MAX_PRESSURE, MAX_PRIMARY_PAD_SPELLS,
     MIN_FULL_CHARGE_HOLD_MS, PadOverlayActivity, PadSample, PadSide,
     PadSplitOrder, PadZoneSpec, TriggerMode, ZoneGeometry, clamp_to_rounded_square, dynamic_zones,
-    ease_out_fade_alpha, pad_spell_slice, resolve_cast_button, rounded_square_sector_samples,
+    ease_out_fade_alpha, pad_spell_indices, resolve_cast_button, rounded_square_sector_samples,
     select_shared_overlay_pad, wedge_anchor_from_samples,
 };
 use hudhook::imgui::{
@@ -195,16 +195,17 @@ impl SpellWheelOverlay {
 
         if cfg.overlay.always_show {
             for side in [PadSide::Right, PadSide::Left] {
-                let (start_spell, spell_count) = pad_spell_slice(
+                let spell_indices = pad_spell_indices(
                     side,
                     snap.attuned_spells.len(),
                     cfg.primary_pad_max_spells,
                     cfg.split_order,
                     cfg.secondary_pad_enabled,
+                    cfg.lock_slot1_default_spell,
                 );
                 let is_secondary = side != cfg.split_order.primary_pad();
                 if (is_secondary && !cfg.secondary_pad_enabled)
-                    || (spell_count == 0 && !force_preview)
+                    || (spell_indices.is_empty() && !force_preview)
                 {
                     continue;
                 }
@@ -221,8 +222,7 @@ impl SpellWheelOverlay {
                         &self.icons,
                         banner_font,
                         side,
-                        start_spell,
-                        spell_count,
+                        &spell_indices,
                         cfg,
                         snap,
                         center,
@@ -238,23 +238,25 @@ impl SpellWheelOverlay {
 
         // Tap-to-show mode: render at most one pad in the shared bottom-left HUD area,
         // giving primary-pad precedence when both trackpads are held simultaneously.
-        let (r_start, r_count) = pad_spell_slice(
+        let r_spells = pad_spell_indices(
             PadSide::Right,
             snap.attuned_spells.len(),
             cfg.primary_pad_max_spells,
             cfg.split_order,
             cfg.secondary_pad_enabled,
+            cfg.lock_slot1_default_spell,
         );
-        let (l_start, l_count) = pad_spell_slice(
+        let l_spells = pad_spell_indices(
             PadSide::Left,
             snap.attuned_spells.len(),
             cfg.primary_pad_max_spells,
             cfg.split_order,
             cfg.secondary_pad_enabled,
+            cfg.lock_slot1_default_spell,
         );
         let base_opacity = cfg.overlay.opacity.clamp(0.0, 1.0);
         let right_activity = PadOverlayActivity {
-            has_spells: r_count > 0,
+            has_spells: !r_spells.is_empty(),
             touched: snap.right_sample.touched,
             casting: snap.active_cast.is_some_and(|(p, _)| p == PadSide::Right),
             fade_alpha: if force_preview {
@@ -270,7 +272,7 @@ impl SpellWheelOverlay {
             },
         };
         let left_activity = PadOverlayActivity {
-            has_spells: l_count > 0,
+            has_spells: !l_spells.is_empty(),
             touched: snap.left_sample.touched,
             casting: snap.active_cast.is_some_and(|(p, _)| p == PadSide::Left),
             fade_alpha: if force_preview {
@@ -297,9 +299,9 @@ impl SpellWheelOverlay {
         if let Some((side, alpha)) = chosen
             && alpha > 0.01
         {
-            let (start_spell, spell_count) = match side {
-                PadSide::Right => (r_start, r_count),
-                PadSide::Left => (l_start, l_count),
+            let spell_indices = match side {
+                PadSide::Right => r_spells.as_slice(),
+                PadSide::Left => l_spells.as_slice(),
             };
             let center = [
                 disp_w * cfg.overlay.shared_anchor_x,
@@ -311,8 +313,7 @@ impl SpellWheelOverlay {
                 &self.icons,
                 banner_font,
                 side,
-                start_spell,
-                spell_count,
+                spell_indices,
                 cfg,
                 snap,
                 center,
@@ -386,10 +387,18 @@ impl SpellWheelOverlay {
                         }
                     }
                 } else {
-                    ui.text_colored(
-                        [0.72, 0.67, 0.56, 0.92],
-                        "Hover switches active spell; cast with R1/L1/R2/L2.",
-                    );
+                    let hint = if cfg.lock_slot1_default_spell {
+                        "Hover selects spell; lifting reverts to Slot 1. Cast with R1/L1/R2/L2."
+                    } else {
+                        "Hover switches active spell; cast with R1/L1/R2/L2."
+                    };
+                    ui.text_colored([0.72, 0.67, 0.56, 0.92], hint);
+                }
+                if ui.checkbox(
+                    "Lock Slot 1 to Default Spell",
+                    &mut cfg.lock_slot1_default_spell,
+                ) {
+                    *dirty = true;
                 }
 
                 ui.separator();
@@ -737,9 +746,15 @@ impl SpellWheelOverlay {
                             SpellSchool::Incantation => "Inc",
                             SpellSchool::Other => "Mag",
                         };
+                        let lock_tag = if cfg.lock_slot1_default_spell && spell.compact_index == 0 {
+                            " [LOCKED]"
+                        } else {
+                            ""
+                        };
                         let label = format!(
-                            "#{:02} [raw {}, icon {:?}] {} ({}, {} FP)",
+                            "#{:02}{} [raw {}, icon {:?}] {} ({}, {} FP)",
                             spell.compact_index + 1,
+                            lock_tag,
                             spell.raw_slot_index,
                             spell.icon_id,
                             spell.name,
@@ -786,8 +801,7 @@ fn draw_pad_overlay(
     icons: &IconTextureManager,
     banner_font: Option<FontId>,
     side: PadSide,
-    start_spell: usize,
-    spell_count: usize,
+    spell_indices: &[usize],
     cfg: &ModConfig,
     snap: &HudSnapshot,
     center: [f32; 2],
@@ -804,7 +818,7 @@ fn draw_pad_overlay(
         PadSide::Left => snap.left_hovered_zone,
         PadSide::Right => snap.right_hovered_zone,
     };
-    let zones = dynamic_zones(spell_count, cfg.rotate_zones_half_step);
+    let zones = dynamic_zones(spell_indices.len(), cfg.rotate_zones_half_step);
 
     draw_trackpad_overlay(
         draw,
@@ -812,7 +826,7 @@ fn draw_pad_overlay(
         icons,
         banner_font,
         side,
-        start_spell,
+        spell_indices,
         &zones,
         cfg,
         snap,
@@ -833,7 +847,7 @@ fn draw_trackpad_overlay(
     icons: &IconTextureManager,
     banner_font: Option<FontId>,
     side: PadSide,
-    start_spell: usize,
+    spell_indices: &[usize],
     zones: &[PadZoneSpec],
     cfg: &ModConfig,
     snap: &HudSnapshot,
@@ -917,7 +931,7 @@ fn draw_trackpad_overlay(
         .iter()
         .copied()
         .map(|spec| {
-            let spell_idx = Some(start_spell + spec.zone_index);
+            let spell_idx = spell_indices.get(spec.zone_index).copied();
             let spell = spell_idx.and_then(|i| snap.attuned_spells.get(i));
             let is_hovered = hovered_zone == Some(spec.zone_index);
             let is_casting = snap
@@ -1188,12 +1202,18 @@ fn draw_trackpad_overlay(
     }
     .and_then(|i| snap.attuned_spells.get(i));
 
-    let banner_spell = hovered_spell_info.or_else(|| {
-        prepared
-            .iter()
-            .find(|z| z.is_selected_in_game)
-            .and_then(|z| z.spell)
-    });
+    let banner_spell = hovered_spell_info
+        .or_else(|| {
+            prepared
+                .iter()
+                .find(|z| z.is_selected_in_game)
+                .and_then(|z| z.spell)
+        })
+        .or_else(|| {
+            snap.attuned_spells.first().filter(|s| {
+                cfg.lock_slot1_default_spell && s.raw_slot_index as i32 == snap.active_raw_slot
+            })
+        });
 
     let hand_hint: String = if !cfg.trigger_mode.casts_from_touchpad() {
         "HOVER SELECT".to_string()
