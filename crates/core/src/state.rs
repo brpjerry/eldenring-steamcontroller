@@ -26,8 +26,10 @@ pub const DEFAULT_FULL_CHARGE_HOLD_MS: u32 = 1800;
 pub const MIN_STAGE2_PRESSURE_GAP: f32 = 0.05;
 
 /// Post-cast grace window (ms) before restoring `selected_slot` to Slot 1 when
-/// `lock_slot1_default_spell` is enabled, protecting roll/recovery-buffered casts.
-pub const SLOT1_RESTORE_GRACE_MS: f32 = 180.0;
+/// `lock_slot1_default_spell` is enabled. Set to 500 ms to cover Elden Ring's ~350–450 ms
+/// roll/recovery input-buffer window; pressing a physical shoulder cast button off-pad still
+/// restores Slot 1 immediately on the same frame.
+pub const SLOT1_RESTORE_GRACE_MS: f32 = 500.0;
 
 /// Release hysteresis on the Stage 2 pressure threshold to avoid bouncing right at the edge.
 const STAGE2_PRESSURE_HYSTERESIS: f32 = 0.03;
@@ -2145,9 +2147,11 @@ mod tests {
             }),
             None
         );
-        // 100ms elapsed (< 180ms grace): still yields so buffered casts finish on the touchpad spell.
-        assert_eq!(lock.step(base_click), None);
-        // 200ms elapsed (>= 180ms grace): restores Slot 1.
+        // 400ms elapsed (< 500ms grace): still yields so buffered casts finish on the touchpad spell.
+        for _ in 0..4 {
+            assert_eq!(lock.step(base_click), None);
+        }
+        // 500ms elapsed (>= 500ms grace): restores Slot 1.
         assert_eq!(lock.step(base_click), Some(0));
 
         // Pressing a physical cast button during post-cast grace in Click mode immediately restores Slot 1.
@@ -2206,12 +2210,14 @@ mod tests {
             }),
             None
         );
-        // R1 released: 100ms elapsed -> still in 180ms buffer grace.
-        assert_eq!(hover_lock.step(base_hover), None);
-        // 200ms elapsed -> reverts cleanly to Slot 1.
+        // R1 released: 400ms elapsed -> still in 500ms buffer grace.
+        for _ in 0..4 {
+            assert_eq!(hover_lock.step(base_hover), None);
+        }
+        // 500ms elapsed -> reverts cleanly to Slot 1.
         assert_eq!(hover_lock.step(base_hover), Some(0));
 
-        // 3) Releasing R1 after lifting, then pressing a FRESH R1 during the 180ms grace window
+        // 3) Releasing R1 after lifting, then pressing a FRESH R1 during the 500ms grace window
         //    with no thumb on the pad immediately restores Slot 1 instead of recasting Slot 3.
         assert_eq!(
             hover_lock.step(Slot1LockInput {
@@ -2221,7 +2227,7 @@ mod tests {
             }),
             Some(2)
         );
-        // Lift thumb and release R1 -> inside 180ms grace (keeps Slot 3 for roll-buffered tap).
+        // Lift thumb and release R1 -> inside 500ms grace (keeps Slot 3 for roll-buffered tap).
         assert_eq!(hover_lock.step(base_hover), None);
         // Fresh R1 press off-pad before grace expires -> immediately restores Slot 1.
         assert_eq!(
@@ -2241,7 +2247,7 @@ mod tests {
             Some(0)
         );
 
-        // 4) Switching to a fresh hovered spell during grace clears the old grace so peeking +
+        // 5) Switching to a fresh hovered spell during grace clears the old grace so peeking +
         //    lifting on the new spell reverts immediately.
         assert_eq!(
             hover_lock.step(Slot1LockInput {
@@ -2261,7 +2267,16 @@ mod tests {
         );
         assert_eq!(hover_lock.step(base_hover), Some(0));
 
-        // 5) With lock disabled, passes through HoverOnly edge transitions unchanged.
+        // 6) Toggling lock off mid-grace clears stale grace and passes HoverOnly edge transitions
+        //    through; toggling lock back on immediately pins Slot 1 when idle.
+        assert_eq!(
+            hover_lock.step(Slot1LockInput {
+                hovered_spell: Some(2),
+                physical_cast_held: true,
+                ..base_hover
+            }),
+            Some(2)
+        );
         assert_eq!(
             hover_lock.step(Slot1LockInput {
                 lock_enabled: false,
@@ -2278,5 +2293,6 @@ mod tests {
             }),
             None
         );
+        assert_eq!(hover_lock.step(base_hover), Some(0));
     }
 }

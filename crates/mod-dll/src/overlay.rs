@@ -1210,9 +1210,9 @@ fn draw_trackpad_overlay(
                 .and_then(|z| z.spell)
         })
         .or_else(|| {
-            snap.attuned_spells
-                .iter()
-                .find(|s| s.raw_slot_index as i32 == snap.active_raw_slot)
+            snap.attuned_spells.first().filter(|s| {
+                cfg.lock_slot1_default_spell && s.raw_slot_index as i32 == snap.active_raw_slot
+            })
         });
 
     let hand_hint: String = if !cfg.trigger_mode.casts_from_touchpad() {
