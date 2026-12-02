@@ -14,8 +14,8 @@ use eldenring::cs::{
 };
 use eldenring::fd4::{FD4PadManager, FD4TaskData, InputType};
 use er_sc_core::{
-    CastAction, CastButton, CastStateMachine, CatalystCapabilities, PadSide, TouchpadState,
-    WeaponStance, compact_attuned_spells, resolve_cast_button, select_frame_haptic,
+    CastAction, CastButton, CastStateMachine, CatalystCapabilities, FrameHapticInput, PadSide,
+    TouchpadState, WeaponStance, compact_attuned_spells, resolve_cast_button, select_frame_haptic,
 };
 use fromsoftware_shared::{FromStatic, SharedTaskImpExt};
 use tracing::{debug, info};
@@ -449,16 +449,16 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         }
     }
 
-    if let Some((pad, event)) = select_frame_haptic(
-        sm_intent,
-        sm_cast_succeeded,
-        sm_cast_blocked,
-        cfg.split_order.primary_pad(),
-        local.sm.left.zone_crossed,
-        local.sm.right.zone_crossed,
-        cfg.haptics_enabled,
-        cfg.haptic_hover_ticks,
-    ) {
+    if let Some((pad, event)) = select_frame_haptic(FrameHapticInput {
+        intent: sm_intent,
+        cast_succeeded: sm_cast_succeeded,
+        cast_blocked: sm_cast_blocked,
+        primary_pad: Some(cfg.split_order.primary_pad()),
+        left_zone_crossed: local.sm.left.zone_crossed,
+        right_zone_crossed: local.sm.right.zone_crossed,
+        haptics_enabled: cfg.haptics_enabled,
+        hover_ticks_enabled: cfg.haptic_hover_ticks,
+    }) {
         shared.send_haptic(pad, event, cfg.haptic_strength);
     }
 

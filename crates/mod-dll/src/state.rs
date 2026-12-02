@@ -31,9 +31,11 @@ pub struct HapticRequest {
 
 #[derive(Debug, Clone, Copy)]
 pub enum HapticMessage {
-    /// Proactively open/verify write capability on the active Triton target without vibrating.
+    /// Proactively open a write handle on the active Triton target without vibrating.
     ProbeTarget,
-    /// Controller disconnected; close any cached write handle.
+    /// Close any open write handle because the user disabled haptics (keeps active target).
+    CloseHandle,
+    /// Controller disconnected; close any cached write handle and reset failure caches.
     Disconnect,
     /// Emit a discrete haptic cue on the active controller.
     Trigger(HapticRequest),
@@ -188,9 +190,19 @@ impl SharedState {
         }));
     }
 
-    /// Asks the haptic writer thread to verify write access on the newly active controller target.
+    /// Asks the haptic writer thread to open a write handle on the newly active controller
+    /// target when aligned haptics are enabled (stays read-only when disabled).
     pub fn probe_haptics(&self) {
-        let _ = self.haptic_tx.try_send(HapticMessage::ProbeTarget);
+        if self.config.lock().is_ok_and(|c| c.haptics_enabled) {
+            let _ = self.haptic_tx.try_send(HapticMessage::ProbeTarget);
+        } else {
+            let _ = self.haptic_tx.try_send(HapticMessage::CloseHandle);
+        }
+    }
+
+    /// Closes any cached HID write handle when the user disables aligned haptics.
+    pub fn disable_haptics_handle(&self) {
+        let _ = self.haptic_tx.try_send(HapticMessage::CloseHandle);
     }
 
     /// Notifies the haptic writer thread to close any cached handle after controller disconnect.

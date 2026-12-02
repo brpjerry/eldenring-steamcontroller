@@ -181,6 +181,7 @@ fn spawn_device_reader(
                     hid.state.connected = false;
                     hid.state.left = PadSample::default();
                     hid.state.right = PadSample::default();
+                    // Also clear any stale target left behind by another path once no readers remain.
                     if hid.active_target.take().is_some() {
                         cleared_target = true;
                     }
@@ -297,7 +298,7 @@ fn run_device_read_loop(dev: &DiscoveredHidDevice, shared: &SharedState) -> Resu
                     hid.state.right = right;
                     hid.state.left_grip_touched = left_grip_touched;
                     hid.state.right_grip_touched = right_grip_touched;
-                    if hid.active_target.as_ref().is_none_or(|t| t.path != dev.path) {
+                    if hid.active_target.is_none() {
                         hid.active_target = Some(dev.to_haptic_target());
                         probe_haptics = true;
                     }
@@ -306,7 +307,7 @@ fn run_device_read_loop(dev: &DiscoveredHidDevice, shared: &SharedState) -> Resu
                     debug!(path = %dev.path, connected, "Wireless link event");
                     if connected {
                         hid.state.connected = true;
-                        if hid.active_target.as_ref().is_none_or(|t| t.path != dev.path) {
+                        if hid.active_target.is_none() {
                             hid.active_target = Some(dev.to_haptic_target());
                             probe_haptics = true;
                         }
@@ -578,6 +579,7 @@ fn spawn_haptic_worker(shared: Arc<SharedState>) {
             let mut cached: Option<(ActiveHapticTarget, HANDLE)> = None;
             let mut open_denied_paths: HashSet<String> = HashSet::new();
             let mut write_retry_after: HashMap<String, Instant> = HashMap::new();
+            let mut write_verified = false;
 
             while let Ok(msg) = rx.recv() {
                 match msg {
@@ -585,17 +587,35 @@ fn spawn_haptic_worker(shared: Arc<SharedState>) {
                         close_cached_handle(&mut cached);
                         open_denied_paths.clear();
                         write_retry_after.clear();
+                        write_verified = false;
                         set_haptics_status(&shared, false, "Idle (waiting for controller)");
                     }
+                    HapticMessage::CloseHandle => {
+                        close_cached_handle(&mut cached);
+                        open_denied_paths.clear();
+                        write_retry_after.clear();
+                        write_verified = false;
+                        set_haptics_status(&shared, false, "Disabled (read-only)");
+                    }
                     HapticMessage::ProbeTarget => {
+                        if !shared.config.lock().is_ok_and(|c| c.haptics_enabled) {
+                            close_cached_handle(&mut cached);
+                            write_verified = false;
+                            set_haptics_status(&shared, false, "Disabled (read-only)");
+                            continue;
+                        }
                         let _ = ensure_haptic_handle(
                             &shared,
                             &mut cached,
                             &mut open_denied_paths,
                             &mut write_retry_after,
+                            &mut write_verified,
                         );
                     }
                     HapticMessage::Trigger(req) => {
+                        if !shared.config.lock().is_ok_and(|c| c.haptics_enabled) {
+                            continue;
+                        }
                         if req.event == HapticEvent::HoverTick
                             && req.created_at.elapsed() > STALE_HOVER_TICK_MAX_AGE
                         {
@@ -606,6 +626,7 @@ fn spawn_haptic_worker(shared: Arc<SharedState>) {
                             &mut cached,
                             &mut open_denied_paths,
                             &mut write_retry_after,
+                            &mut write_verified,
                         ) else {
                             continue;
                         };
@@ -616,9 +637,13 @@ fn spawn_haptic_worker(shared: Arc<SharedState>) {
                                 "Triton haptic write failed; closing handle with retry backoff"
                             );
                             close_cached_handle(&mut cached);
+                            write_verified = false;
                             write_retry_after
                                 .insert(target.path, Instant::now() + HAPTIC_WRITE_RETRY_BACKOFF);
                             set_haptics_status(&shared, false, "Read-Only (write failed)");
+                        } else if !write_verified {
+                            write_verified = true;
+                            set_haptics_status(&shared, true, "Read-Write (Haptics OK)");
                         }
                     }
                 }
@@ -636,23 +661,27 @@ fn ensure_haptic_handle(
     cached: &mut Option<(ActiveHapticTarget, HANDLE)>,
     open_denied_paths: &mut HashSet<String>,
     write_retry_after: &mut HashMap<String, Instant>,
+    write_verified: &mut bool,
 ) -> Option<(ActiveHapticTarget, HANDLE)> {
     let Some(target) = shared.hid.lock().ok().and_then(|h| h.active_target.clone()) else {
         close_cached_handle(cached);
         open_denied_paths.clear();
         write_retry_after.clear();
+        *write_verified = false;
         set_haptics_status(shared, false, "Idle (waiting for controller)");
         return None;
     };
 
     if !is_triton_pid(target.product_id) {
         close_cached_handle(cached);
+        *write_verified = false;
         set_haptics_status(shared, false, "Read-Only (non-Triton controller)");
         return None;
     }
 
     if target.is_win32_hid && target.output_report_len == 0 {
         close_cached_handle(cached);
+        *write_verified = false;
         set_haptics_status(shared, false, "Read-Only (no output report)");
         return None;
     }
@@ -664,6 +693,7 @@ fn ensure_haptic_handle(
     }
 
     close_cached_handle(cached);
+    *write_verified = false;
     if open_denied_paths.contains(&target.path) {
         return None;
     }
@@ -695,7 +725,7 @@ fn ensure_haptic_handle(
                 "Opened Triton HID write handle for aligned haptics"
             );
             write_retry_after.remove(&target.path);
-            set_haptics_status(shared, true, "Read-Write (Haptics OK)");
+            set_haptics_status(shared, false, "Read-Write (untested)");
             *cached = Some((target.clone(), handle));
             Some((target, handle))
         }
