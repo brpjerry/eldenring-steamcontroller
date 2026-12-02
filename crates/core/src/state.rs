@@ -165,7 +165,14 @@ pub struct PadRuntimeState {
     prev_touched: bool,
     prev_clicked: bool,
     prev_armed_spell: Option<usize>,
-    touch_release_consumed: bool,
+    /// True once a Stage 2 hard press fired during the current touch contact in `TouchRelease`
+    /// mode; cleared only on lift (`!sample.touched`) so sliding across zones before lifting
+    /// never triggers a duplicate release cast.
+    touch_release_lift_consumed: bool,
+    /// True once a Stage 2 hard press fired in the current zone in `TouchRelease` mode;
+    /// cleared on lift or zone change so same-zone pressure wobble cannot re-trigger while a
+    /// deliberate hard press on another zone without lifting still works.
+    touch_release_stage2_zone_consumed: bool,
 }
 
 /// Inputs to [`select_frame_haptic`] for a single game tick.
@@ -599,8 +606,11 @@ impl CastStateMachine {
             .filter(|&z| z < pad_spell_count)
             .map(|z| start_spell + z);
 
-        if !sample.touched || hovered_zone != prev_zone {
-            state.touch_release_consumed = false;
+        if !sample.touched {
+            state.touch_release_lift_consumed = false;
+            state.touch_release_stage2_zone_consumed = false;
+        } else if hovered_zone != prev_zone {
+            state.touch_release_stage2_zone_consumed = false;
         }
 
         state.sample = sample;
@@ -611,7 +621,7 @@ impl CastStateMachine {
         state.zone_crossed = casting_enabled && sample.touched && hovered_zone != prev_zone;
         state.prev_touched = sample.touched;
         state.prev_clicked = effective_clicked;
-        state.prev_armed_spell = if casting_enabled && !state.touch_release_consumed {
+        state.prev_armed_spell = if casting_enabled && !state.touch_release_lift_consumed {
             hovered_spell_index
         } else {
             None
@@ -624,6 +634,9 @@ impl CastStateMachine {
                 stage2_spell: None,
             };
         }
+
+        let stage2_blocked_in_zone = cfg.trigger_mode == TriggerMode::TouchRelease
+            && state.touch_release_stage2_zone_consumed;
 
         let trigger = match cfg.trigger_mode {
             TriggerMode::Click => {
@@ -640,10 +653,11 @@ impl CastStateMachine {
             }
             TriggerMode::TouchRelease => {
                 if stage2_rising
-                    && !state.touch_release_consumed
+                    && !stage2_blocked_in_zone
                     && let Some(idx) = hovered_spell_index
                 {
-                    state.touch_release_consumed = true;
+                    state.touch_release_lift_consumed = true;
+                    state.touch_release_stage2_zone_consumed = true;
                     state.prev_armed_spell = None;
                     Some(PendingCast {
                         source_pad: side,
@@ -675,7 +689,7 @@ impl CastStateMachine {
 
         PadUpdate {
             trigger,
-            stage2_rising,
+            stage2_rising: stage2_rising && !stage2_blocked_in_zone,
             stage2_spell: hovered_spell_index,
         }
     }
@@ -1485,6 +1499,115 @@ mod tests {
             sm.step_with_timing(&state_right_p(false, false, 0.0, 0.0, 0.0), &cfg, 4, true, 16.67, |_| true),
             CastAction::Inject(i) if i.spell_index == 0 && !i.is_new_press && i.is_charge_locked
         ));
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn touch_release_zone_slide_after_hard_press_does_not_fire_second_cast_on_lift() {
+        let cfg = StateConfig {
+            trigger_mode: TriggerMode::TouchRelease,
+            hard_press_charge_enabled: true,
+            charge_pressure_threshold: 0.85,
+            full_charge_hold_ms: 1000,
+            min_cast_pulse_frames: 2,
+            ..Default::default()
+        };
+
+        let collect_new_presses = |frames: &[TouchpadState]| -> Vec<usize> {
+            let mut sm = CastStateMachine::new();
+            let mut fired = Vec::new();
+            for frame in frames {
+                if let CastAction::Inject(i) =
+                    sm.step_with_timing(frame, &cfg, 4, true, 16.67, |_| true)
+                    && i.is_new_press
+                {
+                    fired.push(i.spell_index);
+                }
+            }
+            // Extra idle frame to catch any requeued cast after a 1-frame release gap.
+            if let CastAction::Inject(i) = sm.step_with_timing(
+                &state_right_p(false, false, 0.0, 0.0, 0.0),
+                &cfg,
+                4,
+                true,
+                16.67,
+                |_| true,
+            ) && i.is_new_press
+            {
+                fired.push(i.spell_index);
+            }
+            fired
+        };
+
+        // Path 1: hard-press A (North = 0) -> slide to B (East = 1) -> lift => only [0].
+        assert_eq!(
+            collect_new_presses(&[
+                state_right_p(true, false, 0.0, -0.8, 0.95),
+                state_right_p(true, false, 0.8, 0.0, 0.40),
+                state_right_p(false, false, 0.0, 0.0, 0.0),
+            ]),
+            vec![0]
+        );
+
+        // Path 2: hard-press A -> slide to B -> back to A -> lift => only [0], and A's latched
+        // full charge stays active across the lift.
+        let mut sm = CastStateMachine::new();
+        assert!(matches!(
+            sm.step_with_timing(&state_right_p(true, false, 0.0, -0.8, 0.95), &cfg, 4, true, 16.67, |_| true),
+            CastAction::Inject(i) if i.spell_index == 0 && i.is_new_press && i.is_charge_locked
+        ));
+        assert!(matches!(
+            sm.step_with_timing(&state_right_p(true, false, 0.8, 0.0, 0.40), &cfg, 4, true, 16.67, |_| true),
+            CastAction::Inject(i) if i.spell_index == 0 && !i.is_new_press && i.is_charge_locked
+        ));
+        assert!(matches!(
+            sm.step_with_timing(&state_right_p(true, false, 0.0, -0.8, 0.40), &cfg, 4, true, 16.67, |_| true),
+            CastAction::Inject(i) if i.spell_index == 0 && !i.is_new_press && i.is_charge_locked
+        ));
+        assert!(matches!(
+            sm.step_with_timing(&state_right_p(false, false, 0.0, 0.0, 0.0), &cfg, 4, true, 16.67, |_| true),
+            CastAction::Inject(i) if i.spell_index == 0 && !i.is_new_press && i.is_charge_locked
+        ));
+
+        // Path 3: deliberate second hard press on another zone without lifting still works:
+        // hard-press A -> slide to B -> ease off -> hard-press B -> lift => [0, 1] (no 3rd cast).
+        assert_eq!(
+            collect_new_presses(&[
+                state_right_p(true, false, 0.0, -0.8, 0.95),
+                state_right_p(true, false, 0.8, 0.0, 0.95),
+                state_right_p(true, false, 0.8, 0.0, 0.30),
+                state_right_p(true, false, 0.8, 0.0, 0.95),
+                state_right_p(true, false, 0.8, 0.0, 0.30),
+                state_right_p(false, false, 0.0, 0.0, 0.0),
+            ]),
+            vec![0, 1]
+        );
+
+        // Path 4: non-chargeable spell in TouchRelease — after the short pulse finishes,
+        // same-zone pressure wobble must not bypass stage2_zone_consumed via fallback path.
+        let mut sm_nc = CastStateMachine::new();
+        assert!(matches!(
+            sm_nc.step_with_timing(&state_right_p(true, false, 0.0, -0.8, 0.95), &cfg, 4, true, 16.67, |_| false),
+            CastAction::Inject(i) if i.spell_index == 0 && i.is_new_press && !i.is_charge_locked
+        ));
+        assert!(matches!(
+            sm_nc.step_with_timing(&state_right_p(true, false, 0.0, -0.8, 0.30), &cfg, 4, true, 16.67, |_| false),
+            CastAction::Inject(i) if i.spell_index == 0 && !i.is_new_press
+        ));
+        assert_eq!(
+            sm_nc.step_with_timing(&state_right_p(true, false, 0.0, -0.8, 0.30), &cfg, 4, true, 16.67, |_| false),
+            CastAction::None
+        );
+        // Same-zone re-squeeze after pulse ended must remain silent.
+        assert_eq!(
+            sm_nc.step_with_timing(&state_right_p(true, false, 0.0, -0.8, 0.95), &cfg, 4, true, 16.67, |_| false),
+            CastAction::None
+        );
+        // And lifting after staying or sliding must also remain silent.
+        assert_eq!(
+            sm_nc.step_with_timing(&state_right_p(false, false, 0.0, 0.0, 0.0), &cfg, 4, true, 16.67, |_| false),
+            CastAction::None
+        );
     }
 
     // Bugs caught: 0, False positives: 0
