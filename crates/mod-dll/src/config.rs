@@ -31,7 +31,7 @@ pub struct ModConfig {
     pub lock_slot1_default_spell: bool,
     /// When true, replace pure catalyst (Staff/Seal) Heavy Attack (`R2`) with casting & charging
     /// Slot 2 and hide Slot 2 from the wheel. Normal melee weapons and weapon catalysts are untouched.
-    pub staff_heavy_casts_slot2: bool,
+    pub catalyst_heavy_casts_slot2: bool,
     /// When true, rotate all spell sectors clockwise by `(360 / N) / 2` degrees (e.g. 4 spells
     /// align to NE/SE/SW/NW corner quadrants). Default: false.
     pub rotate_zones_half_step: bool,
@@ -75,7 +75,7 @@ impl Default for ModConfig {
             split_order: PadSplitOrder::RightFirst,
             trigger_mode: TriggerMode::Click,
             lock_slot1_default_spell: false,
-            staff_heavy_casts_slot2: false,
+            catalyst_heavy_casts_slot2: false,
             rotate_zones_half_step: false,
             center_deadzone: DEFAULT_CENTER_DEADZONE,
             hysteresis_deg: 6.0,
@@ -104,7 +104,7 @@ impl ModConfig {
             split_order: self.split_order,
             trigger_mode: self.trigger_mode,
             lock_slot1_default_spell: self.lock_slot1_default_spell,
-            staff_heavy_casts_slot2: self.staff_heavy_casts_slot2,
+            catalyst_heavy_casts_slot2: self.catalyst_heavy_casts_slot2,
             rotate_zones_half_step: self.rotate_zones_half_step,
             center_deadzone: self.center_deadzone,
             hysteresis_deg: self.hysteresis_deg,
@@ -234,7 +234,7 @@ mod tests {
         assert_eq!(cfg.split_order, PadSplitOrder::RightFirst);
         assert_eq!(cfg.trigger_mode, TriggerMode::Click);
         assert!(!cfg.lock_slot1_default_spell);
-        assert!(!cfg.staff_heavy_casts_slot2);
+        assert!(!cfg.catalyst_heavy_casts_slot2);
         assert!(!cfg.rotate_zones_half_step);
         assert!((cfg.center_deadzone - DEFAULT_CENTER_DEADZONE).abs() < 1e-6);
         assert!(!cfg.hard_press_charge_enabled);
@@ -249,7 +249,7 @@ mod tests {
         cfg.primary_pad_max_spells = 4;
         cfg.trigger_mode = TriggerMode::HoverOnly;
         cfg.lock_slot1_default_spell = true;
-        cfg.staff_heavy_casts_slot2 = true;
+        cfg.catalyst_heavy_casts_slot2 = true;
         cfg.rotate_zones_half_step = true;
         cfg.hard_press_charge_enabled = true;
         cfg.charge_pressure_threshold = 1.15;
@@ -266,8 +266,8 @@ mod tests {
         assert!(!parsed.trigger_mode.casts_from_touchpad());
         assert!(parsed.lock_slot1_default_spell);
         assert!(parsed.to_state_config().lock_slot1_default_spell);
-        assert!(parsed.staff_heavy_casts_slot2);
-        assert!(parsed.to_state_config().staff_heavy_casts_slot2);
+        assert!(parsed.catalyst_heavy_casts_slot2);
+        assert!(parsed.to_state_config().catalyst_heavy_casts_slot2);
         assert!(parsed.rotate_zones_half_step);
         assert!(parsed.to_state_config().rotate_zones_half_step);
         assert!(parsed.hard_press_charge_enabled);

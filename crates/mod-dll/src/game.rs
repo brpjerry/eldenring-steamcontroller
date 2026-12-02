@@ -467,7 +467,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         .map(|s| s.raw_slot_index as i32)
         .unwrap_or(-1);
     let heavy_action = local.heavy_slot2.step(HeavySlot2Input {
-        enabled: cfg.staff_heavy_casts_slot2,
+        enabled: cfg.catalyst_heavy_casts_slot2,
         allow_update: allow_polling && !settings_open,
         attuned_spell_count: attuned_spells.len(),
         eligible: heavy_slot2_button.is_some(),
