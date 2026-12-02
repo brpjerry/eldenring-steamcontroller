@@ -12,8 +12,9 @@ Everything runs inside a single Windows DLL (`er_steamcontroller.dll`):
     - On **native Windows**, enumerates Valve vendor HID interfaces (`VID 0x28DE`, `UsagePage >= 0xFF00`) via `SetupAPI` + `HidD` and opens them strictly read-only (`GENERIC_READ`, `FILE_SHARE_READ | FILE_SHARE_WRITE`, `FILE_FLAG_OVERLAPPED`).
     - Under **Linux / Proton**, when Steam Input hides the physical controller from `winebus` via `SDL_GAMECONTROLLER_IGNORE_DEVICES` to prevent double inputs, automatically discovers Valve interfaces from `Z:\sys\class\hidraw\hidraw*\device\uevent` and opens `Z:\dev\hidrawN` strictly read-only via Win32 `CreateFileW` + overlapped `ReadFile`.
     - Never writes HID feature reports, so it runs passively alongside Steam Input with zero conflict and no extra environment variables.
-  - **Game Integration (`game.rs`):** Hooks `CSTaskGroupIndex::GameFlowStep` (immediately after `PadStep` and before `ChrIns_PreBehavior`) to read `EquipMagicData`, `SoloParamRepository` (`Magic` & `EquipParamWeapon`), `ChrAsm` weapon stance, and `FD4PadManager`. Selecting a spell writes `selected_slot` directly and injects the matching native virtual digital press (`R1` / `R2` / `L1` / `L2`) into `CSInGamePad`, supporting **hold-to-charge** on chargeable spells and normal animation input buffering.
-  - **In-Game DX12 Overlay (`overlay.rs`):** Renders a non-interactive rounded-square overlay shaped like the Steam Controller trackpad with 1:1 clipped spell regions, attuned spell names (Base Game + Shadow of the Erdtree), school color (blue = Sorcery, gold = Incantation), FP cost / insufficient-FP warning, and distortion-free thumb cursor tracking.
+  - **Game Integration (`game.rs`):** Hooks `CSTaskGroupIndex::GameFlowStep` (immediately after `PadStep` and before `ChrIns_PreBehavior`) to read `EquipMagicData`, `SoloParamRepository` (`Magic`, `EquipParamGoods`, & `EquipParamWeapon`), `ChrAsm` weapon stance, and `FD4PadManager`. Selecting a spell writes `selected_slot` directly and injects the matching native virtual digital press (`R1` / `R2` / `L1` / `L2`) into `CSInGamePad`, supporting **hold-to-charge** on chargeable spells and normal animation input buffering.
+  - **Native Spell Icon Pipeline (`bhd.rs`, `icons.rs`):** Loads Elden Ring's own spell icons at runtime from `Data0.bhd`/`Data0.bdt` (or loose/`me3`-redirected `menu/{low,hi}/00_solo.tpfbhd` and optional `<dll_dir>/icons/<icon_id>.{dds,png}` overrides) on a background worker thread, caching throttled DX12 ImGui textures with zero bundled game assets or keys.
+  - **In-Game DX12 Overlay (`overlay.rs`):** Renders a non-interactive rounded-square overlay shaped like the Steam Controller trackpad and styled to match Elden Ring's native HUD—seamless clipped regions, native spell icons (with dimmed low-FP states and active-slot indicator), serif typography scaled for 1080p–4K, Elden Ring vignette banners, and distortion-free thumb cursor tracking.
 
 ## Defaults
 
@@ -59,3 +60,11 @@ In-game:
 - Touch either touchpad to bring up the spell wheel overlay; click a slice to immediately cast that spell.
 - Press **`F9`** to open the live settings and diagnostics panel (change cast hand, trigger mode, primary-pad max spells, split order, deadzones, overlay position/scale, inspect live HID backend/reports, test-cast spells, and save `er-steamcontroller.toml` next to the DLL).
 - Logs are written to `er-steamcontroller.log` next to the DLL. Set `ER_STEAMCONTROLLER_LOG` (a `tracing` `EnvFilter` directive such as `er_steamcontroller=debug`) for more detail; the default is `info`.
+
+## License & Credits
+
+Copyright © 2026 brpjerry.
+
+This project is licensed under the **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)**—see [LICENSE](LICENSE)—with an explicit GPLv3 Section 7 linking exception for `fromsoftware-rs`—see [LICENSE-EXCEPTION](LICENSE-EXCEPTION).
+
+Third-party library licenses, upstream credits (`fromsoftware-rs`, `hudhook`, Dear ImGui, MinHook, Rust crate dependencies), and protocol/data references (`SoulsMods/Paramdex`, `SDL3`, `SoulsFormats`) are documented in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). No FromSoftware or Bandai Namco game assets, icons, or encryption keys are distributed in this repository.

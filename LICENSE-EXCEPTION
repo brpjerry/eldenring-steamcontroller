@@ -1,0 +1,37 @@
+Elden Ring Steam Controller Spell Casting Mod
+Copyright (C) 2026 brpjerry
+
+This program is free software: you can redistribute it and/or modify it
+under the terms of the GNU General Public License as published by the Free
+Software Foundation, either version 3 of the License, or (at your option)
+any later version.
+
+This program is distributed in the hope that it will be useful, but
+WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY
+or FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License
+for more details.
+
+You should have received a copy of the GNU General Public License along
+with this program in the file LICENSE. If not, see
+<https://www.gnu.org/licenses/>.
+
+------------------------------------------------------------------------------
+Additional Permission under GNU GPL version 3 section 7
+(fromsoftware-rs Linking Exception)
+------------------------------------------------------------------------------
+
+As a special exception, the copyright holders of this program give you
+permission to link, combine, and distribute this program (in source or
+compiled object/binary form, including `er_steamcontroller.dll`) with the
+`fromsoftware-rs` Rust crates (`eldenring`, `fromsoftware-shared`,
+`fromsoftware-shared-macros`, `fromsoftware-shared-stl`, and companion crates
+from https://github.com/vswarte/fromsoftware-rs or
+https://github.com/vswarte/eldenring-rs) licensed under the MIT NON-AI License
+or Apache NON-AI License Version 2.0, provided that you obey the GNU General
+Public License in all respects for all of the code used other than
+`fromsoftware-rs`, and retain the required copyright and license notices for
+`fromsoftware-rs` (included in THIRD_PARTY_NOTICES.md).
+
+If you modify this program, you may extend this exception to your version of
+the program, but you are not obligated to do so. If you do not wish to do so,
+delete this exception statement from your version.
