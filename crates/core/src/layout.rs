@@ -14,6 +14,10 @@ pub const DEFAULT_PRIMARY_PAD_MAX_SPELLS: usize = 8;
 /// of full pad side length (`0.0` = sharp square, `0.5` = circle).
 pub const DEFAULT_TRACKPAD_CORNER_RATIO: f32 = 0.18;
 
+/// Default normalized center deadzone radius (`0.0..=0.75`) so resting a thumb in the center
+/// of the trackpad feels comfortable without accidentally selecting or casting a spell.
+pub const DEFAULT_CENTER_DEADZONE: f32 = 0.35;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PadSide {
     Left,
@@ -396,7 +400,7 @@ pub fn wedge_anchor_from_samples(
 
     let center_rad = center_deg.to_radians();
     let outer_center = ray_rounded_square_distance(center_deg, corner_ratio);
-    let min_r = deadzone + (outer_center - deadzone) * 0.45;
+    let min_r = deadzone + (outer_center - deadzone) * 0.50;
 
     if net_area <= 1e-5 {
         return [center_rad.sin() * min_r, -center_rad.cos() * min_r];
@@ -797,23 +801,24 @@ mod tests {
     // Bugs caught: 0, False positives: 0
     #[test]
     fn zone_anchors_stay_strictly_inside_their_own_hit_tested_zone() {
-        let deadzone = 0.24;
         let ratio = DEFAULT_TRACKPAD_CORNER_RATIO;
-        for n in 1..=12 {
-            let zones = dynamic_zones(n);
-            for spec in &zones {
-                let anchor = zone_anchor_normalized(spec.geometry, deadzone, ratio);
-                let resolved = resolve_zone(n, touch(anchor[0], anchor[1]), deadzone, 0.0, None);
-                assert_eq!(
-                    resolved,
-                    Some(spec.zone_index),
-                    "n={n} zone={} anchor={anchor:?} resolved to {resolved:?}",
-                    spec.zone_index
-                );
-                // Anchor must also lie strictly inside the rounded square boundary.
-                let clamped = clamp_to_rounded_square(anchor[0], anchor[1], ratio);
-                assert!((clamped[0] - anchor[0]).abs() < 1e-4);
-                assert!((clamped[1] - anchor[1]).abs() < 1e-4);
+        for deadzone in [0.24_f32, DEFAULT_CENTER_DEADZONE, 0.50, 0.65] {
+            for n in 1..=12 {
+                let zones = dynamic_zones(n);
+                for spec in &zones {
+                    let anchor = zone_anchor_normalized(spec.geometry, deadzone, ratio);
+                    let resolved = resolve_zone(n, touch(anchor[0], anchor[1]), deadzone, 0.0, None);
+                    assert_eq!(
+                        resolved,
+                        Some(spec.zone_index),
+                        "deadzone={deadzone} n={n} zone={} anchor={anchor:?} resolved to {resolved:?}",
+                        spec.zone_index
+                    );
+                    // Anchor must also lie strictly inside the rounded square boundary.
+                    let clamped = clamp_to_rounded_square(anchor[0], anchor[1], ratio);
+                    assert!((clamped[0] - anchor[0]).abs() < 1e-4);
+                    assert!((clamped[1] - anchor[1]).abs() < 1e-4);
+                }
             }
         }
         // Extreme deadzone on n = 2 still keeps both anchors outside the deadzone.

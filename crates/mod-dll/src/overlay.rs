@@ -403,11 +403,17 @@ impl SpellWheelOverlay {
                 if ui.checkbox("Enable Overflow Pad", &mut cfg.secondary_pad_enabled) {
                     *dirty = true;
                 }
+                if ui.checkbox(
+                    "Switch Default Spell on Hover",
+                    &mut cfg.switch_spell_on_hover,
+                ) {
+                    *dirty = true;
+                }
 
                 ui.separator();
                 ui.text("Touchpad Tuning");
                 if ui
-                    .slider_config("Center Deadzone", 0.0, 0.55)
+                    .slider_config("Center Deadzone", 0.0, 0.65)
                     .display_format("%.2f")
                     .build(&mut cfg.center_deadzone)
                 {
@@ -1002,6 +1008,7 @@ fn draw_trackpad_overlay(
             z.anchor,
             [pad_min[1], pad_max[1]],
             half,
+            inner_r,
             scale,
             zones.len(),
             z.spell,
@@ -1212,6 +1219,7 @@ fn draw_spell_content(
     anchor: [f32; 2],
     pad_y_bounds: [f32; 2],
     half: f32,
+    inner_r: f32,
     scale: f32,
     zone_count: usize,
     spell: Option<&AttunedSpellInfo>,
@@ -1240,10 +1248,20 @@ fn draw_spell_content(
         } else {
             1.0
         };
-        let icon_side = (half * base_ratio * hover_boost).clamp(24.0 * scale, 240.0 * scale);
         let has_caption = cfg.overlay.show_fp_cost || cfg.overlay.show_slot_badges;
-        let half_icon = icon_side * 0.5;
         let caption_clearance = if has_caption { 21.0 * scale } else { 0.0 };
+        let mut base_side = half * base_ratio;
+        let mut max_boosted_side = 240.0 * scale;
+        if zone_count >= 2 && inner_r > 0.0 {
+            let cardinal_band = (half - inner_r - 10.0 * scale).max(16.0 * scale);
+            let band_cap = (cardinal_band - caption_clearance - 4.0 * scale).max(20.0 * scale);
+            base_side = base_side.min(band_cap);
+            max_boosted_side = (cardinal_band - caption_clearance - 1.5 * scale)
+                .max(20.0 * scale)
+                .min(max_boosted_side);
+        }
+        let icon_side = (base_side * hover_boost).clamp(20.0 * scale, max_boosted_side);
+        let half_icon = icon_side * 0.5;
         let y_shift = if has_caption { -9.0 * scale } else { 0.0 };
         let min_cy = pad_y_bounds[0] + 10.0 * scale + half_icon;
         let max_cy = pad_y_bounds[1] - 10.0 * scale - half_icon - caption_clearance;
