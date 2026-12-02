@@ -329,6 +329,19 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
                 }
             }
         }
+    } else if effective_cast.is_none()
+        && let Some(compact_idx) = local.sm.hover_select_spell()
+        && let Some(spell) = attuned_spells.get(compact_idx)
+    {
+        let raw_slot = spell.raw_slot_index as i32;
+        if equip_magic.selected_slot != raw_slot {
+            equip_magic.selected_slot = raw_slot;
+            debug!(
+                spell = %spell.name,
+                raw_slot = spell.raw_slot_index,
+                "Switched default spell on hover"
+            );
+        }
     }
 
     let active_raw_slot = equip_magic.selected_slot;

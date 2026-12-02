@@ -4,8 +4,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use er_sc_core::{
-    CastHand, DEFAULT_PRIMARY_PAD_MAX_SPELLS, DEFAULT_TRACKPAD_CORNER_RATIO,
-    MAX_PRIMARY_PAD_SPELLS, PadSplitOrder, StateConfig, TriggerMode,
+    CastHand, DEFAULT_CENTER_DEADZONE, DEFAULT_PRIMARY_PAD_MAX_SPELLS,
+    DEFAULT_TRACKPAD_CORNER_RATIO, MAX_PRIMARY_PAD_SPELLS, PadSplitOrder, StateConfig, TriggerMode,
 };
 use serde::{Deserialize, Serialize};
 
@@ -24,7 +24,7 @@ pub struct ModConfig {
     pub split_order: PadSplitOrder,
     /// How touchpad contact triggers casting (default: Click to cast, hold click to charge).
     pub trigger_mode: TriggerMode,
-    /// Normalized center deadzone radius (0.05..0.75).
+    /// Normalized center deadzone radius (`0.0..=0.75`, F9 slider `0.0..=0.65`).
     pub center_deadzone: f32,
     /// Angular hysteresis in degrees to prevent boundary flicker near diagonals.
     pub hysteresis_deg: f32,
@@ -32,6 +32,8 @@ pub struct ModConfig {
     pub pressure_click_threshold: f32,
     /// Minimum number of game ticks to hold the injected cast button on a tap.
     pub min_cast_pulse_frames: u8,
+    /// When true, hovering over a spell zone switches Elden Ring's equipped active spell.
+    pub switch_spell_on_hover: bool,
     /// Virtual-key code to toggle the in-game settings panel (default: 0x78 = F9).
     pub settings_toggle_vk: i32,
     /// Overlay appearance and placement settings.
@@ -49,10 +51,11 @@ impl Default for ModConfig {
             secondary_pad_enabled: true,
             split_order: PadSplitOrder::RightFirst,
             trigger_mode: TriggerMode::Click,
-            center_deadzone: 0.24,
+            center_deadzone: DEFAULT_CENTER_DEADZONE,
             hysteresis_deg: 6.0,
             pressure_click_threshold: 0.0,
             min_cast_pulse_frames: 4,
+            switch_spell_on_hover: false,
             settings_toggle_vk: 0x78, // VK_F9
             overlay: OverlayConfig::default(),
             custom_spell_names: Arc::default(),
@@ -73,6 +76,7 @@ impl ModConfig {
             hysteresis_deg: self.hysteresis_deg,
             pressure_click_threshold: self.pressure_click_threshold,
             min_cast_pulse_frames: self.min_cast_pulse_frames,
+            switch_spell_on_hover: self.switch_spell_on_hover,
         }
     }
 
@@ -193,23 +197,30 @@ mod tests {
         assert_eq!(cfg.primary_pad_max_spells, DEFAULT_PRIMARY_PAD_MAX_SPELLS);
         assert_eq!(cfg.split_order, PadSplitOrder::RightFirst);
         assert_eq!(cfg.trigger_mode, TriggerMode::Click);
+        assert!((cfg.center_deadzone - DEFAULT_CENTER_DEADZONE).abs() < 1e-6);
+        assert!(!cfg.switch_spell_on_hover);
 
         cfg.primary_pad_max_spells = 4;
+        cfg.switch_spell_on_hover = true;
         Arc::make_mut(&mut cfg.custom_spell_names).insert(4000, "Custom Pebble".to_string());
         let serialized = toml::to_string_pretty(&cfg).expect("config should serialize");
         let parsed: ModConfig = toml::from_str(&serialized).expect("serialized config should parse");
         assert_eq!(parsed.cast_hand, CastHand::Auto);
         assert_eq!(parsed.primary_pad_max_spells, 4);
+        assert!(parsed.switch_spell_on_hover);
+        assert!(parsed.to_state_config().switch_spell_on_hover);
         assert_eq!(
             parsed.custom_spell_names.get(&4000).map(String::as_str),
             Some("Custom Pebble")
         );
 
-        // Legacy prototype config files containing removed layout keys still load cleanly.
-        let legacy_toml = "cast_hand = \"Auto\"\nright_pad_layout = \"Radial8\"\nleft_pad_layout = \"Radial4\"\n";
+        // Legacy prototype config files containing removed layout keys or older deadzone values still load cleanly.
+        let legacy_toml = "cast_hand = \"Auto\"\ncenter_deadzone = 0.24\nright_pad_layout = \"Radial8\"\nleft_pad_layout = \"Radial4\"\n";
         let legacy: ModConfig =
             toml::from_str(legacy_toml).expect("legacy config keys should be ignored cleanly");
         assert_eq!(legacy.primary_pad_max_spells, DEFAULT_PRIMARY_PAD_MAX_SPELLS);
+        assert!((legacy.center_deadzone - 0.24).abs() < 1e-6);
+        assert!(!legacy.switch_spell_on_hover);
 
         // Out-of-range primary_pad_max_spells clamps safely in StateConfig.
         let mut clamped = ModConfig {
