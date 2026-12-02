@@ -168,9 +168,23 @@ pub fn pad_spell_slice(
     }
 }
 
+/// Returns the clockwise angular offset in degrees applied to all sectors when
+/// `rotate_half_step` is enabled: `(360 / zone_count) / 2` (`180 / zone_count`) for
+/// `zone_count >= 2`, and `0.0` otherwise.
+///
+/// With 4 spells, this rotates `N/E/S/W` by `45 deg` into the four corner quadrants
+/// (`NE/SE/SW/NW`) with vertical and horizontal dividers.
+pub fn zone_rotation_offset_deg(zone_count: usize, rotate_half_step: bool) -> f32 {
+    if rotate_half_step && zone_count >= 2 {
+        180.0 / zone_count as f32
+    } else {
+        0.0
+    }
+}
+
 /// Returns the dynamic zone specifications partitioning a pad cleanly across `spell_count`
 /// assigned spells with no empty wasted slots.
-pub fn dynamic_zones(spell_count: usize) -> Vec<PadZoneSpec> {
+pub fn dynamic_zones(spell_count: usize, rotate_half_step: bool) -> Vec<PadZoneSpec> {
     match spell_count {
         0 => Vec::new(),
         1 => vec![PadZoneSpec {
@@ -180,12 +194,13 @@ pub fn dynamic_zones(spell_count: usize) -> Vec<PadZoneSpec> {
         }],
         n => {
             let step = 360.0 / n as f32;
+            let offset = zone_rotation_offset_deg(n, rotate_half_step);
             (0..n)
                 .map(|i| PadZoneSpec {
                     zone_index: i,
-                    short_dir: short_dir_label(n, i),
+                    short_dir: short_dir_label(n, i, rotate_half_step),
                     geometry: ZoneGeometry::Wedge {
-                        center_deg: i as f32 * step,
+                        center_deg: (i as f32 * step + offset).rem_euclid(360.0),
                         span_deg: step,
                     },
                 })
@@ -194,7 +209,24 @@ pub fn dynamic_zones(spell_count: usize) -> Vec<PadZoneSpec> {
     }
 }
 
-fn short_dir_label(total: usize, index: usize) -> &'static str {
+fn short_dir_label(total: usize, index: usize, rotate_half_step: bool) -> &'static str {
+    if rotate_half_step {
+        return match total {
+            2 => match index {
+                0 => "RIGHT",
+                1 => "LEFT",
+                _ => "",
+            },
+            4 => match index {
+                0 => "NE",
+                1 => "SE",
+                2 => "SW",
+                3 => "NW",
+                _ => "",
+            },
+            _ => "",
+        };
+    }
     match total {
         2 => match index {
             0 => "TOP",
@@ -221,13 +253,15 @@ fn short_dir_label(total: usize, index: usize) -> &'static str {
 /// - `zone_count == 0`: always returns `None` (pad inactive).
 /// - `zone_count == 1`: entire usable pad maps to `Some(0)`.
 /// - `zone_count >= 2`: partitions into `zone_count` equal angular sectors starting at North (`0 deg`)
-///   clockwise, respecting `center_deadzone` and `hysteresis_deg` (clamped to 35% of sector width).
+///   plus [`zone_rotation_offset_deg`] clockwise, respecting `center_deadzone` and `hysteresis_deg`
+///   (clamped to 35% of sector width).
 pub fn resolve_zone(
     zone_count: usize,
     sample: PadSample,
     center_deadzone: f32,
     hysteresis_deg: f32,
     previous_zone: Option<usize>,
+    rotate_half_step: bool,
 ) -> Option<usize> {
     if !sample.touched || zone_count == 0 {
         return None;
@@ -253,13 +287,14 @@ pub fn resolve_zone(
     }
 
     let step = 360.0 / zone_count as f32;
+    let offset = zone_rotation_offset_deg(zone_count, rotate_half_step);
     // Screen-space clockwise angle from North (0, -1).
     let angle_deg = sample.x.atan2(-sample.y).to_degrees().rem_euclid(360.0);
 
     if let Some(prev) = previous_zone
         && prev < zone_count
     {
-        let prev_center = prev as f32 * step;
+        let prev_center = (prev as f32 * step + offset).rem_euclid(360.0);
         let diff = shortest_angular_distance_deg(angle_deg, prev_center);
         let half_span = step * 0.5 + hysteresis_deg.clamp(0.0, step * 0.35);
         if diff <= half_span {
@@ -267,7 +302,8 @@ pub fn resolve_zone(
         }
     }
 
-    let wedge = (((angle_deg + step * 0.5) / step).floor() as usize) % zone_count;
+    let shifted = (angle_deg - offset + step * 0.5).rem_euclid(360.0);
+    let wedge = ((shifted / step).floor() as usize) % zone_count;
     Some(wedge)
 }
 
@@ -553,21 +589,24 @@ mod tests {
     // Bugs caught: 0, False positives: 0
     #[test]
     fn dynamic_split_zero_and_one_spell_cover_inactive_and_full_pad() {
-        assert!(dynamic_zones(0).is_empty());
-        assert_eq!(resolve_zone(0, touch(0.0, -0.8), 0.24, 6.0, None), None);
+        assert!(dynamic_zones(0, false).is_empty());
+        assert!(dynamic_zones(0, true).is_empty());
+        assert_eq!(resolve_zone(0, touch(0.0, -0.8), 0.24, 6.0, None, false), None);
 
-        let one = dynamic_zones(1);
-        assert_eq!(one.len(), 1);
-        assert_eq!(one[0].geometry, ZoneGeometry::FullPad);
-        // Full pad maps everywhere — including center — to spell 0.
-        assert_eq!(resolve_zone(1, touch(0.0, 0.0), 0.24, 6.0, None), Some(0));
-        assert_eq!(resolve_zone(1, touch(-0.9, 0.9), 0.24, 6.0, None), Some(0));
+        for rotate in [false, true] {
+            let one = dynamic_zones(1, rotate);
+            assert_eq!(one.len(), 1);
+            assert_eq!(one[0].geometry, ZoneGeometry::FullPad);
+            // Full pad maps everywhere — including center — to spell 0.
+            assert_eq!(resolve_zone(1, touch(0.0, 0.0), 0.24, 6.0, None, rotate), Some(0));
+            assert_eq!(resolve_zone(1, touch(-0.9, 0.9), 0.24, 6.0, None, rotate), Some(0));
+        }
     }
 
     // Bugs caught: 0, False positives: 0
     #[test]
     fn dynamic_split_two_spells_divides_pad_into_two_halves() {
-        let two = dynamic_zones(2);
+        let two = dynamic_zones(2, false);
         assert_eq!(two.len(), 2);
         assert_eq!(
             two[0].geometry,
@@ -585,47 +624,106 @@ mod tests {
         );
 
         // Top half (including upper-left and upper-right) -> zone 0; bottom half -> zone 1.
-        assert_eq!(resolve_zone(2, touch(0.0, -0.8), 0.2, 6.0, None), Some(0));
-        assert_eq!(resolve_zone(2, touch(0.8, -0.2), 0.2, 6.0, None), Some(0));
-        assert_eq!(resolve_zone(2, touch(-0.8, -0.2), 0.2, 6.0, None), Some(0));
-        assert_eq!(resolve_zone(2, touch(0.0, 0.8), 0.2, 6.0, None), Some(1));
-        assert_eq!(resolve_zone(2, touch(0.8, 0.2), 0.2, 6.0, None), Some(1));
-        assert_eq!(resolve_zone(2, touch(-0.8, 0.2), 0.2, 6.0, None), Some(1));
-        assert_eq!(resolve_zone(2, touch(0.0, 0.0), 0.2, 6.0, None), None);
+        assert_eq!(resolve_zone(2, touch(0.0, -0.8), 0.2, 6.0, None, false), Some(0));
+        assert_eq!(resolve_zone(2, touch(0.8, -0.2), 0.2, 6.0, None, false), Some(0));
+        assert_eq!(resolve_zone(2, touch(-0.8, -0.2), 0.2, 6.0, None, false), Some(0));
+        assert_eq!(resolve_zone(2, touch(0.0, 0.8), 0.2, 6.0, None, false), Some(1));
+        assert_eq!(resolve_zone(2, touch(0.8, 0.2), 0.2, 6.0, None, false), Some(1));
+        assert_eq!(resolve_zone(2, touch(-0.8, 0.2), 0.2, 6.0, None, false), Some(1));
+        assert_eq!(resolve_zone(2, touch(0.0, 0.0), 0.2, 6.0, None, false), None);
     }
 
     // Bugs caught: 0, False positives: 0
     #[test]
     fn dynamic_split_covers_3_4_5_and_8_equal_sectors() {
         // 3 spells: N (0 deg), SE (120 deg), SW (240 deg).
-        assert_eq!(resolve_zone(3, touch(0.0, -0.8), 0.2, 5.0, None), Some(0));
-        assert_eq!(resolve_zone(3, touch(0.7, 0.4), 0.2, 5.0, None), Some(1));
-        assert_eq!(resolve_zone(3, touch(-0.7, 0.4), 0.2, 5.0, None), Some(2));
+        assert_eq!(resolve_zone(3, touch(0.0, -0.8), 0.2, 5.0, None, false), Some(0));
+        assert_eq!(resolve_zone(3, touch(0.7, 0.4), 0.2, 5.0, None, false), Some(1));
+        assert_eq!(resolve_zone(3, touch(-0.7, 0.4), 0.2, 5.0, None, false), Some(2));
 
         // 4 spells: N, E, S, W.
-        assert_eq!(resolve_zone(4, touch(0.0, -0.8), 0.2, 5.0, None), Some(0));
-        assert_eq!(resolve_zone(4, touch(0.8, 0.0), 0.2, 5.0, None), Some(1));
-        assert_eq!(resolve_zone(4, touch(0.0, 0.8), 0.2, 5.0, None), Some(2));
-        assert_eq!(resolve_zone(4, touch(-0.8, 0.0), 0.2, 5.0, None), Some(3));
+        assert_eq!(resolve_zone(4, touch(0.0, -0.8), 0.2, 5.0, None, false), Some(0));
+        assert_eq!(resolve_zone(4, touch(0.8, 0.0), 0.2, 5.0, None, false), Some(1));
+        assert_eq!(resolve_zone(4, touch(0.0, 0.8), 0.2, 5.0, None, false), Some(2));
+        assert_eq!(resolve_zone(4, touch(-0.8, 0.0), 0.2, 5.0, None, false), Some(3));
 
         // 5 spells: 72-degree sectors centered at 0, 72, 144, 216, 288.
-        let five = dynamic_zones(5);
+        let five = dynamic_zones(5, false);
         assert_eq!(five.len(), 5);
         for (i, deg) in [0.0_f32, 72.0, 144.0, 216.0, 288.0].into_iter().enumerate() {
             let rad = deg.to_radians();
             let s = touch(rad.sin() * 0.8, -rad.cos() * 0.8);
-            assert_eq!(resolve_zone(5, s, 0.2, 5.0, None), Some(i));
+            assert_eq!(resolve_zone(5, s, 0.2, 5.0, None, false), Some(i));
         }
 
         // 8 spells: N, NE, E, SE, S, SW, W, NW.
-        assert_eq!(resolve_zone(8, touch(0.0, -0.8), 0.25, 5.0, None), Some(0));
-        assert_eq!(resolve_zone(8, touch(0.6, -0.6), 0.25, 5.0, None), Some(1));
-        assert_eq!(resolve_zone(8, touch(0.8, 0.0), 0.25, 5.0, None), Some(2));
-        assert_eq!(resolve_zone(8, touch(0.6, 0.6), 0.25, 5.0, None), Some(3));
-        assert_eq!(resolve_zone(8, touch(0.0, 0.8), 0.25, 5.0, None), Some(4));
-        assert_eq!(resolve_zone(8, touch(-0.6, 0.6), 0.25, 5.0, None), Some(5));
-        assert_eq!(resolve_zone(8, touch(-0.8, 0.0), 0.25, 5.0, None), Some(6));
-        assert_eq!(resolve_zone(8, touch(-0.6, -0.6), 0.25, 5.0, None), Some(7));
+        assert_eq!(resolve_zone(8, touch(0.0, -0.8), 0.25, 5.0, None, false), Some(0));
+        assert_eq!(resolve_zone(8, touch(0.6, -0.6), 0.25, 5.0, None, false), Some(1));
+        assert_eq!(resolve_zone(8, touch(0.8, 0.0), 0.25, 5.0, None, false), Some(2));
+        assert_eq!(resolve_zone(8, touch(0.6, 0.6), 0.25, 5.0, None, false), Some(3));
+        assert_eq!(resolve_zone(8, touch(0.0, 0.8), 0.25, 5.0, None, false), Some(4));
+        assert_eq!(resolve_zone(8, touch(-0.6, 0.6), 0.25, 5.0, None, false), Some(5));
+        assert_eq!(resolve_zone(8, touch(-0.8, 0.0), 0.25, 5.0, None, false), Some(6));
+        assert_eq!(resolve_zone(8, touch(-0.6, -0.6), 0.25, 5.0, None, false), Some(7));
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn half_sector_rotation_aligns_zones_labels_and_wraparound_hysteresis() {
+        assert_eq!(zone_rotation_offset_deg(0, true), 0.0);
+        assert_eq!(zone_rotation_offset_deg(1, true), 0.0);
+        assert_eq!(zone_rotation_offset_deg(2, true), 90.0);
+        assert_eq!(zone_rotation_offset_deg(3, true), 60.0);
+        assert_eq!(zone_rotation_offset_deg(4, true), 45.0);
+        assert_eq!(zone_rotation_offset_deg(8, true), 22.5);
+        assert_eq!(zone_rotation_offset_deg(4, false), 0.0);
+
+        // 2 spells rotated (+90 deg): Right half = zone 0, Left half = zone 1.
+        let two_rot = dynamic_zones(2, true);
+        assert_eq!(two_rot[0].short_dir, "RIGHT");
+        assert_eq!(two_rot[1].short_dir, "LEFT");
+        assert_eq!(resolve_zone(2, touch(0.8, 0.0), 0.2, 5.0, None, true), Some(0));
+        assert_eq!(resolve_zone(2, touch(0.2, -0.8), 0.2, 5.0, None, true), Some(0));
+        assert_eq!(resolve_zone(2, touch(-0.8, 0.0), 0.2, 5.0, None, true), Some(1));
+        assert_eq!(resolve_zone(2, touch(-0.2, 0.8), 0.2, 5.0, None, true), Some(1));
+
+        // 4 spells rotated (+45 deg): NE, SE, SW, NW corner quadrants with cardinal dividers.
+        let four_rot = dynamic_zones(4, true);
+        let dirs: Vec<&str> = four_rot.iter().map(|z| z.short_dir).collect();
+        assert_eq!(dirs, vec!["NE", "SE", "SW", "NW"]);
+        assert_eq!(resolve_zone(4, touch(0.6, -0.6), 0.2, 5.0, None, true), Some(0));
+        assert_eq!(resolve_zone(4, touch(0.6, 0.6), 0.2, 5.0, None, true), Some(1));
+        assert_eq!(resolve_zone(4, touch(-0.6, 0.6), 0.2, 5.0, None, true), Some(2));
+        assert_eq!(resolve_zone(4, touch(-0.6, -0.6), 0.2, 5.0, None, true), Some(3));
+
+        // Wrap-around across the 0/360 deg divider between NW (zone 3, center 315) and NE (zone 0, center 45).
+        let just_past_north = {
+            let rad = 3.0_f32.to_radians();
+            touch(rad.sin() * 0.8, -rad.cos() * 0.8)
+        };
+        let well_past_north = {
+            let rad = 8.0_f32.to_radians();
+            touch(rad.sin() * 0.8, -rad.cos() * 0.8)
+        };
+        assert_eq!(resolve_zone(4, just_past_north, 0.2, 6.0, Some(3), true), Some(3));
+        assert_eq!(resolve_zone(4, just_past_north, 0.2, 6.0, None, true), Some(0));
+        assert_eq!(resolve_zone(4, well_past_north, 0.2, 6.0, Some(3), true), Some(0));
+
+        // 3, 5, and 8 rotated sectors resolve accurately at every sector center.
+        for n in [3usize, 5, 8] {
+            let zones = dynamic_zones(n, true);
+            assert_eq!(zones.len(), n);
+            for spec in &zones {
+                if let ZoneGeometry::Wedge { center_deg, .. } = spec.geometry {
+                    let rad = center_deg.to_radians();
+                    let s = touch(rad.sin() * 0.8, -rad.cos() * 0.8);
+                    assert_eq!(
+                        resolve_zone(n, s, 0.2, 5.0, None, true),
+                        Some(spec.zone_index)
+                    );
+                }
+            }
+        }
     }
 
     // Bugs caught: 1, False positives: 0
@@ -634,23 +732,23 @@ mod tests {
         // 25 deg is 2.5 deg past the 22.5 deg boundary between zone 0 and zone 1 in an 8-way split.
         let angle_rad = 25.0_f32.to_radians();
         let sample = touch(angle_rad.sin() * 0.8, -angle_rad.cos() * 0.8);
-        assert_eq!(resolve_zone(8, sample, 0.25, 6.0, Some(0)), Some(0));
-        assert_eq!(resolve_zone(8, sample, 0.25, 6.0, None), Some(1));
+        assert_eq!(resolve_zone(8, sample, 0.25, 6.0, Some(0), false), Some(0));
+        assert_eq!(resolve_zone(8, sample, 0.25, 6.0, None, false), Some(1));
 
         // Stale previous_zone >= zone_count (after unequipping spells) does not stick or panic.
-        assert_eq!(resolve_zone(2, touch(0.0, 0.8), 0.2, 6.0, Some(5)), Some(1));
+        assert_eq!(resolve_zone(2, touch(0.0, 0.8), 0.2, 6.0, Some(5), false), Some(1));
 
         // Zero deadzone allows selecting right at the origin.
-        assert_eq!(resolve_zone(4, touch(0.0, 0.0), 0.0, 6.0, None), Some(0));
+        assert_eq!(resolve_zone(4, touch(0.0, 0.0), 0.0, 6.0, None, false), Some(0));
 
         // Radial deadzone hysteresis keeps an active zone stable against boundary jitter near 0.35,
         // while moving well inside (< 0.32) exits cleanly back to the deadzone.
         let dz = DEFAULT_CENTER_DEADZONE;
-        assert_eq!(resolve_zone(4, touch(0.0, -0.34), dz, 6.0, None), None);
-        assert_eq!(resolve_zone(4, touch(0.0, -0.34), dz, 6.0, Some(0)), Some(0));
-        assert_eq!(resolve_zone(4, touch(0.0, -0.31), dz, 6.0, Some(0)), None);
+        assert_eq!(resolve_zone(4, touch(0.0, -0.34), dz, 6.0, None, false), None);
+        assert_eq!(resolve_zone(4, touch(0.0, -0.34), dz, 6.0, Some(0), false), Some(0));
+        assert_eq!(resolve_zone(4, touch(0.0, -0.31), dz, 6.0, Some(0), false), None);
         // Tiny positive deadzone still cancels cleanly at the origin.
-        assert_eq!(resolve_zone(4, touch(0.0, 0.0), 0.02, 6.0, Some(0)), None);
+        assert_eq!(resolve_zone(4, touch(0.0, 0.0), 0.02, 6.0, Some(0), false), None);
     }
 
     // Bugs caught: 0, False positives: 0
@@ -812,10 +910,12 @@ mod tests {
         let clamped_angle = clamped[0].atan2(-clamped[1]).to_degrees();
         assert!((raw_angle - clamped_angle).abs() < 1e-4);
         for n in [5, 7, 9, 11] {
-            assert_eq!(
-                resolve_zone(n, touch(raw[0], raw[1]), 0.24, 0.0, None),
-                resolve_zone(n, touch(clamped[0], clamped[1]), 0.24, 0.0, None)
-            );
+            for rotate in [false, true] {
+                assert_eq!(
+                    resolve_zone(n, touch(raw[0], raw[1]), 0.24, 0.0, None, rotate),
+                    resolve_zone(n, touch(clamped[0], clamped[1]), 0.24, 0.0, None, rotate)
+                );
+            }
         }
     }
 
@@ -823,32 +923,35 @@ mod tests {
     #[test]
     fn zone_anchors_stay_strictly_inside_their_own_hit_tested_zone() {
         let ratio = DEFAULT_TRACKPAD_CORNER_RATIO;
-        for deadzone in [0.24_f32, DEFAULT_CENTER_DEADZONE, 0.50, 0.65] {
-            for n in 1..=12 {
-                let zones = dynamic_zones(n);
-                for spec in &zones {
-                    let anchor = zone_anchor_normalized(spec.geometry, deadzone, ratio);
-                    let resolved = resolve_zone(n, touch(anchor[0], anchor[1]), deadzone, 0.0, None);
-                    assert_eq!(
-                        resolved,
-                        Some(spec.zone_index),
-                        "deadzone={deadzone} n={n} zone={} anchor={anchor:?} resolved to {resolved:?}",
-                        spec.zone_index
-                    );
-                    // Anchor must also lie strictly inside the rounded square boundary.
-                    let clamped = clamp_to_rounded_square(anchor[0], anchor[1], ratio);
-                    assert!((clamped[0] - anchor[0]).abs() < 1e-4);
-                    assert!((clamped[1] - anchor[1]).abs() < 1e-4);
+        for rotate in [false, true] {
+            for deadzone in [0.24_f32, DEFAULT_CENTER_DEADZONE, 0.50, 0.65] {
+                for n in 1..=12 {
+                    let zones = dynamic_zones(n, rotate);
+                    for spec in &zones {
+                        let anchor = zone_anchor_normalized(spec.geometry, deadzone, ratio);
+                        let resolved =
+                            resolve_zone(n, touch(anchor[0], anchor[1]), deadzone, 0.0, None, rotate);
+                        assert_eq!(
+                            resolved,
+                            Some(spec.zone_index),
+                            "rotate={rotate} deadzone={deadzone} n={n} zone={} anchor={anchor:?} resolved to {resolved:?}",
+                            spec.zone_index
+                        );
+                        // Anchor must also lie strictly inside the rounded square boundary.
+                        let clamped = clamp_to_rounded_square(anchor[0], anchor[1], ratio);
+                        assert!((clamped[0] - anchor[0]).abs() < 1e-4);
+                        assert!((clamped[1] - anchor[1]).abs() < 1e-4);
+                    }
                 }
             }
-        }
-        // Extreme deadzone on n = 2 still keeps both anchors outside the deadzone.
-        for spec in dynamic_zones(2) {
-            let anchor = zone_anchor_normalized(spec.geometry, 0.70, ratio);
-            assert_eq!(
-                resolve_zone(2, touch(anchor[0], anchor[1]), 0.70, 0.0, None),
-                Some(spec.zone_index)
-            );
+            // Extreme deadzone on n = 2 still keeps both anchors outside the deadzone.
+            for spec in dynamic_zones(2, rotate) {
+                let anchor = zone_anchor_normalized(spec.geometry, 0.70, ratio);
+                assert_eq!(
+                    resolve_zone(2, touch(anchor[0], anchor[1]), 0.70, 0.0, None, rotate),
+                    Some(spec.zone_index)
+                );
+            }
         }
     }
 

@@ -415,6 +415,12 @@ impl SpellWheelOverlay {
                     *dirty = true;
                 }
                 if ui.checkbox(
+                    "Rotate Zones Half-Step (Corner Layout)",
+                    &mut cfg.rotate_zones_half_step,
+                ) {
+                    *dirty = true;
+                }
+                if ui.checkbox(
                     "Switch Default Spell on Hover",
                     &mut cfg.switch_spell_on_hover,
                 ) {
@@ -794,7 +800,7 @@ fn draw_pad_overlay(
         PadSide::Left => snap.left_hovered_zone,
         PadSide::Right => snap.right_hovered_zone,
     };
-    let zones = dynamic_zones(spell_count);
+    let zones = dynamic_zones(spell_count, cfg.rotate_zones_half_step);
 
     draw_trackpad_overlay(
         draw,

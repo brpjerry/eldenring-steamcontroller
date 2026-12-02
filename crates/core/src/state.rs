@@ -90,6 +90,9 @@ pub struct StateConfig {
     pub secondary_pad_enabled: bool,
     pub split_order: PadSplitOrder,
     pub trigger_mode: TriggerMode,
+    /// When true, rotate all spell sectors clockwise by `(360 / N) / 2` degrees (e.g. 4 spells
+    /// align to NE/SE/SW/NW corner quadrants).
+    pub rotate_zones_half_step: bool,
     pub center_deadzone: f32,
     pub hysteresis_deg: f32,
     /// Optional pressure threshold (0.0 = disabled, use hardware click bit only).
@@ -137,6 +140,7 @@ impl Default for StateConfig {
             secondary_pad_enabled: true,
             split_order: PadSplitOrder::RightFirst,
             trigger_mode: TriggerMode::Click,
+            rotate_zones_half_step: false,
             center_deadzone: DEFAULT_CENTER_DEADZONE,
             hysteresis_deg: 6.0,
             pressure_click_threshold: 0.0,
@@ -618,6 +622,7 @@ impl CastStateMachine {
             cfg.center_deadzone,
             cfg.hysteresis_deg,
             prev_zone,
+            cfg.rotate_zones_half_step,
         );
 
         let hovered_spell_index = hovered_zone
