@@ -365,16 +365,7 @@ impl SpellWheelOverlay {
                 ui.text_colored(status_col, status_text);
                 ui.separator();
 
-                if let Some(_combo) = ui.begin_combo("Cast Hand", cfg.cast_hand.label()) {
-                    for hand in CastHand::ALL {
-                        let selected = cfg.cast_hand == hand;
-                        if ui.selectable_config(hand.label()).selected(selected).build() {
-                            cfg.cast_hand = hand;
-                            *dirty = true;
-                        }
-                    }
-                }
-
+                ui.text("Mode & Casting");
                 if let Some(_combo) = ui.begin_combo("Trigger Mode", cfg.trigger_mode.label()) {
                     for mode in TriggerMode::ALL {
                         let selected = cfg.trigger_mode == mode;
@@ -384,7 +375,25 @@ impl SpellWheelOverlay {
                         }
                     }
                 }
+                if cfg.trigger_mode.casts_from_touchpad() {
+                    if let Some(_combo) = ui.begin_combo("Cast Hand", cfg.cast_hand.label()) {
+                        for hand in CastHand::ALL {
+                            let selected = cfg.cast_hand == hand;
+                            if ui.selectable_config(hand.label()).selected(selected).build() {
+                                cfg.cast_hand = hand;
+                                *dirty = true;
+                            }
+                        }
+                    }
+                } else {
+                    ui.text_colored(
+                        [0.72, 0.67, 0.56, 0.92],
+                        "Hover switches active spell; cast with R1/L1/R2/L2.",
+                    );
+                }
 
+                ui.separator();
+                ui.text("Pad Layout");
                 if let Some(_combo) = ui.begin_combo("Slot Split", cfg.split_order.label()) {
                     for order in PadSplitOrder::ALL {
                         let selected = cfg.split_order == order;
@@ -415,20 +424,11 @@ impl SpellWheelOverlay {
                     *dirty = true;
                 }
                 if ui.checkbox(
-                    "Rotate Zones Half-Step (Corner Layout)",
+                    "Rotate Zones Half-Step (4 Spells -> Corners)",
                     &mut cfg.rotate_zones_half_step,
                 ) {
                     *dirty = true;
                 }
-                if ui.checkbox(
-                    "Switch Default Spell on Hover",
-                    &mut cfg.switch_spell_on_hover,
-                ) {
-                    *dirty = true;
-                }
-
-                ui.separator();
-                ui.text("Touchpad Tuning");
                 if ui
                     .slider_config("Center Deadzone", 0.0, 0.65)
                     .display_format("%.2f")
@@ -443,63 +443,73 @@ impl SpellWheelOverlay {
                 {
                     *dirty = true;
                 }
-                if ui
-                    .slider_config("Soft-Press Threshold", 0.0, 1.50)
-                    .display_format("%.2f (0=click bit)")
-                    .build(&mut cfg.pressure_click_threshold)
-                {
-                    *dirty = true;
-                }
-                if ui.checkbox(
-                    "Press Harder to Charge Cast",
-                    &mut cfg.hard_press_charge_enabled,
-                ) {
-                    *dirty = true;
-                }
-                if cfg.hard_press_charge_enabled {
-                    let min_stage2 = if cfg.pressure_click_threshold > 0.0 {
-                        (cfg.pressure_click_threshold + MIN_STAGE2_PRESSURE_GAP).min(MAX_PRESSURE)
-                    } else {
-                        MIN_STAGE2_PRESSURE_GAP
-                    };
-                    let mut stage2_display =
-                        cfg.to_state_config().effective_charge_pressure_threshold();
-                    if ui
-                        .slider_config("Hard-Press Charge Threshold", min_stage2, MAX_PRESSURE)
-                        .display_format("%.2f")
-                        .build(&mut stage2_display)
+
+                if cfg.trigger_mode.casts_from_touchpad() {
+                    ui.separator();
+                    ui.text("Force & Charge Tuning");
+                    if cfg.trigger_mode == TriggerMode::Click
+                        && ui
+                            .slider_config("Soft-Press Threshold", 0.0, 1.50)
+                            .display_format("%.2f (0=click bit)")
+                            .build(&mut cfg.pressure_click_threshold)
                     {
-                        cfg.charge_pressure_threshold = stage2_display;
                         *dirty = true;
                     }
-                    let mut hold_ms = cfg.to_state_config().effective_full_charge_hold_ms() as i32;
-                    if ui
-                        .slider_config(
-                            "Full-Charge Hold (ms)",
-                            MIN_FULL_CHARGE_HOLD_MS as i32,
-                            MAX_FULL_CHARGE_HOLD_MS as i32,
-                        )
-                        .display_format("%d ms")
-                        .build(&mut hold_ms)
-                    {
-                        cfg.full_charge_hold_ms = (hold_ms as u32)
-                            .clamp(MIN_FULL_CHARGE_HOLD_MS, MAX_FULL_CHARGE_HOLD_MS);
+                    if ui.checkbox(
+                        "Press Harder to Charge Cast",
+                        &mut cfg.hard_press_charge_enabled,
+                    ) {
                         *dirty = true;
                     }
-                }
-                ui.text_colored(
-                    [0.82, 0.76, 0.62, 1.0],
-                    format!(
-                        "Pressure  R: {:.2} (peak {:.2})  |  L: {:.2} (peak {:.2})",
-                        snap.right_sample.pressure,
-                        snap.right_peak_pressure,
-                        snap.left_sample.pressure,
-                        snap.left_peak_pressure,
-                    ),
-                );
-                ui.same_line();
-                if ui.small_button("Reset Peak") {
-                    self.shared.reset_peak_pressure.store(true, Ordering::Release);
+                    if cfg.hard_press_charge_enabled {
+                        let min_stage2 = if cfg.pressure_click_threshold > 0.0 {
+                            (cfg.pressure_click_threshold + MIN_STAGE2_PRESSURE_GAP)
+                                .min(MAX_PRESSURE)
+                        } else {
+                            MIN_STAGE2_PRESSURE_GAP
+                        };
+                        let mut stage2_display =
+                            cfg.to_state_config().effective_charge_pressure_threshold();
+                        if ui
+                            .slider_config("Hard-Press Charge Threshold", min_stage2, MAX_PRESSURE)
+                            .display_format("%.2f")
+                            .build(&mut stage2_display)
+                        {
+                            cfg.charge_pressure_threshold = stage2_display;
+                            *dirty = true;
+                        }
+                        let mut hold_ms =
+                            cfg.to_state_config().effective_full_charge_hold_ms() as i32;
+                        if ui
+                            .slider_config(
+                                "Full-Charge Hold (ms)",
+                                MIN_FULL_CHARGE_HOLD_MS as i32,
+                                MAX_FULL_CHARGE_HOLD_MS as i32,
+                            )
+                            .display_format("%d ms")
+                            .build(&mut hold_ms)
+                        {
+                            cfg.full_charge_hold_ms = (hold_ms as u32)
+                                .clamp(MIN_FULL_CHARGE_HOLD_MS, MAX_FULL_CHARGE_HOLD_MS);
+                            *dirty = true;
+                        }
+                    }
+                    ui.text_colored(
+                        [0.82, 0.76, 0.62, 1.0],
+                        format!(
+                            "Pressure  R: {:.2} (peak {:.2})  |  L: {:.2} (peak {:.2})",
+                            snap.right_sample.pressure,
+                            snap.right_peak_pressure,
+                            snap.left_sample.pressure,
+                            snap.left_peak_pressure,
+                        ),
+                    );
+                    ui.same_line();
+                    if ui.small_button("Reset Peak") {
+                        self.shared
+                            .reset_peak_pressure
+                            .store(true, Ordering::Release);
+                    }
                 }
 
                 ui.separator();
@@ -1191,33 +1201,37 @@ fn draw_trackpad_overlay(
             .and_then(|z| z.spell)
     });
 
-    let hand_hint: String = match cfg.cast_hand {
-        CastHand::Auto => match banner_spell {
-            Some(spell) => match resolve_cast_button(
-                cfg.cast_hand,
-                side,
-                spell.school,
-                snap.diag.stance,
-                snap.diag.right_catalyst,
-                snap.diag.left_catalyst,
-            ) {
-                Some(btn) => format!("AUTO {}", btn.label()),
-                None => "NO CATALYST".to_string(),
+    let hand_hint: String = if !cfg.trigger_mode.casts_from_touchpad() {
+        "HOVER SELECT".to_string()
+    } else {
+        match cfg.cast_hand {
+            CastHand::Auto => match banner_spell {
+                Some(spell) => match resolve_cast_button(
+                    cfg.cast_hand,
+                    side,
+                    spell.school,
+                    snap.diag.stance,
+                    snap.diag.right_catalyst,
+                    snap.diag.left_catalyst,
+                ) {
+                    Some(btn) => format!("AUTO {}", btn.label()),
+                    None => "NO CATALYST".to_string(),
+                },
+                None => "AUTO".to_string(),
             },
-            None => "AUTO".to_string(),
-        },
-        _ => {
-            let school = banner_spell.map(|s| s.school).unwrap_or(SpellSchool::Other);
-            resolve_cast_button(
-                cfg.cast_hand,
-                side,
-                school,
-                snap.diag.stance,
-                snap.diag.right_catalyst,
-                snap.diag.left_catalyst,
-            )
-            .map(|b| b.label().to_string())
-            .unwrap_or_else(|| "--".to_string())
+            _ => {
+                let school = banner_spell.map(|s| s.school).unwrap_or(SpellSchool::Other);
+                resolve_cast_button(
+                    cfg.cast_hand,
+                    side,
+                    school,
+                    snap.diag.stance,
+                    snap.diag.right_catalyst,
+                    snap.diag.left_catalyst,
+                )
+                .map(|b| b.label().to_string())
+                .unwrap_or_else(|| "--".to_string())
+            }
         }
     };
 
@@ -1312,7 +1326,7 @@ fn draw_trackpad_overlay(
         let active_press = effective_clicked || pad_casting;
         let stage2_flare = pad_charge_locked || charge_pressed;
 
-        if cfg.hard_press_charge_enabled {
+        if cfg.trigger_mode.casts_from_touchpad() && cfg.hard_press_charge_enabled {
             let show_gauge = stage2_flare
                 || hovered_spell_info.is_some_and(|sp| sp.chargeable && sp.has_enough_fp);
             if show_gauge {

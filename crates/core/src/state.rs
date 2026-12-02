@@ -107,8 +107,6 @@ pub struct StateConfig {
     pub full_charge_hold_ms: u32,
     /// Minimum number of game ticks to hold the injected cast input after triggering.
     pub min_cast_pulse_frames: u8,
-    /// When true, hovering over a spell zone switches the game's equipped default spell.
-    pub switch_spell_on_hover: bool,
 }
 
 impl StateConfig {
@@ -148,7 +146,6 @@ impl Default for StateConfig {
             charge_pressure_threshold: DEFAULT_CHARGE_PRESSURE_THRESHOLD,
             full_charge_hold_ms: DEFAULT_FULL_CHARGE_HOLD_MS,
             min_cast_pulse_frames: 4,
-            switch_spell_on_hover: false,
         }
     }
 }
@@ -309,17 +306,15 @@ impl CastStateMachine {
         self.right.is_charge_locked = false;
     }
 
-    fn apply_hover_select(&mut self, cfg: &StateConfig, hover_candidate: Option<usize>) {
+    fn apply_hover_select(&mut self, hover_candidate: Option<usize>) {
         if hover_candidate != self.prev_hover_target {
             self.prev_hover_target = hover_candidate;
-            if cfg.switch_spell_on_hover {
-                self.hover_select_spell = hover_candidate;
-            }
+            self.hover_select_spell = hover_candidate;
         }
     }
 
     /// Returns a compacted spell index to select as Elden Ring's active default spell on this
-    /// frame when `switch_spell_on_hover` is enabled and the hovered spell just changed.
+    /// frame when [`TriggerMode::HoverOnly`] is active and the hovered spell just changed.
     pub fn hover_select_spell(&self) -> Option<usize> {
         self.hover_select_spell
     }
@@ -408,21 +403,12 @@ impl CastStateMachine {
             PadSplitOrder::RightFirst => (&self.right, &self.left),
             PadSplitOrder::LeftFirst => (&self.left, &self.right),
         };
-        let (hover_candidate, hover_source_pad) = if (primary_count > 0
-            && primary_pad.sample.touched)
-            || primary_pad.hovered_spell_index.is_some()
-        {
-            (
-                primary_pad.hovered_spell_index,
-                Some(cfg.split_order.primary_pad()),
-            )
-        } else if secondary_pad.hovered_spell_index.is_some() {
-            (
-                secondary_pad.hovered_spell_index,
-                Some(cfg.split_order.secondary_pad()),
-            )
+        let hover_candidate = if primary_count > 0 && primary_pad.sample.touched {
+            primary_pad.hovered_spell_index
         } else {
-            (None, None)
+            primary_pad
+                .hovered_spell_index
+                .or(secondary_pad.hovered_spell_index)
         };
 
         if !casting_enabled {
@@ -432,6 +418,16 @@ impl CastStateMachine {
             self.prev_hover_target = hover_candidate;
             return CastAction::None;
         }
+
+        if !cfg.trigger_mode.casts_from_touchpad() {
+            if self.active_cast.is_some() || self.pending_cast.is_some() {
+                self.cancel_active_cast();
+            }
+            self.apply_hover_select(hover_candidate);
+            return CastAction::None;
+        }
+
+        self.prev_hover_target = hover_candidate;
 
         let pending = self.pending_cast.take();
         let pad_trigger = match cfg.split_order {
@@ -491,7 +487,6 @@ impl CastStateMachine {
 
         let Some(mut active) = self.active_cast else {
             self.sync_pad_charge_flags();
-            self.apply_hover_select(cfg, hover_candidate);
             return CastAction::None;
         };
 
@@ -525,7 +520,6 @@ impl CastStateMachine {
         if active.emitted_first_frame && active.remaining_min_frames == 0 && !still_holding {
             self.active_cast = None;
             self.sync_pad_charge_flags();
-            self.apply_hover_select(cfg, hover_candidate);
             return CastAction::None;
         }
 
@@ -548,12 +542,6 @@ impl CastStateMachine {
         active.remaining_min_frames = active.remaining_min_frames.saturating_sub(1);
         active.hold_while_clicked &= pad_still_clicked;
         self.active_cast = Some(active);
-        // Record the spell owned by the active cast only when hover belongs to the casting pad
-        // (or neither pad is touched); leaving `prev_hover_target` untouched when the other pad
-        // owns hover prevents a stationary primary thumb from reverting a secondary-pad cast.
-        if hover_source_pad.is_none() || hover_source_pad == Some(active.source_pad) {
-            self.prev_hover_target = Some(intent.spell_index);
-        }
         self.sync_pad_charge_flags();
 
         CastAction::Inject(intent)
@@ -590,10 +578,12 @@ impl CastStateMachine {
         let prev_clicked = state.prev_clicked;
         let prev_charge_pressed = state.effective_charge_pressed;
 
+        let casts_from_pad = cfg.trigger_mode.casts_from_touchpad();
         let stage2_threshold = cfg.effective_charge_pressure_threshold();
         let stage2_exit =
             (stage2_threshold - STAGE2_PRESSURE_HYSTERESIS.min(stage2_threshold * 0.25)).max(0.0);
-        let effective_charge_pressed = cfg.hard_press_charge_enabled
+        let effective_charge_pressed = casts_from_pad
+            && cfg.hard_press_charge_enabled
             && sample.touched
             && if prev_charge_pressed {
                 sample.pressure >= stage2_exit
@@ -602,7 +592,8 @@ impl CastStateMachine {
             };
         let stage2_rising = effective_charge_pressed && !prev_charge_pressed;
 
-        let effective_clicked = sample.touched
+        let effective_clicked = casts_from_pad
+            && sample.touched
             && (sample.clicked
                 || effective_charge_pressed
                 || (cfg.pressure_click_threshold > 0.0
@@ -644,13 +635,14 @@ impl CastStateMachine {
         state.zone_crossed = casting_enabled && sample.touched && hovered_zone != prev_zone;
         state.prev_touched = sample.touched;
         state.prev_clicked = effective_clicked;
-        state.prev_armed_spell = if casting_enabled && !state.touch_release_lift_consumed {
-            hovered_spell_index
-        } else {
-            None
-        };
+        state.prev_armed_spell =
+            if casting_enabled && casts_from_pad && !state.touch_release_lift_consumed {
+                hovered_spell_index
+            } else {
+                None
+            };
 
-        if !casting_enabled {
+        if !casting_enabled || !casts_from_pad {
             return PadUpdate {
                 trigger: None,
                 stage2_rising: false,
@@ -707,7 +699,7 @@ impl CastStateMachine {
                     wants_charge_lock: effective_charge_pressed,
                 })
             }
-            TriggerMode::TouchImmediate => None,
+            TriggerMode::TouchImmediate | TriggerMode::HoverOnly => None,
         };
 
         PadUpdate {
@@ -1068,7 +1060,7 @@ mod tests {
     fn default_center_deadzone_is_0_35_and_protects_center_rest() {
         let cfg = StateConfig::default();
         assert!((cfg.center_deadzone - 0.35).abs() < 1e-6);
-        assert!(!cfg.switch_spell_on_hover);
+        assert_eq!(cfg.trigger_mode, TriggerMode::Click);
 
         let mut sm = CastStateMachine::new();
         // Resting thumb at r = 0.30 stays safely inside the 0.35 center deadzone.
@@ -1090,351 +1082,130 @@ mod tests {
 
     // Bugs caught: 0, False positives: 1
     #[test]
-    fn switch_spell_on_hover_fires_only_on_edges_and_respects_suppression() {
+    fn hover_only_mode_selects_on_edges_disables_touchpad_casts_and_supports_rotation() {
         let mut sm = CastStateMachine::new();
-        let disabled_cfg = StateConfig::default();
-        let enabled_cfg = StateConfig {
-            switch_spell_on_hover: true,
+        let click_cfg = StateConfig::default();
+        let hover_cfg = StateConfig {
+            trigger_mode: TriggerMode::HoverOnly,
+            pressure_click_threshold: 0.30,
+            hard_press_charge_enabled: true,
+            charge_pressure_threshold: 0.70,
             min_cast_pulse_frames: 2,
             ..Default::default()
         };
 
-        // Disabled by default: hovering does not emit hover-select.
+        // Cast modes preview on hover without emitting hover-select.
         assert_eq!(
-            sm.step(&state_right(true, false, 0.0, -0.8), &disabled_cfg, 8, true),
+            sm.step(&state_right(true, false, 0.0, -0.8), &click_cfg, 8, true),
             CastAction::None
         );
         assert_eq!(sm.hover_select_spell(), None);
-        // Lift thumb to reset before enabling.
-        let _ = sm.step(&state_right(false, false, 0.0, 0.0), &enabled_cfg, 8, true);
+        // Lift thumb to reset before entering HoverOnly.
+        let _ = sm.step(&state_right(false, false, 0.0, 0.0), &hover_cfg, 8, true);
 
         // Center deadzone rest never switches spells.
-        let _ = sm.step(&state_right(true, false, 0.0, -0.20), &enabled_cfg, 8, true);
+        assert_eq!(
+            sm.step(&state_right(true, false, 0.0, -0.20), &hover_cfg, 8, true),
+            CastAction::None
+        );
         assert_eq!(sm.hover_select_spell(), None);
 
         // Entering North (spell 0) emits once; holding stationary does not re-emit (won't fight D-pad Up).
-        let _ = sm.step(&state_right(true, false, 0.0, -0.8), &enabled_cfg, 8, true);
+        assert_eq!(
+            sm.step(&state_right(true, false, 0.0, -0.8), &hover_cfg, 8, true),
+            CastAction::None
+        );
         assert_eq!(sm.hover_select_spell(), Some(0));
-        let _ = sm.step(&state_right(true, false, 0.0, -0.8), &enabled_cfg, 8, true);
+        assert!(sm.right.zone_crossed);
+        assert_eq!(
+            select_frame_haptic(FrameHapticInput {
+                intent: None,
+                cast_succeeded: false,
+                cast_blocked: false,
+                primary_pad: Some(PadSide::Right),
+                left_zone_crossed: sm.left.zone_crossed,
+                right_zone_crossed: sm.right.zone_crossed,
+                haptics_enabled: true,
+                hover_ticks_enabled: true,
+            }),
+            Some((PadSide::Right, HapticEvent::HoverTick))
+        );
+        assert_eq!(
+            sm.step(&state_right(true, false, 0.0, -0.8), &hover_cfg, 8, true),
+            CastAction::None
+        );
         assert_eq!(sm.hover_select_spell(), None);
 
-        // Sliding to East (spell 2) emits once.
-        let _ = sm.step(&state_right(true, false, 0.8, 0.0), &enabled_cfg, 8, true);
+        // Hard clicking / squeezing past Stage 2 / lifting in HoverOnly NEVER casts or sets click/charge flags.
+        assert_eq!(
+            sm.step(&state_right_p(true, true, 0.8, 0.0, 1.35), &hover_cfg, 8, true),
+            CastAction::None
+        );
         assert_eq!(sm.hover_select_spell(), Some(2));
-        let _ = sm.step(&state_right(true, false, 0.8, 0.0), &enabled_cfg, 8, true);
+        assert!(!sm.right.effective_clicked);
+        assert!(!sm.right.effective_charge_pressed);
+        assert!(!sm.right.is_charge_locked);
+        assert_eq!(
+            sm.step(&state_right_p(false, false, 0.0, 0.0, 0.0), &hover_cfg, 8, true),
+            CastAction::None
+        );
         assert_eq!(sm.hover_select_spell(), None);
 
-        // Returning to center deadzone or lifting emits None; re-entering East later emits Some(2) again.
-        let _ = sm.step(&state_right(true, false, 0.0, 0.0), &enabled_cfg, 8, true);
-        assert_eq!(sm.hover_select_spell(), None);
-        let _ = sm.step(&state_right(false, false, 0.0, 0.0), &enabled_cfg, 8, true);
-        assert_eq!(sm.hover_select_spell(), None);
-        let _ = sm.step(&state_right(true, false, 0.8, 0.0), &enabled_cfg, 8, true);
+        // Re-entering East after lifting emits Some(2) again.
+        assert_eq!(
+            sm.step(&state_right(true, false, 0.8, 0.0), &hover_cfg, 8, true),
+            CastAction::None
+        );
         assert_eq!(sm.hover_select_spell(), Some(2));
-
-        // While casting (holding click on spell 2), drifting to South (spell 4) must NOT hover-switch mid-cast.
-        assert!(matches!(
-            sm.step(&state_right(true, true, 0.8, 0.0), &enabled_cfg, 8, true),
-            CastAction::Inject(i) if i.spell_index == 2 && i.is_new_press
-        ));
-        assert_eq!(sm.hover_select_spell(), None);
-        assert!(matches!(
-            sm.step(&state_right(true, true, 0.0, 0.8), &enabled_cfg, 8, true),
-            CastAction::Inject(i) if i.spell_index == 2 && !i.is_new_press
-        ));
-        assert_eq!(sm.hover_select_spell(), None);
-
-        // Release click and lift off pad: cast finishes without switching away from cast spell 2.
-        let _ = sm.step(&state_right(false, false, 0.0, 0.0), &enabled_cfg, 8, true);
-        assert_eq!(sm.hover_select_spell(), None);
 
         // Hovering while menu/F9 is open (`casting_enabled == false`) does not switch, nor on resume while stationary.
-        let _ = sm.step(&state_right(true, false, 0.0, 0.8), &enabled_cfg, 8, false);
+        let _ = sm.step(&state_right(true, false, 0.0, 0.8), &hover_cfg, 8, false);
         assert_eq!(sm.hover_select_spell(), None);
-        let _ = sm.step(&state_right(true, false, 0.0, 0.8), &enabled_cfg, 8, true);
+        let _ = sm.step(&state_right(true, false, 0.0, 0.8), &hover_cfg, 8, true);
         assert_eq!(sm.hover_select_spell(), None);
 
-        // Staying on the same spell (North = 0) across cast end does not emit a redundant switch.
-        let _ = sm.step(&state_right(false, false, 0.0, 0.0), &enabled_cfg, 8, true);
-        let _ = sm.step(&state_right(true, false, 0.0, -0.8), &enabled_cfg, 8, true);
-        assert_eq!(sm.hover_select_spell(), Some(0));
+        // Switching from an in-flight Click cast directly into HoverOnly cancels the cast and selects the hovered zone.
+        let _ = sm.step(&state_right(false, false, 0.0, 0.0), &click_cfg, 8, true);
         assert!(matches!(
-            sm.step(&state_right(true, true, 0.0, -0.8), &enabled_cfg, 8, true),
+            sm.step(&state_right(true, true, 0.0, -0.8), &click_cfg, 8, true),
             CastAction::Inject(i) if i.spell_index == 0 && i.is_new_press
         ));
-        assert!(matches!(
-            sm.step(&state_right(true, true, 0.0, -0.8), &enabled_cfg, 8, true),
-            CastAction::Inject(i) if i.spell_index == 0 && !i.is_new_press
-        ));
         assert_eq!(
-            sm.step(&state_right(true, false, 0.0, -0.8), &enabled_cfg, 8, true),
-            CastAction::None
-        );
-        assert_eq!(sm.hover_select_spell(), None);
-    }
-
-    // Bugs caught: 0, False positives: 0
-    #[test]
-    fn hover_switch_during_active_cast_or_blocked_cast_is_not_swallowed() {
-        let mut sm = CastStateMachine::new();
-        let cfg = StateConfig {
-            switch_spell_on_hover: true,
-            min_cast_pulse_frames: 2,
-            ..Default::default()
-        };
-
-        // Hover and click spell 0 (North), then slide to spell 2 (East) while the pulse is active.
-        let _ = sm.step(&state_right(true, false, 0.0, -0.8), &cfg, 8, true);
-        assert_eq!(sm.hover_select_spell(), Some(0));
-        assert!(matches!(
-            sm.step(&state_right(true, true, 0.0, -0.8), &cfg, 8, true),
-            CastAction::Inject(i) if i.spell_index == 0 && i.is_new_press
-        ));
-        // Mid-pulse slide to East: must stay silent while spell 0 is injecting.
-        assert!(matches!(
-            sm.step(&state_right(true, true, 0.8, 0.0), &cfg, 8, true),
-            CastAction::Inject(i) if i.spell_index == 0 && !i.is_new_press
-        ));
-        assert_eq!(sm.hover_select_spell(), None);
-        // Cast finishes while thumb is hovering East -> must switch immediately to spell 2 (not swallowed).
-        assert_eq!(
-            sm.step(&state_right(true, false, 0.8, 0.0), &cfg, 8, true),
+            sm.step(&state_right(true, true, 0.8, 0.0), &hover_cfg, 8, true),
             CastAction::None
         );
         assert_eq!(sm.hover_select_spell(), Some(2));
-        // Holding stationary on East afterward does not re-emit.
-        assert_eq!(
-            sm.step(&state_right(true, false, 0.8, 0.0), &cfg, 8, true),
-            CastAction::None
-        );
-        assert_eq!(sm.hover_select_spell(), None);
+        assert!(!sm.right.is_charge_locked);
 
-        // Moving to a fresh zone (South = 4) on the exact frame a cast finishes switches immediately.
-        assert!(matches!(
-            sm.step(&state_right(true, true, 0.8, 0.0), &cfg, 8, true),
-            CastAction::Inject(i) if i.spell_index == 2 && i.is_new_press
-        ));
-        assert!(matches!(
-            sm.step(&state_right(true, false, 0.8, 0.0), &cfg, 8, true),
-            CastAction::Inject(i) if i.spell_index == 2 && !i.is_new_press
-        ));
-        assert_eq!(
-            sm.step(&state_right(true, false, 0.0, 0.8), &cfg, 8, true),
-            CastAction::None
-        );
-        assert_eq!(sm.hover_select_spell(), Some(4));
-
-        // External cancel (e.g., missing catalyst in game.rs) resets hover tracking so staying
-        // hovered on that spell still equips its slot on the next tick.
-        assert!(matches!(
-            sm.step(&state_right(true, true, -0.8, 0.0), &cfg, 8, true),
-            CastAction::Inject(i) if i.spell_index == 6 && i.is_new_press
-        ));
-        sm.cancel_active_cast();
-        assert_eq!(
-            sm.step(&state_right(true, false, -0.8, 0.0), &cfg, 8, true),
-            CastAction::None
-        );
-        assert_eq!(sm.hover_select_spell(), Some(6));
-
-        // Dual-pad: casting from the secondary pad while the primary thumb rests stationary on
-        // spell 1 must NOT revert back to spell 1 when the secondary cast finishes; moving the
-        // primary thumb to spell 2 mid-cast DOES switch once the cast finishes.
-        let dual_cfg = StateConfig {
-            primary_pad_max_spells: 4,
-            split_order: PadSplitOrder::RightFirst,
-            switch_spell_on_hover: true,
-            min_cast_pulse_frames: 2,
+        // Half-sector rotation wired through CastStateMachine: 4 spells -> NE = 0, NW = 3.
+        let mut rot_sm = CastStateMachine::new();
+        let rot_cfg = StateConfig {
+            trigger_mode: TriggerMode::HoverOnly,
+            rotate_zones_half_step: true,
             ..Default::default()
         };
-        let mut dual_sm = CastStateMachine::new();
-        let primary_east = PadSample {
-            touched: true,
-            clicked: false,
-            x: 0.8,
-            y: 0.0,
-            pressure: 0.4,
-        };
-        let secondary_click_bottom = PadSample {
-            touched: true,
-            clicked: true,
-            x: 0.0,
-            y: 0.8,
-            pressure: 1.0,
-        };
-        let secondary_idle_bottom = PadSample {
-            clicked: false,
-            pressure: 0.4,
-            ..secondary_click_bottom
-        };
-        // Primary thumb settles on spell 1 (East).
-        let _ = dual_sm.step(
-            &TouchpadState {
-                connected: true,
-                right: primary_east,
-                left: secondary_idle_bottom,
-                ..Default::default()
-            },
-            &dual_cfg,
-            6,
-            true,
-        );
-        assert_eq!(dual_sm.hover_select_spell(), Some(1));
-        // Secondary pad clicks spell 5 (bottom of 2-spell overflow pad) while primary stays still.
-        assert!(matches!(
-            dual_sm.step(
-                &TouchpadState {
-                    connected: true,
-                    right: primary_east,
-                    left: secondary_click_bottom,
-                    ..Default::default()
-                },
-                &dual_cfg,
-                6,
-                true,
-            ),
-            CastAction::Inject(i) if i.source_pad == PadSide::Left && i.spell_index == 5 && i.is_new_press
-        ));
-        assert!(matches!(
-            dual_sm.step(
-                &TouchpadState {
-                    connected: true,
-                    right: primary_east,
-                    left: secondary_idle_bottom,
-                    ..Default::default()
-                },
-                &dual_cfg,
-                6,
-                true,
-            ),
-            CastAction::Inject(i) if i.source_pad == PadSide::Left && i.spell_index == 5 && !i.is_new_press
-        ));
-        // Secondary cast ends while primary thumb never moved -> must stay silent (keeps spell 5).
         assert_eq!(
-            dual_sm.step(
-                &TouchpadState {
-                    connected: true,
-                    right: primary_east,
-                    left: secondary_idle_bottom,
-                    ..Default::default()
-                },
-                &dual_cfg,
-                6,
-                true,
-            ),
+            rot_sm.step(&state_right(true, false, 0.6, -0.6), &rot_cfg, 4, true),
             CastAction::None
         );
-        assert_eq!(dual_sm.hover_select_spell(), None);
-
-        // If the primary thumb moves to South (spell 2) during a secondary cast, it switches on end.
-        let primary_south = PadSample {
-            x: 0.0,
-            y: 0.8,
-            ..primary_east
-        };
-        assert!(matches!(
-            dual_sm.step(
-                &TouchpadState {
-                    connected: true,
-                    right: primary_east,
-                    left: secondary_click_bottom,
-                    ..Default::default()
-                },
-                &dual_cfg,
-                6,
-                true,
-            ),
-            CastAction::Inject(i) if i.spell_index == 5 && i.is_new_press
-        ));
-        assert!(matches!(
-            dual_sm.step(
-                &TouchpadState {
-                    connected: true,
-                    right: primary_south,
-                    left: secondary_idle_bottom,
-                    ..Default::default()
-                },
-                &dual_cfg,
-                6,
-                true,
-            ),
-            CastAction::Inject(i) if i.spell_index == 5 && !i.is_new_press
-        ));
+        assert_eq!(rot_sm.right.hovered_spell_index, Some(0));
+        assert_eq!(rot_sm.hover_select_spell(), Some(0));
         assert_eq!(
-            dual_sm.step(
-                &TouchpadState {
-                    connected: true,
-                    right: primary_south,
-                    left: secondary_idle_bottom,
-                    ..Default::default()
-                },
-                &dual_cfg,
-                6,
-                true,
-            ),
+            rot_sm.step(&state_right(true, false, -0.6, -0.6), &rot_cfg, 4, true),
             CastAction::None
         );
-        assert_eq!(dual_sm.hover_select_spell(), Some(2));
-
-        // Stage 2 full-charge hold: sliding to spell 1 before charge completes switches once charge ends.
-        let mut charge_sm = CastStateMachine::new();
-        let charge_cfg = StateConfig {
-            trigger_mode: TriggerMode::Click,
-            hard_press_charge_enabled: true,
-            charge_pressure_threshold: 0.70,
-            full_charge_hold_ms: 300,
-            switch_spell_on_hover: true,
-            min_cast_pulse_frames: 2,
-            ..Default::default()
-        };
-        assert!(matches!(
-            charge_sm.step_with_timing(
-                &state_right_p(true, false, 0.0, -0.8, 0.80),
-                &charge_cfg,
-                4,
-                true,
-                100.0,
-                |_| true,
-            ),
-            CastAction::Inject(i) if i.spell_index == 0 && i.is_charge_locked
-        ));
-        // Slide to East (spell 1) mid-charge; stays silent until the 300ms hold completes.
-        for _ in 0..2 {
-            assert!(matches!(
-                charge_sm.step_with_timing(
-                    &state_right_p(true, false, 0.8, 0.0, 0.30),
-                    &charge_cfg,
-                    4,
-                    true,
-                    100.0,
-                    |_| true,
-                ),
-                CastAction::Inject(i) if i.spell_index == 0
-            ));
-            assert_eq!(charge_sm.hover_select_spell(), None);
-        }
-        assert_eq!(
-            charge_sm.step_with_timing(
-                &state_right_p(true, false, 0.8, 0.0, 0.30),
-                &charge_cfg,
-                4,
-                true,
-                100.0,
-                |_| true,
-            ),
-            CastAction::None
-        );
-        assert_eq!(charge_sm.hover_select_spell(), Some(1));
+        assert_eq!(rot_sm.right.hovered_spell_index, Some(3));
+        assert_eq!(rot_sm.hover_select_spell(), Some(3));
     }
 
     // Bugs caught: 0, False positives: 0
     #[test]
-    fn switch_spell_on_hover_respects_primary_pad_precedence() {
+    fn hover_only_respects_primary_pad_precedence() {
         let mut sm = CastStateMachine::new();
         let cfg = StateConfig {
             primary_pad_max_spells: 4,
             split_order: PadSplitOrder::RightFirst,
-            switch_spell_on_hover: true,
+            trigger_mode: TriggerMode::HoverOnly,
             ..Default::default()
         };
 
