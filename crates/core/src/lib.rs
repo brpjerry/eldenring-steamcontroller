@@ -5,7 +5,7 @@ pub mod triton;
 
 pub use catalyst::{
     CastButton, CatalystCapabilities, SpellSchool, WeaponStance, active_cast_buttons,
-    resolve_cast_button,
+    resolve_cast_button, resolve_heavy_slot2_cast_button,
 };
 
 pub use layout::{
@@ -19,10 +19,10 @@ pub use layout::{
 };
 pub use state::{
     CastAction, CastIntent, CastStateMachine, DEFAULT_CHARGE_PRESSURE_THRESHOLD,
-    DEFAULT_FULL_CHARGE_HOLD_MS, FrameHapticInput, MAX_FULL_CHARGE_HOLD_MS, MAX_PRESSURE,
-    MIN_FULL_CHARGE_HOLD_MS, MIN_STAGE2_PRESSURE_GAP, PadRuntimeState, PadSample,
-    SLOT1_RESTORE_GRACE_MS, Slot1LockController, Slot1LockInput, StateConfig, TouchpadState,
-    select_frame_haptic,
+    DEFAULT_FULL_CHARGE_HOLD_MS, FrameHapticInput, HeavySlot2Action, HeavySlot2Controller,
+    HeavySlot2Input, MAX_FULL_CHARGE_HOLD_MS, MAX_PRESSURE, MIN_FULL_CHARGE_HOLD_MS,
+    MIN_STAGE2_PRESSURE_GAP, PadRuntimeState, PadSample, SLOT1_RESTORE_GRACE_MS,
+    Slot1LockController, Slot1LockInput, StateConfig, TouchpadState, select_frame_haptic,
 };
 pub use triton::{
     DEFAULT_HAPTIC_STRENGTH, HID_HAPTIC_COMMAND_REPORT_BYTES, HID_HAPTIC_PULSE_REPORT_BYTES,

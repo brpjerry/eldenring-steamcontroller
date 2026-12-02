@@ -14,9 +14,10 @@ use eldenring::cs::{
 };
 use eldenring::fd4::{FD4PadManager, FD4TaskData, InputType};
 use er_sc_core::{
-    CastAction, CastButton, CastStateMachine, CatalystCapabilities, FrameHapticInput, PadSide,
-    Slot1LockController, Slot1LockInput, TouchpadState, WeaponStance, active_cast_buttons,
-    compact_attuned_spells, resolve_cast_button, select_frame_haptic,
+    CastAction, CastButton, CastStateMachine, CatalystCapabilities, FrameHapticInput,
+    HeavySlot2Controller, HeavySlot2Input, PadSide, Slot1LockController, Slot1LockInput,
+    TouchpadState, WeaponStance, active_cast_buttons, compact_attuned_spells, resolve_cast_button,
+    resolve_heavy_slot2_cast_button, select_frame_haptic,
 };
 use fromsoftware_shared::{FromStatic, SharedTaskImpExt};
 use tracing::{debug, info};
@@ -30,6 +31,7 @@ const STALE_HID_TIMEOUT: Duration = Duration::from_secs(5);
 struct GameTickState {
     sm: CastStateMachine,
     slot1_lock: Slot1LockController,
+    heavy_slot2: HeavySlot2Controller,
     last_frame_at: Option<Instant>,
     last_left_touch: Option<Instant>,
     last_right_touch: Option<Instant>,
@@ -47,6 +49,7 @@ impl Default for GameTickState {
         Self {
             sm: CastStateMachine::new(),
             slot1_lock: Slot1LockController::new(),
+            heavy_slot2: HeavySlot2Controller::new(),
             last_frame_at: None,
             last_left_touch: None,
             last_right_touch: None,
@@ -163,6 +166,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
             .sm
             .step_with_timing(&input, &cfg.to_state_config(), 0, false, dt_ms, |_| false);
         local.slot1_lock.reset();
+        local.heavy_slot2.reset();
         local.last_left_touch = None;
         local.last_right_touch = None;
         local.manual_pulse_remaining = 0;
@@ -259,25 +263,33 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         .collect();
 
     let cast_buttons = active_cast_buttons(stance, right_catalyst, left_catalyst);
-    let pad_man = unsafe { FD4PadManager::instance_mut() }.ok();
-    let (allow_polling, physical_cast_held, attack_vidx, strong_attack_vidx, guard_vidx, skill_vidx) =
-        match pad_man.as_deref() {
-            Some(pm) if !pm.is_back_ground_window => match pm.get_in_game_pad() {
-                Some(pad) => (
-                    pad.allow_polling,
-                    cast_buttons
-                        .into_iter()
-                        .flatten()
-                        .any(|btn| pad.poll_digital_input(cast_button_to_user_input_key(btn))),
-                    resolve_digital_vidx(pad, UserInputKey::Attack),
-                    resolve_digital_vidx(pad, UserInputKey::StrongAttack),
-                    resolve_digital_vidx(pad, UserInputKey::Guard),
-                    resolve_digital_vidx(pad, UserInputKey::Skill),
-                ),
-                None => (false, false, None, None, None, None),
-            },
-            _ => (false, false, None, None, None, None),
-        };
+    let mut pad_man = unsafe { FD4PadManager::instance_mut() }.ok();
+    let (
+        allow_polling,
+        physical_cast_held,
+        physical_strong_attack,
+        attack_vidx,
+        strong_attack_vidx,
+        guard_vidx,
+        skill_vidx,
+    ) = match pad_man.as_deref() {
+        Some(pm) if !pm.is_back_ground_window => match pm.get_in_game_pad() {
+            Some(pad) => (
+                pad.allow_polling,
+                cast_buttons
+                    .into_iter()
+                    .flatten()
+                    .any(|btn| pad.poll_digital_input(cast_button_to_user_input_key(btn))),
+                pad.poll_digital_input(UserInputKey::StrongAttack),
+                resolve_digital_vidx(pad, UserInputKey::Attack),
+                resolve_digital_vidx(pad, UserInputKey::StrongAttack),
+                resolve_digital_vidx(pad, UserInputKey::Guard),
+                resolve_digital_vidx(pad, UserInputKey::Skill),
+            ),
+            None => (false, false, false, None, None, None, None),
+        },
+        _ => (false, false, false, None, None, None, None),
+    };
 
     if !local.logged_vidx
         && (attack_vidx.is_some()
@@ -380,7 +392,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         ) {
             Some(button) => {
                 let input_key = cast_button_to_user_input_key(button);
-                if let Some(pm) = pad_man
+                if let Some(pm) = pad_man.as_deref_mut()
                     && let Some(in_game_pad) = pm.get_in_game_pad_mut()
                     && inject_digital_key(in_game_pad, input_key)
                 {
@@ -447,12 +459,84 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         }
     }
 
+    let heavy_slot2_button = attuned_spells.get(1).and_then(|slot2| {
+        resolve_heavy_slot2_cast_button(stance, right_catalyst, left_catalyst, slot2.school)
+    });
+    let slot2_raw_slot = attuned_spells
+        .get(1)
+        .map(|s| s.raw_slot_index as i32)
+        .unwrap_or(-1);
+    let heavy_action = local.heavy_slot2.step(HeavySlot2Input {
+        enabled: cfg.staff_heavy_casts_slot2,
+        allow_update: allow_polling && !settings_open,
+        attuned_spell_count: attuned_spells.len(),
+        eligible: heavy_slot2_button.is_some(),
+        physical_strong_attack,
+        physical_cast_held,
+        touchpad_cast_active: cast_injected,
+        external_slot_override: local.sm.hover_select_spell().is_some(),
+        lock_slot1_enabled: cfg.lock_slot1_default_spell,
+        current_raw_slot: equip_magic.selected_slot,
+        slot2_raw_slot,
+        min_pulse_frames: cfg.min_cast_pulse_frames,
+        dt_ms,
+    });
+
+    let mut heavy_cast_injected = false;
+    if (heavy_action.suppress_strong_attack || heavy_action.cast_slot2)
+        && let Some(pm) = pad_man
+        && let Some(in_game_pad) = pm.get_in_game_pad_mut()
+    {
+        if heavy_action.suppress_strong_attack {
+            clear_digital_key(in_game_pad, UserInputKey::StrongAttack);
+        }
+        if heavy_action.cast_slot2
+            && let Some(slot2) = attuned_spells.get(1)
+            && let Some(button) = heavy_slot2_button
+            && inject_digital_key(in_game_pad, cast_button_to_user_input_key(button))
+        {
+            heavy_cast_injected = true;
+            equip_magic.selected_slot = slot2.raw_slot_index as i32;
+            if heavy_action.cast_started {
+                let btn = button.label();
+                local.last_cast_summary = format!(
+                    "{} (slot {}, R2 -> {})",
+                    slot2.name,
+                    slot2.raw_slot_index + 1,
+                    btn
+                );
+                debug!(
+                    spell = %slot2.name,
+                    raw_slot = slot2.raw_slot_index,
+                    button = btn,
+                    stance = stance.label(),
+                    "Intercepted catalyst R2 heavy attack to cast Slot 2"
+                );
+            }
+        }
+    }
+    if !heavy_cast_injected
+        && let Some(restore_raw) = heavy_action.restore_raw_slot
+        && attuned_spells
+            .iter()
+            .any(|s| s.raw_slot_index as i32 == restore_raw)
+        && equip_magic.selected_slot != restore_raw
+    {
+        let prev_raw_slot = equip_magic.selected_slot;
+        equip_magic.selected_slot = restore_raw;
+        debug!(
+            prev_raw_slot,
+            raw_slot = restore_raw,
+            "Restored previous spell slot after catalyst R2 Slot 2 cast"
+        );
+    }
+
     if let Some(compact_idx) = local.slot1_lock.step(Slot1LockInput {
         lock_enabled: cfg.lock_slot1_default_spell,
         trigger_mode: cfg.trigger_mode,
         attuned_spell_count: attuned_spells.len(),
         allow_update: allow_polling && !settings_open,
-        cast_active: cast_injected,
+        cast_active: cast_injected || heavy_cast_injected,
         hovered_spell: local.sm.active_hover_spell(),
         hover_edge_spell: local.sm.hover_select_spell(),
         physical_cast_held,
@@ -630,5 +714,73 @@ fn inject_digital_key(pad: &mut CSInGamePad, key: UserInputKey) -> bool {
         true
     } else {
         false
+    }
+}
+
+fn clear_digital_key(pad: &mut CSInGamePad, key: UserInputKey) {
+    let mut targets: [Option<(usize, InputType, Option<usize>)>; 4] = [None; 4];
+    let mut target_count = 0usize;
+    {
+        let group_map = unsafe { pad.input_type_group.as_ref() };
+        let Some(group) = group_map.find(&key) else {
+            return;
+        };
+        let check_map = unsafe { pad.input_code_check.as_ref() };
+        let key_assign = unsafe { pad.key_assign.as_ref() };
+        for (mapped_input, input_type) in group.iter() {
+            if !matches!(input_type, InputType::AreKeysDown | InputType::IsStickMoving) {
+                continue;
+            }
+            let Some(check) = check_map.find(&mapped_input) else {
+                continue;
+            };
+            if !(check.state_1 && !check.state_2) {
+                continue;
+            }
+            let Some(vidx) = key_assign.get_virtual_input_index(mapped_input) else {
+                continue;
+            };
+            if vidx < 0 {
+                continue;
+            }
+            let mouse_idx = if input_type == InputType::AreKeysDown {
+                key_assign
+                    .mouse_button_states_map
+                    .find(&vidx)
+                    .copied()
+                    .filter(|&m| m != -1)
+                    .map(|m| m - 1000)
+                    .filter(|&m| m > 0 && m <= 80)
+                    .map(|m| m as usize)
+            } else {
+                None
+            };
+            if target_count < targets.len() {
+                targets[target_count] = Some((vidx as usize, input_type, mouse_idx));
+                target_count += 1;
+            }
+        }
+    }
+
+    let pad_device = unsafe { pad.pad_device.as_mut() };
+    let multi_device = unsafe { pad_device.virtual_multi_device.as_mut() };
+    let bit_cap = multi_device.virtual_input_data.dynamic_bitset.integer_count * 32;
+    for (vidx, input_type, mouse_idx) in targets.into_iter().take(target_count).flatten() {
+        match input_type {
+            InputType::AreKeysDown => {
+                if vidx < bit_cap {
+                    multi_device.set_virtual_digital_state(vidx, false);
+                }
+                if let Some(m) = mouse_idx
+                    && m < pad_device.unk78.mouse_button_states.len()
+                {
+                    pad_device.unk78.mouse_button_states[m] = false;
+                }
+            }
+            InputType::IsStickMoving => {
+                multi_device.set_virtual_analog_state(vidx, 0.0);
+            }
+            InputType::AreKeysUp => {}
+        }
     }
 }

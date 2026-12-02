@@ -180,7 +180,8 @@ pub fn pad_spell_slice(
 }
 
 /// Returns the ordered compacted attuned spell indices (`0..attuned_spell_count`) assigned to
-/// `pad` after optionally reserving Slot 1 (`index 0`) for the default shoulder button.
+/// `pad` after optionally reserving Slot 1 (`index 0`, default shoulder button) and/or Slot 2
+/// (`index 1`, catalyst heavy attack `R2`).
 pub fn pad_spell_indices(
     pad: PadSide,
     attuned_spell_count: usize,
@@ -188,17 +189,19 @@ pub fn pad_spell_indices(
     split_order: PadSplitOrder,
     secondary_pad_enabled: bool,
     exclude_slot1: bool,
+    exclude_slot2: bool,
 ) -> Vec<usize> {
-    let start = usize::from(exclude_slot1).min(attuned_spell_count);
-    let wheel_count = attuned_spell_count - start;
+    let wheel_spells: Vec<usize> = (0..attuned_spell_count)
+        .filter(|&idx| !(exclude_slot1 && idx == 0) && !(exclude_slot2 && idx == 1))
+        .collect();
     let (slice_start, slice_len) = pad_spell_slice(
         pad,
-        wheel_count,
+        wheel_spells.len(),
         primary_pad_max_spells,
         split_order,
         secondary_pad_enabled,
     );
-    (start + slice_start..start + slice_start + slice_len).collect()
+    wheel_spells[slice_start..slice_start + slice_len].to_vec()
 }
 
 /// Returns the clockwise angular offset in degrees applied to all sectors when
@@ -852,58 +855,232 @@ mod tests {
 
     // Bugs caught: 0, False positives: 0
     #[test]
-    fn pad_spell_indices_excludes_slot1_and_repartitions_remaining_spells() {
+    fn pad_spell_indices_excludes_reserved_slots_and_repartitions_remaining_spells() {
         // Without exclusion: matches contiguous 0..N slicing.
         assert_eq!(
-            pad_spell_indices(PadSide::Right, 5, 4, PadSplitOrder::RightFirst, true, false),
+            pad_spell_indices(
+                PadSide::Right,
+                5,
+                4,
+                PadSplitOrder::RightFirst,
+                true,
+                false,
+                false
+            ),
             vec![0, 1, 2, 3]
         );
         assert_eq!(
-            pad_spell_indices(PadSide::Left, 5, 4, PadSplitOrder::RightFirst, true, false),
+            pad_spell_indices(
+                PadSide::Left,
+                5,
+                4,
+                PadSplitOrder::RightFirst,
+                true,
+                false,
+                false
+            ),
             vec![4]
         );
 
         // With Slot 1 locked (excluded): 5 attuned spells partition 4 remaining spells (1..5)
         // cleanly on the primary pad with zero overflow.
         assert_eq!(
-            pad_spell_indices(PadSide::Right, 5, 4, PadSplitOrder::RightFirst, true, true),
+            pad_spell_indices(
+                PadSide::Right,
+                5,
+                4,
+                PadSplitOrder::RightFirst,
+                true,
+                true,
+                false
+            ),
             vec![1, 2, 3, 4]
         );
         assert!(
-            pad_spell_indices(PadSide::Left, 5, 4, PadSplitOrder::RightFirst, true, true)
-                .is_empty()
+            pad_spell_indices(
+                PadSide::Left,
+                5,
+                4,
+                PadSplitOrder::RightFirst,
+                true,
+                true,
+                false
+            )
+            .is_empty()
         );
 
-        // 10 attuned spells with primary cap 4 and Slot 1 locked -> Right gets 1..5, Left gets 5..10.
+        // With Slot 2 reserved for R2 only: Slot 1 stays on the wheel and Slot 2 is skipped.
         assert_eq!(
-            pad_spell_indices(PadSide::Right, 10, 4, PadSplitOrder::RightFirst, true, true),
-            vec![1, 2, 3, 4]
+            pad_spell_indices(
+                PadSide::Right,
+                5,
+                4,
+                PadSplitOrder::RightFirst,
+                true,
+                false,
+                true
+            ),
+            vec![0, 2, 3, 4]
+        );
+        assert!(
+            pad_spell_indices(
+                PadSide::Left,
+                5,
+                4,
+                PadSplitOrder::RightFirst,
+                true,
+                false,
+                true
+            )
+            .is_empty()
+        );
+        // Only 1 attuned spell with Slot 2 reserved still keeps Slot 1 on the pad.
+        assert_eq!(
+            pad_spell_indices(
+                PadSide::Right,
+                1,
+                4,
+                PadSplitOrder::RightFirst,
+                true,
+                false,
+                true
+            ),
+            vec![0]
+        );
+
+        // Both Slot 1 and Slot 2 reserved: 6 spells -> 4 corner slots [2, 3, 4, 5] on primary pad;
+        // 10 spells -> Right [2, 3, 4, 5], Left [6, 7, 8, 9].
+        assert_eq!(
+            pad_spell_indices(
+                PadSide::Right,
+                6,
+                4,
+                PadSplitOrder::RightFirst,
+                true,
+                true,
+                true
+            ),
+            vec![2, 3, 4, 5]
+        );
+        assert!(
+            pad_spell_indices(
+                PadSide::Left,
+                6,
+                4,
+                PadSplitOrder::RightFirst,
+                true,
+                true,
+                true
+            )
+            .is_empty()
         );
         assert_eq!(
-            pad_spell_indices(PadSide::Left, 10, 4, PadSplitOrder::RightFirst, true, true),
-            vec![5, 6, 7, 8, 9]
+            pad_spell_indices(
+                PadSide::Right,
+                10,
+                4,
+                PadSplitOrder::RightFirst,
+                true,
+                true,
+                true
+            ),
+            vec![2, 3, 4, 5]
+        );
+        assert_eq!(
+            pad_spell_indices(
+                PadSide::Left,
+                10,
+                4,
+                PadSplitOrder::RightFirst,
+                true,
+                true,
+                true
+            ),
+            vec![6, 7, 8, 9]
         );
 
         // LeftFirst assigns remaining spells to Left first, then overflows to Right.
         assert_eq!(
-            pad_spell_indices(PadSide::Left, 6, 4, PadSplitOrder::LeftFirst, true, true),
+            pad_spell_indices(
+                PadSide::Left,
+                6,
+                4,
+                PadSplitOrder::LeftFirst,
+                true,
+                true,
+                false
+            ),
             vec![1, 2, 3, 4]
         );
         assert_eq!(
-            pad_spell_indices(PadSide::Right, 6, 4, PadSplitOrder::LeftFirst, true, true),
+            pad_spell_indices(
+                PadSide::Right,
+                6,
+                4,
+                PadSplitOrder::LeftFirst,
+                true,
+                true,
+                false
+            ),
             vec![5]
         );
 
-        // Edge counts: 0 or 1 attuned spell with Slot 1 locked leaves both pads cleanly empty.
-        for total in [0usize, 1] {
+        // Edge counts: 0..=2 attuned spells with both Slot 1 & Slot 2 reserved leave pads empty.
+        for total in [0usize, 1, 2] {
             assert!(
-                pad_spell_indices(PadSide::Right, total, 8, PadSplitOrder::RightFirst, true, true)
-                    .is_empty()
+                pad_spell_indices(
+                    PadSide::Right,
+                    total,
+                    8,
+                    PadSplitOrder::RightFirst,
+                    true,
+                    true,
+                    true
+                )
+                .is_empty()
             );
             assert!(
-                pad_spell_indices(PadSide::Left, total, 8, PadSplitOrder::RightFirst, true, true)
-                    .is_empty()
+                pad_spell_indices(
+                    PadSide::Left,
+                    total,
+                    8,
+                    PadSplitOrder::RightFirst,
+                    true,
+                    true,
+                    true
+                )
+                .is_empty()
             );
+        }
+
+        // Sweep all 4 exclusion flags across 0..=10 spells to guarantee disjoint union & order.
+        for total in 0..=10 {
+            for exclude_s1 in [false, true] {
+                for exclude_s2 in [false, true] {
+                    let expected: Vec<usize> = (0..total)
+                        .filter(|&i| !(exclude_s1 && i == 0) && !(exclude_s2 && i == 1))
+                        .collect();
+                    let mut combined = pad_spell_indices(
+                        PadSide::Right,
+                        total,
+                        4,
+                        PadSplitOrder::RightFirst,
+                        true,
+                        exclude_s1,
+                        exclude_s2,
+                    );
+                    combined.extend(pad_spell_indices(
+                        PadSide::Left,
+                        total,
+                        4,
+                        PadSplitOrder::RightFirst,
+                        true,
+                        exclude_s1,
+                        exclude_s2,
+                    ));
+                    assert_eq!(combined, expected);
+                }
+            }
         }
     }
 
