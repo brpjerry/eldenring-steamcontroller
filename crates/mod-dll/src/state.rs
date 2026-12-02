@@ -1,12 +1,43 @@
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use er_sc_core::{CatalystCapabilities, PadSample, PadSide, TouchpadState, WeaponStance};
+use er_sc_core::{
+    CatalystCapabilities, HapticEvent, PadSample, PadSide, TouchpadState, WeaponStance,
+};
 
 use crate::config::ModConfig;
 use crate::spells::AttunedSpellInfo;
+
+/// Active controller HID interface currently delivering live reports (targeted by haptic output).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveHapticTarget {
+    pub path: String,
+    pub product_id: u16,
+    pub output_report_len: usize,
+    pub is_win32_hid: bool,
+}
+
+/// Non-blocking haptic pulse request sent from the game or UI thread to the HID writer thread.
+#[derive(Debug, Clone, Copy)]
+pub struct HapticRequest {
+    pub side: PadSide,
+    pub event: HapticEvent,
+    pub strength: f32,
+    pub created_at: Instant,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum HapticMessage {
+    /// Proactively open/verify write capability on the active Triton target without vibrating.
+    ProbeTarget,
+    /// Controller disconnected; close any cached write handle.
+    Disconnect,
+    /// Emit a discrete haptic cue on the active controller.
+    Trigger(HapticRequest),
+}
 
 /// Diagnostics snapshot for the F9 in-game settings panel.
 #[derive(Debug, Clone, Default)]
@@ -28,6 +59,8 @@ pub struct DiagnosticsInfo {
     pub hid_reports_rx: u64,
     pub hid_last_report_id: Option<u8>,
     pub hid_last_error: Option<String>,
+    pub hid_haptics_ok: bool,
+    pub hid_haptics_status: String,
 }
 
 /// Read-only snapshot published each game tick for the DX12 ImGui overlay thread.
@@ -83,6 +116,9 @@ pub struct LiveHidState {
     pub total_reports: u64,
     pub last_report_id: Option<u8>,
     pub last_error: Option<String>,
+    pub active_target: Option<ActiveHapticTarget>,
+    pub haptics_ok: bool,
+    pub haptics_status: String,
 }
 
 impl Default for LiveHidState {
@@ -95,6 +131,9 @@ impl Default for LiveHidState {
             total_reports: 0,
             last_report_id: None,
             last_error: None,
+            active_target: None,
+            haptics_ok: false,
+            haptics_status: "Idle (waiting for controller)".to_string(),
         }
     }
 }
@@ -111,10 +150,13 @@ pub struct SharedState {
     pub manual_test_cast: Mutex<Option<usize>>,
     /// One-shot flag set from F9 to clear peak pressure calibration readouts.
     pub reset_peak_pressure: AtomicBool,
+    haptic_tx: SyncSender<HapticMessage>,
+    haptic_rx: Mutex<Option<Receiver<HapticMessage>>>,
 }
 
 impl SharedState {
     pub fn new(config_path: PathBuf, config: ModConfig) -> Arc<Self> {
+        let (haptic_tx, haptic_rx) = mpsc::sync_channel(16);
         Arc::new(Self {
             config_path,
             config: Mutex::new(config),
@@ -123,6 +165,36 @@ impl SharedState {
             settings_open: Mutex::new(false),
             manual_test_cast: Mutex::new(None),
             reset_peak_pressure: AtomicBool::new(false),
+            haptic_tx,
+            haptic_rx: Mutex::new(Some(haptic_rx)),
         })
+    }
+
+    /// Takes the receiving end of the non-blocking haptic queue (called once by the HID module).
+    pub fn take_haptic_receiver(&self) -> Option<Receiver<HapticMessage>> {
+        self.haptic_rx.lock().ok()?.take()
+    }
+
+    /// Queues a non-blocking Triton haptic cue for the background HID writer thread.
+    pub fn send_haptic(&self, side: PadSide, event: HapticEvent, strength: f32) {
+        if !strength.is_finite() || strength <= 0.001 {
+            return;
+        }
+        let _ = self.haptic_tx.try_send(HapticMessage::Trigger(HapticRequest {
+            side,
+            event,
+            strength: strength.clamp(0.0, 1.0),
+            created_at: Instant::now(),
+        }));
+    }
+
+    /// Asks the haptic writer thread to verify write access on the newly active controller target.
+    pub fn probe_haptics(&self) {
+        let _ = self.haptic_tx.try_send(HapticMessage::ProbeTarget);
+    }
+
+    /// Notifies the haptic writer thread to close any cached handle after controller disconnect.
+    pub fn notify_haptics_disconnect(&self) {
+        let _ = self.haptic_tx.try_send(HapticMessage::Disconnect);
     }
 }

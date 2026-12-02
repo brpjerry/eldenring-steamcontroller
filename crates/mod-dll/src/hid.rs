@@ -1,4 +1,4 @@
-//! In-process, strictly read-only Steam Controller HID reader.
+//! In-process Steam Controller HID reader and non-blocking Triton haptic writer.
 //!
 //! Zero external helper executables or background daemons:
 //! 1. On native Windows (or Proton when `winebus` exposes the controller), discovers
@@ -6,11 +6,14 @@
 //!    and reads reports passively with `CreateFileW(GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE)`.
 //! 2. Under Wine/Proton when Steam Input hides the physical controller from `winebus`
 //!    (`SDL_GAMECONTROLLER_IGNORE_DEVICES`), automatically discovers Valve interfaces via
-//!    `Z:\sys\class\hidraw\hidraw*\device\uevent` and opens `Z:\dev\hidrawN` strictly
-//!    read-only using Win32 `CreateFileW` + overlapped `ReadFile` — zero double-input
-//!    conflict with Steam Input and zero extra environment variables required.
+//!    `Z:\sys\class\hidraw\hidraw*\device\uevent` and opens `Z:\dev\hidrawN` passively
+//!    using Win32 `CreateFileW` + overlapped `ReadFile` — zero double-input conflict with
+//!    Steam Input and zero extra environment variables required.
+//! 3. A separate non-blocking background writer thread opens a write handle to the active
+//!    Triton controller interface to emit discrete `0x82` haptic pulses aligned 1:1 with cast
+//!    events, falling back automatically to read-only operation if write access is unavailable.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -19,7 +22,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use er_sc_core::{
-    PadSample, ParsedReport, VALVE_VENDOR_ID, is_supported_valve_pid, is_triton_puck,
+    HapticEvent, PadSample, ParsedReport, TRITON_HAPTIC_CMD_CLICK, TRITON_HAPTIC_CMD_TICK,
+    VALVE_VENDOR_ID, encode_triton_haptic_command, frame_hid_output_report,
+    haptic_strength_to_gain_db, is_supported_valve_pid, is_triton_pid, is_triton_puck,
     parse_hidraw_uevent, parse_report,
 };
 use tracing::{debug, info, warn};
@@ -34,26 +39,45 @@ use windows::Win32::Devices::HumanInterfaceDevice::{
 };
 use windows::Win32::Foundation::{CloseHandle, ERROR_IO_PENDING, HANDLE};
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    OPEN_EXISTING, ReadFile,
+    CreateFileW, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, OPEN_EXISTING, ReadFile, WriteFile,
 };
 use windows::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Threading::{CreateEventW, ResetEvent};
 use windows::core::PCWSTR;
 
-use crate::state::SharedState;
+use crate::state::{ActiveHapticTarget, HapticMessage, HapticRequest, SharedState};
+
+const STALE_HOVER_TICK_MAX_AGE: Duration = Duration::from_millis(40);
+const CHARGE_LOCK_DOUBLE_PULSE_GAP: Duration = Duration::from_millis(45);
+const HAPTIC_WRITE_RETRY_BACKOFF: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone)]
 struct DiscoveredHidDevice {
     path: String,
     product_id: u16,
     report_len: usize,
+    output_report_len: usize,
+    is_win32_hid: bool,
     backend_label: &'static str,
 }
 
-/// Spawns the in-process HID manager thread that handles discovery, hotplug, and
-/// passive read-only report streaming for Steam Controller devices.
+impl DiscoveredHidDevice {
+    fn to_haptic_target(&self) -> ActiveHapticTarget {
+        ActiveHapticTarget {
+            path: self.path.clone(),
+            product_id: self.product_id,
+            output_report_len: self.output_report_len,
+            is_win32_hid: self.is_win32_hid,
+        }
+    }
+}
+
+/// Spawns the in-process HID manager thread (discovery, hotplug, passive report streaming)
+/// and the dedicated non-blocking Triton haptic writer thread.
 pub fn spawn_hid_reader(shared: Arc<SharedState>) {
+    spawn_haptic_worker(shared.clone());
+
     if let Err(e) = std::thread::Builder::new()
         .name("er-sc-hid-mgr".to_string())
         .spawn(move || {
@@ -146,13 +170,24 @@ fn spawn_device_reader(
                 set.remove(&dev.path);
             }
             let remaining = active_paths.lock().map(|s| s.len()).unwrap_or(0);
+            let mut cleared_target = false;
             if let Ok(mut hid) = shared.hid.lock() {
                 hid.open_device_count = remaining;
+                if hid.active_target.as_ref().is_some_and(|t| t.path == dev.path) {
+                    hid.active_target = None;
+                    cleared_target = true;
+                }
                 if remaining == 0 {
                     hid.state.connected = false;
                     hid.state.left = PadSample::default();
                     hid.state.right = PadSample::default();
+                    if hid.active_target.take().is_some() {
+                        cleared_target = true;
+                    }
                 }
+            }
+            if cleared_target {
+                shared.notify_haptics_disconnect();
             }
         })
         .map(|_| ())
@@ -242,6 +277,9 @@ fn run_device_read_loop(dev: &DiscoveredHidDevice, shared: &SharedState) -> Resu
         let report_id = if buf[0] == 0x00 && n > 1 { buf[1] } else { buf[0] };
         let parsed = parse_report(dev.product_id, &buf[..n]);
 
+        let mut probe_haptics = false;
+        let mut disconnect_haptics = false;
+
         if let Ok(mut hid) = shared.hid.lock() {
             hid.total_reports = hid.total_reports.saturating_add(1);
             hid.last_report_id = Some(report_id);
@@ -259,19 +297,39 @@ fn run_device_read_loop(dev: &DiscoveredHidDevice, shared: &SharedState) -> Resu
                     hid.state.right = right;
                     hid.state.left_grip_touched = left_grip_touched;
                     hid.state.right_grip_touched = right_grip_touched;
+                    if hid.active_target.as_ref().is_none_or(|t| t.path != dev.path) {
+                        hid.active_target = Some(dev.to_haptic_target());
+                        probe_haptics = true;
+                    }
                 }
                 ParsedReport::Wireless { connected } => {
                     debug!(path = %dev.path, connected, "Wireless link event");
                     if connected {
                         hid.state.connected = true;
-                    } else {
+                        if hid.active_target.as_ref().is_none_or(|t| t.path != dev.path) {
+                            hid.active_target = Some(dev.to_haptic_target());
+                            probe_haptics = true;
+                        }
+                    } else if hid
+                        .active_target
+                        .as_ref()
+                        .is_none_or(|t| t.path == dev.path)
+                    {
                         hid.state.connected = false;
                         hid.state.left = PadSample::default();
                         hid.state.right = PadSample::default();
+                        hid.active_target = None;
+                        disconnect_haptics = true;
                     }
                 }
                 ParsedReport::Ignored => {}
             }
+        }
+
+        if probe_haptics {
+            shared.probe_haptics();
+        } else if disconnect_haptics {
+            shared.notify_haptics_disconnect();
         }
     };
 
@@ -437,6 +495,7 @@ fn inspect_win32_hid_handle(handle: HANDLE, path: &str) -> Option<DiscoveredHidD
         usage_page = format_args!("0x{:04x}", caps.UsagePage),
         usage = format_args!("0x{:04x}", caps.Usage),
         input_len = caps.InputReportByteLength,
+        output_len = caps.OutputReportByteLength,
         "Found Win32 Valve HID interface"
     );
 
@@ -450,12 +509,14 @@ fn inspect_win32_hid_handle(handle: HANDLE, path: &str) -> Option<DiscoveredHidD
         path: path.to_string(),
         product_id: attrs.ProductID,
         report_len: (caps.InputReportByteLength as usize).max(65),
+        output_report_len: caps.OutputReportByteLength as usize,
+        is_win32_hid: true,
         backend_label: "Win32-HID",
     })
 }
 
 /// Wine / Proton fallback: discovers Valve controllers via `Z:\sys\class\hidraw`
-/// and maps them to `Z:\dev\hidrawN` (opened read-only via Win32 `CreateFileW`).
+/// and maps them to `Z:\dev\hidrawN` (opened via Win32 `CreateFileW`).
 fn discover_wine_hidraw() -> Vec<DiscoveredHidDevice> {
     let mut found = Vec::new();
     let sys_hidraw = Path::new(r"Z:\sys\class\hidraw");
@@ -496,12 +557,240 @@ fn discover_wine_hidraw() -> Vec<DiscoveredHidDevice> {
             path: format!(r"Z:\dev\{name_str}"),
             product_id: info.product_id,
             report_len: 64,
+            output_report_len: 64,
+            is_win32_hid: false,
             backend_label: "Wine-hidraw",
         });
     }
 
     found.sort_by(|a, b| a.path.cmp(&b.path));
     found
+}
+
+fn spawn_haptic_worker(shared: Arc<SharedState>) {
+    let Some(rx) = shared.take_haptic_receiver() else {
+        return;
+    };
+
+    if let Err(e) = std::thread::Builder::new()
+        .name("er-sc-hid-haptics".to_string())
+        .spawn(move || {
+            let mut cached: Option<(ActiveHapticTarget, HANDLE)> = None;
+            let mut open_denied_paths: HashSet<String> = HashSet::new();
+            let mut write_retry_after: HashMap<String, Instant> = HashMap::new();
+
+            while let Ok(msg) = rx.recv() {
+                match msg {
+                    HapticMessage::Disconnect => {
+                        close_cached_handle(&mut cached);
+                        open_denied_paths.clear();
+                        write_retry_after.clear();
+                        set_haptics_status(&shared, false, "Idle (waiting for controller)");
+                    }
+                    HapticMessage::ProbeTarget => {
+                        let _ = ensure_haptic_handle(
+                            &shared,
+                            &mut cached,
+                            &mut open_denied_paths,
+                            &mut write_retry_after,
+                        );
+                    }
+                    HapticMessage::Trigger(req) => {
+                        if req.event == HapticEvent::HoverTick
+                            && req.created_at.elapsed() > STALE_HOVER_TICK_MAX_AGE
+                        {
+                            continue;
+                        }
+                        let Some((target, handle)) = ensure_haptic_handle(
+                            &shared,
+                            &mut cached,
+                            &mut open_denied_paths,
+                            &mut write_retry_after,
+                        ) else {
+                            continue;
+                        };
+                        if let Err(err) = emit_triton_haptic(handle, &target, req) {
+                            debug!(
+                                path = %target.path,
+                                error = %err,
+                                "Triton haptic write failed; closing handle with retry backoff"
+                            );
+                            close_cached_handle(&mut cached);
+                            write_retry_after
+                                .insert(target.path, Instant::now() + HAPTIC_WRITE_RETRY_BACKOFF);
+                            set_haptics_status(&shared, false, "Read-Only (write failed)");
+                        }
+                    }
+                }
+            }
+
+            close_cached_handle(&mut cached);
+        })
+    {
+        warn!("Could not start Triton haptic writer thread: {e}");
+    }
+}
+
+fn ensure_haptic_handle(
+    shared: &SharedState,
+    cached: &mut Option<(ActiveHapticTarget, HANDLE)>,
+    open_denied_paths: &mut HashSet<String>,
+    write_retry_after: &mut HashMap<String, Instant>,
+) -> Option<(ActiveHapticTarget, HANDLE)> {
+    let Some(target) = shared.hid.lock().ok().and_then(|h| h.active_target.clone()) else {
+        close_cached_handle(cached);
+        open_denied_paths.clear();
+        write_retry_after.clear();
+        set_haptics_status(shared, false, "Idle (waiting for controller)");
+        return None;
+    };
+
+    if !is_triton_pid(target.product_id) {
+        close_cached_handle(cached);
+        set_haptics_status(shared, false, "Read-Only (non-Triton controller)");
+        return None;
+    }
+
+    if target.is_win32_hid && target.output_report_len == 0 {
+        close_cached_handle(cached);
+        set_haptics_status(shared, false, "Read-Only (no output report)");
+        return None;
+    }
+
+    if let Some((cached_target, handle)) = cached.as_ref()
+        && *cached_target == target
+    {
+        return Some((cached_target.clone(), *handle));
+    }
+
+    close_cached_handle(cached);
+    if open_denied_paths.contains(&target.path) {
+        return None;
+    }
+    if write_retry_after
+        .get(&target.path)
+        .is_some_and(|&until| Instant::now() < until)
+    {
+        return None;
+    }
+
+    let wide = to_wide_null(&target.path);
+    match unsafe {
+        CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            FILE_GENERIC_WRITE.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            Default::default(),
+            None,
+        )
+    } {
+        Ok(handle) => {
+            info!(
+                path = %target.path,
+                pid = format_args!("0x{:04x}", target.product_id),
+                win32_hid = target.is_win32_hid,
+                output_len = target.output_report_len,
+                "Opened Triton HID write handle for aligned haptics"
+            );
+            write_retry_after.remove(&target.path);
+            set_haptics_status(shared, true, "Read-Write (Haptics OK)");
+            *cached = Some((target.clone(), handle));
+            Some((target, handle))
+        }
+        Err(e) => {
+            info!(
+                path = %target.path,
+                error = %e,
+                "HID write unavailable; continuing read-only without haptics"
+            );
+            open_denied_paths.insert(target.path);
+            set_haptics_status(shared, false, "Read-Only (write unavailable)");
+            None
+        }
+    }
+}
+
+fn emit_triton_haptic(
+    handle: HANDLE,
+    target: &ActiveHapticTarget,
+    req: HapticRequest,
+) -> Result<(), String> {
+    match req.event {
+        HapticEvent::CastClick => {
+            let pkt = encode_triton_haptic_command(
+                req.side,
+                TRITON_HAPTIC_CMD_CLICK,
+                haptic_strength_to_gain_db(req.strength, 0),
+            );
+            write_hid_output_report(handle, target, &pkt)
+        }
+        HapticEvent::ChargeLock => {
+            let first = encode_triton_haptic_command(
+                req.side,
+                TRITON_HAPTIC_CMD_CLICK,
+                haptic_strength_to_gain_db(req.strength, 0),
+            );
+            write_hid_output_report(handle, target, &first)?;
+            std::thread::sleep(CHARGE_LOCK_DOUBLE_PULSE_GAP);
+            let second = encode_triton_haptic_command(
+                req.side,
+                TRITON_HAPTIC_CMD_CLICK,
+                haptic_strength_to_gain_db(req.strength, 3),
+            );
+            write_hid_output_report(handle, target, &second)
+        }
+        HapticEvent::HoverTick => {
+            let pkt = encode_triton_haptic_command(
+                req.side,
+                TRITON_HAPTIC_CMD_TICK,
+                haptic_strength_to_gain_db(req.strength, -6),
+            );
+            write_hid_output_report(handle, target, &pkt)
+        }
+        HapticEvent::BlockedSoft => {
+            let pkt = encode_triton_haptic_command(
+                req.side,
+                TRITON_HAPTIC_CMD_TICK,
+                haptic_strength_to_gain_db(req.strength, -10),
+            );
+            write_hid_output_report(handle, target, &pkt)
+        }
+    }
+}
+
+fn write_hid_output_report(
+    handle: HANDLE,
+    target: &ActiveHapticTarget,
+    payload: &[u8],
+) -> Result<(), String> {
+    let framed = frame_hid_output_report(payload, target.output_report_len, target.is_win32_hid);
+    let mut bytes_written: u32 = 0;
+    unsafe { WriteFile(handle, Some(&framed), Some(&mut bytes_written), None) }
+        .map_err(|e| format!("WriteFile failed: {e}"))?;
+    if (bytes_written as usize) < payload.len() {
+        return Err(format!(
+            "short HID write ({bytes_written} < {} bytes)",
+            payload.len()
+        ));
+    }
+    Ok(())
+}
+
+fn close_cached_handle(cached: &mut Option<(ActiveHapticTarget, HANDLE)>) {
+    if let Some((_, handle)) = cached.take() {
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+    }
+}
+
+fn set_haptics_status(shared: &SharedState, ok: bool, status: &str) {
+    if let Ok(mut hid) = shared.hid.lock() {
+        hid.haptics_ok = ok;
+        hid.haptics_status = status.to_string();
+    }
 }
 
 fn to_wide_null(s: &str) -> Vec<u16> {

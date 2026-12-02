@@ -8,10 +8,10 @@ Everything runs inside a single Windows DLL (`er_steamcontroller.dll`):
 
 - **`crates/core` (`er-sc-core`)** — Cross-platform pure Rust crate containing the Triton (`0x28de:0x1302/1303/1304/1305`) and legacy Valve HID report parser, dynamic N-spell touchpad zone solver with angular hysteresis, catalyst/stance resolver, multi-slot spell compaction, and cast state machine.
 - **`crates/mod-dll` (`er_steamcontroller.dll`)** — 64-bit Windows MSVC DLL loaded via **Mod Engine 3 (`me3`)**:
-  - **In-Process Read-Only HID Reader (`hid.rs`):**
-    - On **native Windows**, enumerates Valve vendor HID interfaces (`VID 0x28DE`, `UsagePage >= 0xFF00`) via `SetupAPI` + `HidD` and opens them strictly read-only (`GENERIC_READ`, `FILE_SHARE_READ | FILE_SHARE_WRITE`, `FILE_FLAG_OVERLAPPED`).
-    - Under **Linux / Proton**, when Steam Input hides the physical controller from `winebus` via `SDL_GAMECONTROLLER_IGNORE_DEVICES` to prevent double inputs, automatically discovers Valve interfaces from `Z:\sys\class\hidraw\hidraw*\device\uevent` and opens `Z:\dev\hidrawN` strictly read-only via Win32 `CreateFileW` + overlapped `ReadFile`.
-    - Never writes HID feature reports, so it runs passively alongside Steam Input with zero conflict and no extra environment variables.
+  - **In-Process HID Reader & Aligned Haptics (`hid.rs`):**
+    - On **native Windows**, enumerates Valve vendor HID interfaces (`VID 0x28DE`, `UsagePage >= 0xFF00`) via `SetupAPI` + `HidD` and reads reports passively (`GENERIC_READ`, `FILE_SHARE_READ | FILE_SHARE_WRITE`, `FILE_FLAG_OVERLAPPED`).
+    - Under **Linux / Proton**, when Steam Input hides the physical controller from `winebus` via `SDL_GAMECONTROLLER_IGNORE_DEVICES` to prevent double inputs, automatically discovers Valve interfaces from `Z:\sys\class\hidraw\hidraw*\device\uevent` and opens `Z:\dev\hidrawN` via Win32 `CreateFileW` + overlapped `ReadFile`.
+    - Never alters controller feature-report configuration so it runs alongside Steam Input with zero conflict and no extra environment variables. On Triton controllers, an optional non-blocking background writer sends short `0x82` haptic pulses aligned 1:1 with cast triggers, Stage 2 charge locks, and zone crossings (automatically falling back to read-only if write access is unavailable).
   - **Game Integration (`game.rs`):** Hooks `CSTaskGroupIndex::GameFlowStep` (immediately after `PadStep` and before `ChrIns_PreBehavior`) to read `EquipMagicData`, `SoloParamRepository` (`Magic`, `EquipParamGoods`, & `EquipParamWeapon`), `ChrAsm` weapon stance, and `FD4PadManager`. Selecting a spell writes `selected_slot` directly and injects the matching native virtual digital press (`R1` / `R2` / `L1` / `L2`) into `CSInGamePad`, supporting **hold-to-charge** on chargeable spells and normal animation input buffering.
   - **Native Spell Icon Pipeline (`bhd.rs`, `icons.rs`):** Loads Elden Ring's own spell icons at runtime from `Data0.bhd`/`Data0.bdt` (or loose/`me3`-redirected `menu/{low,hi}/00_solo.tpfbhd` and optional `<dll_dir>/icons/<icon_id>.{dds,png}` overrides) on a background worker thread, caching throttled DX12 ImGui textures with zero bundled game assets or keys.
   - **In-Game DX12 Overlay (`overlay.rs`):** Renders a non-interactive rounded-square overlay shaped like the Steam Controller trackpad and styled to match Elden Ring's native HUD—seamless clipped regions, native spell icons (with dimmed low-FP states and active-slot indicator), serif typography scaled for 1080p–4K, Elden Ring vignette banners, and distortion-free thumb cursor tracking.
@@ -23,6 +23,8 @@ Everything runs inside a single Windows DLL (`er_steamcontroller.dll`):
 - **Primary Pad Max Spells:** `8` (configurable `1..=12` via `F9` or `primary_pad_max_spells` in `er-steamcontroller.toml`); attuned spells beyond the cap automatically overflow onto the secondary trackpad (`RightFirst` by default, or `LeftFirst`). Uncheck **Enable Overflow Pad** (`secondary_pad_enabled = false`) to keep the secondary trackpad inert (e.g. for Steam Input D-pad bindings). Note: legacy `right_pad_layout`/`left_pad_layout` keys from earlier prototype configs are ignored.
 - **Overlay Placement:** In default tap-to-show mode (`always_show = false`), both trackpads share a single bottom-left HUD slot (with the primary pad taking precedence if both pads are held simultaneously). Enable **Always Show** in `F9` to render both trackpads side-by-side at independent left/right anchors.
 - **Trigger Mode:** `Click` — touch to preview spells on the overlay, click the touchpad to cast immediately (and hold to charge). `TouchRelease` casts on lift (move to the center deadzone before lifting to cancel when 2+ spells are on the pad). `TouchImmediate` casts on entering an occupied zone.
+- **Center Deadzone:** `0.35` (configurable `0.00..=0.65` in `F9` with radial hysteresis) so resting a thumb in the center stays comfortable.
+- **Optional Settings (`F9`):** **Switch Default Spell on Hover** updates Elden Ring's equipped active spell as you hover over slices without casting; **Press Harder to Charge Cast** adds a second force threshold to latch a full-charge cast on chargeable spells; **Aligned Haptics** fires crisp Triton click/double-click/tick cues at the exact cast and charge-lock points.
 - **Multi-Slot Spells:** Automatically compacted so 2-slot / 3-slot spells never leave empty holes on your touchpads.
 
 ## Building
@@ -43,7 +45,7 @@ Output:
 
 ## Steam Input Configuration
 
-In Steam's Controller Layout for **ELDEN RING**, set both **Left Trackpad** and **Right Trackpad** behaviors to **None** (or unbind their clicks/directions) so Steam Input does not send conflicting mouse/D-pad inputs while you cast spells. All sticks, triggers, face buttons, gyro, and rear paddles continue working through Steam Input normally.
+In Steam's Controller Layout for **ELDEN RING**, set both **Left Trackpad** and **Right Trackpad** behaviors to **None** (and disable Steam Input's trackpad click haptics if enabled) so Steam Input does not send conflicting inputs or double-click haptics while the mod's aligned Triton haptics drive the trackpads. All sticks, triggers, face buttons, gyro, and rear paddles continue working through Steam Input normally.
 
 ## Mod Engine 3 (`me3`) Setup
 

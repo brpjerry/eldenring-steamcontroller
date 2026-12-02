@@ -20,8 +20,15 @@ pub use state::{
     CastAction, CastIntent, CastStateMachine, DEFAULT_CHARGE_PRESSURE_THRESHOLD,
     DEFAULT_FULL_CHARGE_HOLD_MS, MAX_FULL_CHARGE_HOLD_MS, MAX_PRESSURE, MIN_FULL_CHARGE_HOLD_MS,
     MIN_STAGE2_PRESSURE_GAP, PadRuntimeState, PadSample, StateConfig, TouchpadState,
+    select_frame_haptic,
 };
 pub use triton::{
-    ParsedReport, VALVE_VENDOR_ID, ValveUeventInfo, is_supported_valve_pid, is_triton_pid,
-    is_triton_puck, parse_hidraw_uevent, parse_report,
+    DEFAULT_HAPTIC_STRENGTH, HID_HAPTIC_COMMAND_REPORT_BYTES, HID_HAPTIC_PULSE_REPORT_BYTES,
+    HapticEvent, ID_OUT_REPORT_HAPTIC_COMMAND, ID_OUT_REPORT_HAPTIC_PULSE,
+    ID_OUT_REPORT_HAPTIC_RUMBLE, ParsedReport, TRITON_HAPTIC_CMD_CLICK, TRITON_HAPTIC_CMD_OFF,
+    TRITON_HAPTIC_CMD_TICK, TRITON_HAPTIC_SIDE_BOTH, TRITON_HAPTIC_SIDE_LEFT,
+    TRITON_HAPTIC_SIDE_RIGHT, VALVE_VENDOR_ID, ValveUeventInfo, encode_triton_haptic_command,
+    encode_triton_haptic_pulse, frame_hid_output_report, haptic_strength_to_gain_db,
+    is_supported_valve_pid, is_triton_pid, is_triton_puck, parse_hidraw_uevent, parse_report,
+    triton_haptic_side,
 };

@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use er_sc_core::{
     CastHand, DEFAULT_CENTER_DEADZONE, DEFAULT_CHARGE_PRESSURE_THRESHOLD,
-    DEFAULT_FULL_CHARGE_HOLD_MS, DEFAULT_PRIMARY_PAD_MAX_SPELLS, DEFAULT_TRACKPAD_CORNER_RATIO,
-    MAX_PRIMARY_PAD_SPELLS, PadSplitOrder, StateConfig, TriggerMode,
+    DEFAULT_FULL_CHARGE_HOLD_MS, DEFAULT_HAPTIC_STRENGTH, DEFAULT_PRIMARY_PAD_MAX_SPELLS,
+    DEFAULT_TRACKPAD_CORNER_RATIO, MAX_PRIMARY_PAD_SPELLS, PadSplitOrder, StateConfig, TriggerMode,
 };
 use serde::{Deserialize, Serialize};
 
@@ -42,6 +42,12 @@ pub struct ModConfig {
     pub min_cast_pulse_frames: u8,
     /// When true, hovering over a spell zone switches Elden Ring's equipped active spell.
     pub switch_spell_on_hover: bool,
+    /// When true, emit direct Triton HID haptic pulses aligned 1:1 with cast and charge events.
+    pub haptics_enabled: bool,
+    /// When true (and `haptics_enabled`), emit subtle ticks when crossing zone/deadzone edges.
+    pub haptic_hover_ticks: bool,
+    /// Normalized haptic intensity scaling (`0.0..=1.0`, `0.0` mutes haptics).
+    pub haptic_strength: f32,
     /// Virtual-key code to toggle the in-game settings panel (default: 0x78 = F9).
     pub settings_toggle_vk: i32,
     /// Overlay appearance and placement settings.
@@ -67,6 +73,9 @@ impl Default for ModConfig {
             full_charge_hold_ms: DEFAULT_FULL_CHARGE_HOLD_MS,
             min_cast_pulse_frames: 4,
             switch_spell_on_hover: false,
+            haptics_enabled: true,
+            haptic_hover_ticks: true,
+            haptic_strength: DEFAULT_HAPTIC_STRENGTH,
             settings_toggle_vk: 0x78, // VK_F9
             overlay: OverlayConfig::default(),
             custom_spell_names: Arc::default(),
@@ -218,12 +227,18 @@ mod tests {
             (cfg.charge_pressure_threshold - DEFAULT_CHARGE_PRESSURE_THRESHOLD).abs() < 1e-6
         );
         assert_eq!(cfg.full_charge_hold_ms, DEFAULT_FULL_CHARGE_HOLD_MS);
+        assert!(cfg.haptics_enabled);
+        assert!(cfg.haptic_hover_ticks);
+        assert!((cfg.haptic_strength - DEFAULT_HAPTIC_STRENGTH).abs() < 1e-6);
 
         cfg.primary_pad_max_spells = 4;
         cfg.switch_spell_on_hover = true;
         cfg.hard_press_charge_enabled = true;
         cfg.charge_pressure_threshold = 1.15;
         cfg.full_charge_hold_ms = 2100;
+        cfg.haptics_enabled = false;
+        cfg.haptic_hover_ticks = false;
+        cfg.haptic_strength = 0.45;
         Arc::make_mut(&mut cfg.custom_spell_names).insert(4000, "Custom Pebble".to_string());
         let serialized = toml::to_string_pretty(&cfg).expect("config should serialize");
         let parsed: ModConfig = toml::from_str(&serialized).expect("serialized config should parse");
@@ -234,6 +249,9 @@ mod tests {
         assert!(parsed.hard_press_charge_enabled);
         assert!((parsed.charge_pressure_threshold - 1.15).abs() < 1e-6);
         assert_eq!(parsed.full_charge_hold_ms, 2100);
+        assert!(!parsed.haptics_enabled);
+        assert!(!parsed.haptic_hover_ticks);
+        assert!((parsed.haptic_strength - 0.45).abs() < 1e-6);
         let parsed_state = parsed.to_state_config();
         assert!(parsed_state.hard_press_charge_enabled);
         assert!((parsed_state.charge_pressure_threshold - 1.15).abs() < 1e-6);

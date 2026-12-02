@@ -15,7 +15,7 @@ use eldenring::cs::{
 use eldenring::fd4::{FD4PadManager, FD4TaskData, InputType};
 use er_sc_core::{
     CastAction, CastButton, CastStateMachine, CatalystCapabilities, PadSide, TouchpadState,
-    WeaponStance, compact_attuned_spells, resolve_cast_button,
+    WeaponStance, compact_attuned_spells, resolve_cast_button, select_frame_haptic,
 };
 use fromsoftware_shared::{FromStatic, SharedTaskImpExt};
 use tracing::{debug, info};
@@ -82,37 +82,50 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         .map(|g| g.clone())
         .unwrap_or_default();
 
-    let (input, hid_attached, hid_backend, hid_open_devices, hid_reports_rx, hid_last_report_id, hid_last_error) =
-        match shared.hid.lock() {
-            Ok(h) => {
-                let fresh = h
-                    .last_report_at
-                    .is_some_and(|t| t.elapsed() <= STALE_HID_TIMEOUT);
-                let state = if fresh {
-                    h.state
-                } else {
-                    TouchpadState::default()
-                };
-                (
-                    state,
-                    h.open_device_count > 0,
-                    h.backend.clone(),
-                    h.open_device_count,
-                    h.total_reports,
-                    h.last_report_id,
-                    h.last_error.clone(),
-                )
-            }
-            Err(_) => (
-                TouchpadState::default(),
-                false,
-                "Lock error".to_string(),
-                0,
-                0,
-                None,
-                None,
-            ),
-        };
+    let (
+        input,
+        hid_attached,
+        hid_backend,
+        hid_open_devices,
+        hid_reports_rx,
+        hid_last_report_id,
+        hid_last_error,
+        hid_haptics_ok,
+        hid_haptics_status,
+    ) = match shared.hid.lock() {
+        Ok(h) => {
+            let fresh = h
+                .last_report_at
+                .is_some_and(|t| t.elapsed() <= STALE_HID_TIMEOUT);
+            let state = if fresh {
+                h.state
+            } else {
+                TouchpadState::default()
+            };
+            (
+                state,
+                h.open_device_count > 0,
+                h.backend.clone(),
+                h.open_device_count,
+                h.total_reports,
+                h.last_report_id,
+                h.last_error.clone(),
+                h.haptics_ok,
+                h.haptics_status.clone(),
+            )
+        }
+        Err(_) => (
+            TouchpadState::default(),
+            false,
+            "Lock error".to_string(),
+            0,
+            0,
+            None,
+            None,
+            false,
+            "Lock error".to_string(),
+        ),
+    };
 
     let now = Instant::now();
     let dt_ms = local
@@ -168,6 +181,8 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
             hud.diag.hid_reports_rx = hid_reports_rx;
             hud.diag.hid_last_report_id = hid_last_report_id;
             hud.diag.hid_last_error = hid_last_error;
+            hud.diag.hid_haptics_ok = hid_haptics_ok;
+            hud.diag.hid_haptics_status = hid_haptics_status;
         }
         return;
     }
@@ -302,6 +317,11 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         from_state_machine: bool,
     }
 
+    let sm_intent = match cast_action {
+        CastAction::Inject(intent) => Some(intent),
+        CastAction::None => None,
+    };
+
     let effective_cast = match cast_action {
         CastAction::Inject(intent) => Some(EffectiveCast {
             source_pad: intent.source_pad,
@@ -334,6 +354,8 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
 
     let mut active_cast_for_hud = None;
     let mut active_cast_charge_locked = false;
+    let mut sm_cast_succeeded = false;
+    let mut sm_cast_blocked = false;
 
     if let Some(ref cast) = effective_cast
         && let Some(spell) = attuned_spells.get(cast.compact_idx)
@@ -355,6 +377,13 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
                     equip_magic.selected_slot = spell.raw_slot_index as i32;
                     active_cast_for_hud = Some((cast.source_pad, cast.compact_idx));
                     active_cast_charge_locked = cast.is_charge_locked;
+                    if cast.from_state_machine {
+                        if spell.has_enough_fp {
+                            sm_cast_succeeded = true;
+                        } else {
+                            sm_cast_blocked = true;
+                        }
+                    }
                     if cast.is_new_press || cast.charge_lock_engaged {
                         let btn = button.label();
                         let suffix = if cast.is_charge_locked {
@@ -392,6 +421,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
             None => {
                 if cast.from_state_machine {
                     local.sm.cancel_active_cast();
+                    sm_cast_blocked = true;
                 }
                 if cast.is_new_press {
                     local.last_cast_summary = format!("No matching catalyst for {}", spell.name);
@@ -417,6 +447,19 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
                 "Switched default spell on hover"
             );
         }
+    }
+
+    if let Some((pad, event)) = select_frame_haptic(
+        sm_intent,
+        sm_cast_succeeded,
+        sm_cast_blocked,
+        cfg.split_order.primary_pad(),
+        local.sm.left.zone_crossed,
+        local.sm.right.zone_crossed,
+        cfg.haptics_enabled,
+        cfg.haptic_hover_ticks,
+    ) {
+        shared.send_haptic(pad, event, cfg.haptic_strength);
     }
 
     let active_raw_slot = equip_magic.selected_slot;
@@ -474,6 +517,8 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
             hid_reports_rx,
             hid_last_report_id,
             hid_last_error,
+            hid_haptics_ok,
+            hid_haptics_status,
         };
     }
 }
