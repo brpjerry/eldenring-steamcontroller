@@ -24,7 +24,7 @@ pub struct ModConfig {
     pub split_order: PadSplitOrder,
     /// How touchpad contact triggers casting (default: Click to cast, hold click to charge).
     pub trigger_mode: TriggerMode,
-    /// Normalized center deadzone radius (0.05..0.75).
+    /// Normalized center deadzone radius (`0.0..=0.75`, F9 slider `0.0..=0.65`).
     pub center_deadzone: f32,
     /// Angular hysteresis in degrees to prevent boundary flicker near diagonals.
     pub hysteresis_deg: f32,

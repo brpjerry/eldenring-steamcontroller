@@ -810,6 +810,41 @@ mod tests {
         assert_eq!(sm.hover_select_spell(), None);
         let _ = sm.step(&state_right(true, false, 0.0, 0.8), &enabled_cfg, 8, true);
         assert_eq!(sm.hover_select_spell(), None);
+
+        // Cast ends while thumb stays on a zone drifted to mid-cast -> keeps cast spell (no surprise switch).
+        let _ = sm.step(&state_right(false, false, 0.0, 0.0), &enabled_cfg, 8, true);
+        let _ = sm.step(&state_right(true, false, 0.0, -0.8), &enabled_cfg, 8, true);
+        assert_eq!(sm.hover_select_spell(), Some(0));
+        assert!(matches!(
+            sm.step(&state_right(true, true, 0.0, -0.8), &enabled_cfg, 8, true),
+            CastAction::Inject(i) if i.spell_index == 0 && i.is_new_press
+        ));
+        // Final min-pulse frame: thumb drifts to East (spell 2) while still clicked.
+        assert!(matches!(
+            sm.step(&state_right(true, true, 0.8, 0.0), &enabled_cfg, 8, true),
+            CastAction::Inject(i) if i.spell_index == 0 && !i.is_new_press
+        ));
+        assert_eq!(sm.hover_select_spell(), None);
+        // Click released on next frame while thumb stays on East -> active cast ends without unexpected switch.
+        assert_eq!(
+            sm.step(&state_right(true, false, 0.8, 0.0), &enabled_cfg, 8, true),
+            CastAction::None
+        );
+        assert_eq!(sm.hover_select_spell(), None);
+        // Moving to a fresh zone (South, spell 4) on the exact frame a cast ends switches immediately.
+        assert!(matches!(
+            sm.step(&state_right(true, true, 0.8, 0.0), &enabled_cfg, 8, true),
+            CastAction::Inject(i) if i.spell_index == 2 && i.is_new_press
+        ));
+        assert!(matches!(
+            sm.step(&state_right(true, false, 0.8, 0.0), &enabled_cfg, 8, true),
+            CastAction::Inject(i) if i.spell_index == 2 && !i.is_new_press
+        ));
+        assert_eq!(
+            sm.step(&state_right(true, false, 0.0, 0.8), &enabled_cfg, 8, true),
+            CastAction::None
+        );
+        assert_eq!(sm.hover_select_spell(), Some(4));
     }
 
     // Bugs caught: 0, False positives: 0
