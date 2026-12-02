@@ -110,17 +110,24 @@ pub struct StateConfig {
 }
 
 impl StateConfig {
-    /// Returns the effective Stage 2 pressure threshold, clamped into `[0.05, MAX_PRESSURE]`
-    /// and strictly above `pressure_click_threshold` (by at least `MIN_STAGE2_PRESSURE_GAP`)
-    /// whenever soft-press is active.
-    pub fn effective_charge_pressure_threshold(&self) -> f32 {
-        let min_stage2 = if self.pressure_click_threshold > 0.0 {
+    /// Returns the lower bound for Stage 2's pressure threshold.
+    ///
+    /// In [`TriggerMode::Click`] with a positive `pressure_click_threshold`, Stage 2 stays
+    /// strictly above Stage 1 by `MIN_STAGE2_PRESSURE_GAP`; in non-Click modes, `pressure_click_threshold`
+    /// does not trigger Stage 1 and therefore does not constrain Stage 2.
+    pub fn min_charge_pressure_threshold(&self) -> f32 {
+        if self.trigger_mode == TriggerMode::Click && self.pressure_click_threshold > 0.0 {
             (self.pressure_click_threshold + MIN_STAGE2_PRESSURE_GAP).min(MAX_PRESSURE)
         } else {
             MIN_STAGE2_PRESSURE_GAP
-        };
+        }
+    }
+
+    /// Returns the effective Stage 2 pressure threshold, clamped into
+    /// `[min_charge_pressure_threshold(), MAX_PRESSURE]`.
+    pub fn effective_charge_pressure_threshold(&self) -> f32 {
         self.charge_pressure_threshold
-            .clamp(min_stage2, MAX_PRESSURE)
+            .clamp(self.min_charge_pressure_threshold(), MAX_PRESSURE)
     }
 
     /// Returns the effective Stage 2 full-charge hold duration clamped to
@@ -596,7 +603,8 @@ impl CastStateMachine {
             && sample.touched
             && (sample.clicked
                 || effective_charge_pressed
-                || (cfg.pressure_click_threshold > 0.0
+                || (cfg.trigger_mode == TriggerMode::Click
+                    && cfg.pressure_click_threshold > 0.0
                     && sample.pressure >= cfg.pressure_click_threshold));
 
         let (start_spell, pad_spell_count) = pad_spell_slice(
@@ -1283,6 +1291,19 @@ mod tests {
         cfg.pressure_click_threshold = MAX_PRESSURE;
         cfg.charge_pressure_threshold = 3.0;
         assert!((cfg.effective_charge_pressure_threshold() - MAX_PRESSURE).abs() < 1e-6);
+
+        // Non-Click modes ignore Click-only soft-press threshold so hidden Click settings
+        // never constrain Stage 2 in TouchRelease or TouchImmediate.
+        for mode in [TriggerMode::TouchRelease, TriggerMode::TouchImmediate] {
+            let non_click = StateConfig {
+                trigger_mode: mode,
+                pressure_click_threshold: 1.0,
+                charge_pressure_threshold: 0.70,
+                ..Default::default()
+            };
+            assert!((non_click.min_charge_pressure_threshold() - MIN_STAGE2_PRESSURE_GAP).abs() < 1e-6);
+            assert!((non_click.effective_charge_pressure_threshold() - 0.70).abs() < 1e-6);
+        }
     }
 
     // Bugs caught: 0, False positives: 0

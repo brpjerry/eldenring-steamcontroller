@@ -23,7 +23,8 @@ pub struct ModConfig {
     pub secondary_pad_enabled: bool,
     /// Which pad receives the first spell slots (default: RightFirst).
     pub split_order: PadSplitOrder,
-    /// How touchpad contact triggers casting (default: Click to cast, hold click to charge).
+    /// How touchpad contact selects and/or casts spells (default: Click to cast, hold click to
+    /// charge; `HoverOnly` only switches the active spell slot).
     pub trigger_mode: TriggerMode,
     /// When true, rotate all spell sectors clockwise by `(360 / N) / 2` degrees (e.g. 4 spells
     /// align to NE/SE/SW/NW corner quadrants). Default: false.

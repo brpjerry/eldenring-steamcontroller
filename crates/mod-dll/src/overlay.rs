@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use er_sc_core::{
     CastHand, HapticEvent, MAX_FULL_CHARGE_HOLD_MS, MAX_PRESSURE, MAX_PRIMARY_PAD_SPELLS,
-    MIN_FULL_CHARGE_HOLD_MS, MIN_STAGE2_PRESSURE_GAP, PadOverlayActivity, PadSample, PadSide,
+    MIN_FULL_CHARGE_HOLD_MS, PadOverlayActivity, PadSample, PadSide,
     PadSplitOrder, PadZoneSpec, TriggerMode, ZoneGeometry, clamp_to_rounded_square, dynamic_zones,
     ease_out_fade_alpha, pad_spell_slice, resolve_cast_button, rounded_square_sector_samples,
     select_shared_overlay_pad, wedge_anchor_from_samples,
@@ -462,14 +462,9 @@ impl SpellWheelOverlay {
                         *dirty = true;
                     }
                     if cfg.hard_press_charge_enabled {
-                        let min_stage2 = if cfg.pressure_click_threshold > 0.0 {
-                            (cfg.pressure_click_threshold + MIN_STAGE2_PRESSURE_GAP)
-                                .min(MAX_PRESSURE)
-                        } else {
-                            MIN_STAGE2_PRESSURE_GAP
-                        };
-                        let mut stage2_display =
-                            cfg.to_state_config().effective_charge_pressure_threshold();
+                        let state_cfg = cfg.to_state_config();
+                        let min_stage2 = state_cfg.min_charge_pressure_threshold();
+                        let mut stage2_display = state_cfg.effective_charge_pressure_threshold();
                         if ui
                             .slider_config("Hard-Press Charge Threshold", min_stage2, MAX_PRESSURE)
                             .display_format("%.2f")
@@ -478,8 +473,7 @@ impl SpellWheelOverlay {
                             cfg.charge_pressure_threshold = stage2_display;
                             *dirty = true;
                         }
-                        let mut hold_ms =
-                            cfg.to_state_config().effective_full_charge_hold_ms() as i32;
+                        let mut hold_ms = state_cfg.effective_full_charge_hold_ms() as i32;
                         if ui
                             .slider_config(
                                 "Full-Charge Hold (ms)",
