@@ -15,7 +15,8 @@ use eldenring::cs::{
 use eldenring::fd4::{FD4PadManager, FD4TaskData, InputType};
 use er_sc_core::{
     CastAction, CastButton, CastStateMachine, CatalystCapabilities, FrameHapticInput, PadSide,
-    TouchpadState, WeaponStance, compact_attuned_spells, resolve_cast_button, select_frame_haptic,
+    Slot1LockController, Slot1LockInput, TouchpadState, WeaponStance, active_cast_buttons,
+    compact_attuned_spells, resolve_cast_button, select_frame_haptic,
 };
 use fromsoftware_shared::{FromStatic, SharedTaskImpExt};
 use tracing::{debug, info};
@@ -28,6 +29,7 @@ const STALE_HID_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct GameTickState {
     sm: CastStateMachine,
+    slot1_lock: Slot1LockController,
     last_frame_at: Option<Instant>,
     last_left_touch: Option<Instant>,
     last_right_touch: Option<Instant>,
@@ -44,6 +46,7 @@ impl Default for GameTickState {
     fn default() -> Self {
         Self {
             sm: CastStateMachine::new(),
+            slot1_lock: Slot1LockController::new(),
             last_frame_at: None,
             last_left_touch: None,
             last_right_touch: None,
@@ -159,6 +162,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         let _ = local
             .sm
             .step_with_timing(&input, &cfg.to_state_config(), 0, false, dt_ms, |_| false);
+        local.slot1_lock.reset();
         local.last_left_touch = None;
         local.last_right_touch = None;
         local.manual_pulse_remaining = 0;
@@ -254,20 +258,25 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         })
         .collect();
 
+    let cast_buttons = active_cast_buttons(stance, right_catalyst, left_catalyst);
     let pad_man = unsafe { FD4PadManager::instance_mut() }.ok();
-    let (allow_polling, attack_vidx, strong_attack_vidx, guard_vidx, skill_vidx) =
+    let (allow_polling, physical_cast_held, attack_vidx, strong_attack_vidx, guard_vidx, skill_vidx) =
         match pad_man.as_deref() {
             Some(pm) if !pm.is_back_ground_window => match pm.get_in_game_pad() {
                 Some(pad) => (
                     pad.allow_polling,
+                    cast_buttons
+                        .into_iter()
+                        .flatten()
+                        .any(|btn| pad.poll_digital_input(cast_button_to_user_input_key(btn))),
                     resolve_digital_vidx(pad, UserInputKey::Attack),
                     resolve_digital_vidx(pad, UserInputKey::StrongAttack),
                     resolve_digital_vidx(pad, UserInputKey::Guard),
                     resolve_digital_vidx(pad, UserInputKey::Skill),
                 ),
-                None => (false, None, None, None, None),
+                None => (false, false, None, None, None, None),
             },
-            _ => (false, None, None, None, None),
+            _ => (false, false, None, None, None, None),
         };
 
     if !local.logged_vidx
@@ -354,6 +363,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
 
     let mut active_cast_for_hud = None;
     let mut active_cast_charge_locked = false;
+    let mut cast_injected = false;
     let mut sm_cast_succeeded = false;
     let mut sm_cast_blocked = false;
 
@@ -374,6 +384,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
                     && let Some(in_game_pad) = pm.get_in_game_pad_mut()
                     && inject_digital_key(in_game_pad, input_key)
                 {
+                    cast_injected = true;
                     equip_magic.selected_slot = spell.raw_slot_index as i32;
                     active_cast_for_hud = Some((cast.source_pad, cast.compact_idx));
                     active_cast_charge_locked = cast.is_charge_locked;
@@ -434,9 +445,19 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
                 }
             }
         }
-    } else if effective_cast.is_none()
-        && let Some(compact_idx) = local.sm.hover_select_spell()
-        && let Some(spell) = attuned_spells.get(compact_idx)
+    }
+
+    if let Some(compact_idx) = local.slot1_lock.step(Slot1LockInput {
+        lock_enabled: cfg.lock_slot1_default_spell,
+        trigger_mode: cfg.trigger_mode,
+        attuned_spell_count: attuned_spells.len(),
+        allow_update: allow_polling && !settings_open,
+        cast_active: cast_injected,
+        hovered_spell: local.sm.active_hover_spell(),
+        hover_edge_spell: local.sm.hover_select_spell(),
+        physical_cast_held,
+        dt_ms,
+    }) && let Some(spell) = attuned_spells.get(compact_idx)
     {
         let raw_slot = spell.raw_slot_index as i32;
         let prev_raw_slot = equip_magic.selected_slot;
@@ -446,7 +467,8 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
                 spell = %spell.name,
                 prev_raw_slot,
                 raw_slot = spell.raw_slot_index,
-                "Switched default spell on hover"
+                lock_slot1 = cfg.lock_slot1_default_spell,
+                "Updated active spell slot"
             );
         }
     }

@@ -56,11 +56,15 @@ impl CatalystCapabilities {
         }
     }
 
+    pub fn can_cast_any(self) -> bool {
+        self.can_sorcery || self.can_incantation
+    }
+
     pub fn can_cast(self, school: SpellSchool) -> bool {
         match school {
             SpellSchool::Sorcery => self.can_sorcery,
             SpellSchool::Incantation => self.can_incantation,
-            SpellSchool::Other => self.can_sorcery || self.can_incantation,
+            SpellSchool::Other => self.can_cast_any(),
         }
     }
 }
@@ -189,6 +193,31 @@ pub fn resolve_cast_button(
             PadSide::Right => Some(right_button_for_stance(stance, right, left)),
             PadSide::Left => Some(left_hand_button(left, stance)),
         },
+    }
+}
+
+/// Returns the physical shoulder buttons (`R1`/`R2`/`L1`/`L2`) that trigger a spell cast for
+/// the active grip stance and equipped catalysts. Non-catalyst melee weapons, shields, and
+/// sheathed off-hands are omitted so actions like shield block (`L1`) or melee swings do not
+/// count as spell-cast holds.
+pub fn active_cast_buttons(
+    stance: WeaponStance,
+    right: CatalystCapabilities,
+    left: CatalystCapabilities,
+) -> [Option<CastButton>; 2] {
+    match stance {
+        WeaponStance::OneHanded => [
+            right.can_cast_any().then(|| right_hand_button(right)),
+            left.can_cast_any().then(|| left_hand_button(left, stance)),
+        ],
+        WeaponStance::TwoHandRight => [
+            right.can_cast_any().then(|| right_hand_button(right)),
+            None,
+        ],
+        WeaponStance::TwoHandLeft => [
+            left.can_cast_any().then(|| left_hand_button(left, stance)),
+            None,
+        ],
     }
 }
 
@@ -557,6 +586,42 @@ mod tests {
                 seal(),
             ),
             Some(CastButton::LeftLight)
+        );
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn active_cast_buttons_excludes_non_catalysts_and_sheathed_hands() {
+        let css = carian_sorcery_sword();
+        // Staff right + shield/sword left -> only R1 is a cast button (L1 shield block excluded).
+        assert_eq!(
+            active_cast_buttons(WeaponStance::OneHanded, staff(), plain_sword()),
+            [Some(CastButton::RightLight), None]
+        );
+        // Staff right + Seal left -> R1 and L1.
+        assert_eq!(
+            active_cast_buttons(WeaponStance::OneHanded, staff(), seal()),
+            [Some(CastButton::RightLight), Some(CastButton::LeftLight)]
+        );
+        // 2H Right Staff sheaths off-hand Seal -> only R1.
+        assert_eq!(
+            active_cast_buttons(WeaponStance::TwoHandRight, staff(), seal()),
+            [Some(CastButton::RightLight), None]
+        );
+        // 2H Left Carian Sorcery Sword -> only R2.
+        assert_eq!(
+            active_cast_buttons(WeaponStance::TwoHandLeft, staff(), css),
+            [Some(CastButton::RightHeavy), None]
+        );
+        // 1H Sword right + Carian Sorcery Sword left -> only L2.
+        assert_eq!(
+            active_cast_buttons(WeaponStance::OneHanded, plain_sword(), css),
+            [None, Some(CastButton::LeftSkill)]
+        );
+        // Dual non-catalysts -> none.
+        assert_eq!(
+            active_cast_buttons(WeaponStance::OneHanded, plain_sword(), plain_sword()),
+            [None, None]
         );
     }
 }
