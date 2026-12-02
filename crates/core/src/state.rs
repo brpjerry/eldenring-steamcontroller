@@ -99,6 +99,9 @@ pub struct StateConfig {
     /// When true, lock Elden Ring's default active spell to Slot 1 (`compact_index == 0`) for
     /// shoulder-button casts and exclude Slot 1 from the trackpad wheel.
     pub lock_slot1_default_spell: bool,
+    /// When true, replace pure catalyst Heavy Attack (`R2`) with casting/charging Slot 2
+    /// (`compact_index == 1`) and exclude Slot 2 from the trackpad wheel.
+    pub catalyst_heavy_casts_slot2: bool,
     /// When true, rotate all spell sectors clockwise by `(360 / N) / 2` degrees (e.g. 4 spells
     /// align to NE/SE/SW/NW corner quadrants).
     pub rotate_zones_half_step: bool,
@@ -156,6 +159,7 @@ impl Default for StateConfig {
             split_order: PadSplitOrder::RightFirst,
             trigger_mode: TriggerMode::Click,
             lock_slot1_default_spell: false,
+            catalyst_heavy_casts_slot2: false,
             rotate_zones_half_step: false,
             center_deadzone: DEFAULT_CENTER_DEADZONE,
             hysteresis_deg: 6.0,
@@ -309,6 +313,8 @@ pub struct Slot1LockController {
     restore_grace_ms: f32,
     last_hovered_spell: Option<usize>,
     hold_through_lift: bool,
+    post_cast_grace: bool,
+    deferred_hover_spell: Option<usize>,
 }
 
 impl Slot1LockController {
@@ -320,6 +326,8 @@ impl Slot1LockController {
         self.restore_grace_ms = 0.0;
         self.last_hovered_spell = None;
         self.hold_through_lift = false;
+        self.post_cast_grace = false;
+        self.deferred_hover_spell = None;
     }
 
     /// Returns `Some(compact_spell_index)` when `EquipMagicData.selected_slot` should be set
@@ -337,24 +345,39 @@ impl Slot1LockController {
         }
 
         if !input.lock_enabled {
+            if input.cast_active {
+                if let Some(edge) = input.hover_edge_spell {
+                    self.deferred_hover_spell = Some(edge);
+                }
+                return None;
+            }
+            let deferred = self.deferred_hover_spell.take();
             self.reset();
-            return if input.cast_active {
-                None
-            } else {
-                input.hover_edge_spell
-            };
+            return input.hover_edge_spell.or(deferred);
         }
+
+        self.deferred_hover_spell = None;
 
         if input.cast_active {
             self.restore_grace_ms = SLOT1_RESTORE_GRACE_MS;
-            self.last_hovered_spell = None;
+            self.post_cast_grace = true;
             self.hold_through_lift = false;
             return None;
         }
 
         if input.trigger_mode == TriggerMode::HoverOnly {
             if let Some(spell_idx) = input.hovered_spell {
-                if Some(spell_idx) != self.last_hovered_spell && !input.physical_cast_held {
+                let hover_changed = Some(spell_idx) != self.last_hovered_spell;
+                if self.post_cast_grace && !hover_changed && !input.physical_cast_held {
+                    // Thumb stayed stationary on the pre-cast spell while an R2/touchpad cast
+                    // finished: preserve the cast spell across the roll/recovery buffer window.
+                    self.restore_grace_ms = (self.restore_grace_ms - dt_ms).max(0.0);
+                    if self.restore_grace_ms > 0.0 {
+                        return None;
+                    }
+                }
+                self.post_cast_grace = false;
+                if hover_changed && !input.physical_cast_held {
                     self.restore_grace_ms = 0.0;
                 }
                 self.last_hovered_spell = Some(spell_idx);
@@ -368,6 +391,7 @@ impl Slot1LockController {
             }
 
             self.last_hovered_spell = None;
+            self.post_cast_grace = false;
             if input.physical_cast_held {
                 if self.hold_through_lift {
                     // Player lifted finger off the trackpad while continuously holding the same
@@ -394,6 +418,7 @@ impl Slot1LockController {
         // preserve the touchpad-cast slot across the post-cast buffer grace window.
         self.last_hovered_spell = None;
         self.hold_through_lift = false;
+        self.post_cast_grace = false;
         if input.physical_cast_held {
             self.restore_grace_ms = 0.0;
             return Some(0);
@@ -405,6 +430,209 @@ impl Slot1LockController {
             }
         }
         Some(0)
+    }
+}
+
+/// Inputs for [`HeavySlot2Controller::step`] on a single game tick.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HeavySlot2Input {
+    pub enabled: bool,
+    pub allow_update: bool,
+    pub attuned_spell_count: usize,
+    /// True when the active `R2`-hand weapon is a pure catalyst and a matching cast button
+    /// exists for Slot 2 (`resolve_heavy_slot2_cast_button(...).is_some()`).
+    pub eligible: bool,
+    /// True when physical `UserInputKey::StrongAttack` (`R2`) is currently held.
+    pub physical_strong_attack: bool,
+    /// True when an active catalyst cast button (`R1`/`L1`) is physically held.
+    pub physical_cast_held: bool,
+    /// True when a touchpad cast is actively injecting this frame.
+    pub touchpad_cast_active: bool,
+    /// True when an external selector (e.g. `HoverOnly` edge) is taking over `selected_slot`.
+    pub external_slot_override: bool,
+    /// True when `lock_slot1_default_spell` is enabled (`Slot1LockController` owns restoration).
+    pub lock_slot1_enabled: bool,
+    /// Current `EquipMagicData.selected_slot` (raw slot index) before this tick's updates.
+    pub current_raw_slot: i32,
+    /// Raw slot index of Attuned Spell Slot 2 (`attuned_spells[1].raw_slot_index as i32`).
+    pub slot2_raw_slot: i32,
+    /// Minimum injection pulse frames for quick `R2` taps.
+    pub min_pulse_frames: u8,
+    pub dt_ms: f32,
+}
+
+/// Output actions emitted by [`HeavySlot2Controller::step`] for a single game tick.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HeavySlot2Action {
+    /// Suppress `UserInputKey::StrongAttack` (`R2`) in `CSInGamePad` on this frame.
+    pub suppress_strong_attack: bool,
+    /// Select Slot 2 (`compact_index == 1`) and inject the resolved catalyst cast button.
+    pub cast_slot2: bool,
+    /// True on the rising frame of a new `R2` -> Slot 2 cast (for logging).
+    pub cast_started: bool,
+    /// Optional raw slot index to restore after `R2` releases when `lock_slot1_default_spell` is off.
+    pub restore_raw_slot: Option<i32>,
+}
+
+/// Manages replacing pure-catalyst Heavy Attack (`R2`) with casting & charging Attuned Spell
+/// Slot 2, including buffer-safe previous-slot restoration when `lock_slot1_default_spell` is off.
+#[derive(Debug, Default)]
+pub struct HeavySlot2Controller {
+    active: bool,
+    remaining_min_frames: u8,
+    prev_physical_strong_attack: bool,
+    suppress_until_release: bool,
+    saved_raw_slot: Option<i32>,
+    restore_grace_ms: f32,
+}
+
+impl HeavySlot2Controller {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn reset(&mut self) {
+        self.active = false;
+        self.remaining_min_frames = 0;
+        self.prev_physical_strong_attack = false;
+        self.suppress_until_release = false;
+        self.saved_raw_slot = None;
+        self.restore_grace_ms = 0.0;
+    }
+
+    pub fn step(&mut self, input: HeavySlot2Input) -> HeavySlot2Action {
+        let dt_ms = if input.dt_ms.is_finite() {
+            input.dt_ms.clamp(0.0, MAX_STEP_DT_MS)
+        } else {
+            0.0
+        };
+        let prev_r2 = self.prev_physical_strong_attack;
+        self.prev_physical_strong_attack = input.physical_strong_attack;
+
+        if !input.enabled || !input.allow_update || input.attuned_spell_count < 2 {
+            self.active = false;
+            self.remaining_min_frames = 0;
+            self.suppress_until_release = false;
+            self.saved_raw_slot = None;
+            self.restore_grace_ms = 0.0;
+            return HeavySlot2Action::default();
+        }
+
+        if !input.physical_strong_attack {
+            self.suppress_until_release = false;
+        }
+
+        if !input.eligible {
+            self.active = false;
+            self.remaining_min_frames = 0;
+            self.suppress_until_release = false;
+        }
+
+        if input.touchpad_cast_active {
+            // Touchpad cast takes priority; suppress R2 until release if an R2 hold was
+            // interrupted or started during the touchpad cast so the catalyst never bonks.
+            if input.eligible && input.physical_strong_attack && !prev_r2 {
+                self.suppress_until_release = true;
+            }
+            self.active = false;
+            self.remaining_min_frames = 0;
+            self.saved_raw_slot = None;
+            self.restore_grace_ms = 0.0;
+            return HeavySlot2Action {
+                suppress_strong_attack: self.suppress_until_release && input.physical_strong_attack,
+                ..Default::default()
+            };
+        }
+
+        let r2_rising = input.physical_strong_attack && !prev_r2;
+
+        if input.eligible && !self.active && r2_rising {
+            if input.external_slot_override || input.lock_slot1_enabled {
+                self.saved_raw_slot = None;
+            } else if self.saved_raw_slot.is_none()
+                && input.current_raw_slot != input.slot2_raw_slot
+            {
+                self.saved_raw_slot = Some(input.current_raw_slot);
+            }
+            self.active = true;
+            self.suppress_until_release = true;
+            self.remaining_min_frames = input.min_pulse_frames.max(1).saturating_sub(1);
+            self.restore_grace_ms = SLOT1_RESTORE_GRACE_MS;
+            return HeavySlot2Action {
+                suppress_strong_attack: true,
+                cast_slot2: true,
+                cast_started: true,
+                restore_raw_slot: None,
+            };
+        }
+
+        if self.active && input.eligible {
+            if input.external_slot_override {
+                self.saved_raw_slot = None;
+            }
+            if input.physical_strong_attack {
+                if r2_rising {
+                    self.remaining_min_frames = input.min_pulse_frames.max(1).saturating_sub(1);
+                } else {
+                    self.remaining_min_frames = self.remaining_min_frames.saturating_sub(1);
+                }
+                self.restore_grace_ms = SLOT1_RESTORE_GRACE_MS;
+                return HeavySlot2Action {
+                    suppress_strong_attack: true,
+                    cast_slot2: true,
+                    cast_started: r2_rising,
+                    restore_raw_slot: None,
+                };
+            }
+            if self.remaining_min_frames > 0 {
+                self.remaining_min_frames -= 1;
+                self.restore_grace_ms = SLOT1_RESTORE_GRACE_MS;
+                return HeavySlot2Action {
+                    suppress_strong_attack: false,
+                    cast_slot2: true,
+                    cast_started: false,
+                    restore_raw_slot: None,
+                };
+            }
+            self.active = false;
+        }
+
+        // Not actively casting Slot 2: restore the previous slot after buffer grace when
+        // `lock_slot1_default_spell` is off (`Slot1LockController` owns restoration when on).
+        let suppress = self.suppress_until_release && input.physical_strong_attack;
+        if input.lock_slot1_enabled {
+            self.saved_raw_slot = None;
+            self.restore_grace_ms = 0.0;
+            return HeavySlot2Action {
+                suppress_strong_attack: suppress,
+                ..Default::default()
+            };
+        }
+
+        let mut restore_raw_slot = None;
+        if self.saved_raw_slot.is_some() {
+            if input.external_slot_override || input.current_raw_slot != input.slot2_raw_slot {
+                self.saved_raw_slot = None;
+                self.restore_grace_ms = 0.0;
+            } else if input.physical_cast_held {
+                self.restore_grace_ms = 0.0;
+                restore_raw_slot = self.saved_raw_slot.take();
+            } else if self.restore_grace_ms > 0.0 {
+                self.restore_grace_ms = (self.restore_grace_ms - dt_ms).max(0.0);
+                if self.restore_grace_ms <= 0.0 {
+                    restore_raw_slot = self.saved_raw_slot.take();
+                }
+            } else {
+                restore_raw_slot = self.saved_raw_slot.take();
+            }
+        }
+
+        HeavySlot2Action {
+            suppress_strong_attack: suppress,
+            cast_slot2: false,
+            cast_started: false,
+            restore_raw_slot,
+        }
     }
 }
 
@@ -546,6 +774,7 @@ impl CastStateMachine {
             cfg.split_order,
             cfg.secondary_pad_enabled,
             cfg.lock_slot1_default_spell,
+            cfg.catalyst_heavy_casts_slot2,
         )
         .len();
         let (primary_pad, secondary_pad) = match cfg.split_order {
@@ -758,6 +987,7 @@ impl CastStateMachine {
             cfg.split_order,
             cfg.secondary_pad_enabled,
             cfg.lock_slot1_default_spell,
+            cfg.catalyst_heavy_casts_slot2,
         );
         let pad_spell_count = pad_spells.len();
 
@@ -2294,5 +2524,445 @@ mod tests {
             None
         );
         assert_eq!(hover_lock.step(base_hover), Some(0));
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn heavy_slot2_excludes_slot2_from_wheel_casts_and_restores_previous_slot() {
+        // 1) CastStateMachine excludes Slot 2 (index 1) from trackpad wheel when enabled.
+        let mut sm = CastStateMachine::new();
+        let cfg = StateConfig {
+            trigger_mode: TriggerMode::HoverOnly,
+            primary_pad_max_spells: 4,
+            lock_slot1_default_spell: false,
+            catalyst_heavy_casts_slot2: true,
+            ..Default::default()
+        };
+        // 5 spells with Slot 2 excluded -> Right pad has 4 zones [0, 2, 3, 4] (N, E, S, W).
+        let north = state_right(true, false, 0.0, -0.8);
+        let _ = sm.step(&north, &cfg, 5, true);
+        assert_eq!(sm.right.hovered_spell_index, Some(0));
+
+        let east = state_right(true, false, 0.8, 0.0);
+        let _ = sm.step(&east, &cfg, 5, true);
+        assert_eq!(sm.right.hovered_spell_index, Some(2));
+
+        // With BOTH Slot 1 and Slot 2 excluded, 6 spells -> Right pad has [2, 3, 4, 5].
+        let cfg_both = StateConfig {
+            lock_slot1_default_spell: true,
+            ..cfg
+        };
+        let _ = sm.step(&north, &cfg_both, 6, true);
+        assert_eq!(sm.right.hovered_spell_index, Some(2));
+        let _ = sm.step(&east, &cfg_both, 6, true);
+        assert_eq!(sm.right.hovered_spell_index, Some(3));
+
+        // 2) HeavySlot2Controller quick tap emits min_pulse_frames and restores prior slot after grace.
+        let mut ctrl = HeavySlot2Controller::new();
+        let base = HeavySlot2Input {
+            enabled: true,
+            allow_update: true,
+            attuned_spell_count: 5,
+            eligible: true,
+            current_raw_slot: 3, // Slot 4 selected before R2
+            slot2_raw_slot: 1,
+            min_pulse_frames: 2,
+            dt_ms: 100.0,
+            ..Default::default()
+        };
+        let a1 = ctrl.step(HeavySlot2Input {
+            physical_strong_attack: true,
+            ..base
+        });
+        assert_eq!(
+            a1,
+            HeavySlot2Action {
+                suppress_strong_attack: true,
+                cast_slot2: true,
+                cast_started: true,
+                restore_raw_slot: None,
+            }
+        );
+        // Released on frame 2: finishes remaining 1 min_pulse frame with selected_slot now on Slot 2.
+        let a2 = ctrl.step(HeavySlot2Input {
+            physical_strong_attack: false,
+            current_raw_slot: 1,
+            ..base
+        });
+        assert_eq!(
+            a2,
+            HeavySlot2Action {
+                suppress_strong_attack: false,
+                cast_slot2: true,
+                cast_started: false,
+                restore_raw_slot: None,
+            }
+        );
+        // 400ms elapsed (< 500ms grace): stays on Slot 2 for roll-buffered R2 cast.
+        let post_slot2 = HeavySlot2Input {
+            current_raw_slot: 1,
+            ..base
+        };
+        for _ in 0..4 {
+            assert_eq!(ctrl.step(post_slot2), HeavySlot2Action::default());
+        }
+        // 500ms elapsed: restores original raw slot 3.
+        assert_eq!(
+            ctrl.step(post_slot2),
+            HeavySlot2Action {
+                restore_raw_slot: Some(3),
+                ..Default::default()
+            }
+        );
+
+        // 3) Back-to-back R2 tap during grace preserves the ORIGINAL prior slot (3), NOT Slot 2 (1),
+        //    and pressing physical R1 during grace restores prior slot immediately.
+        let _ = ctrl.step(HeavySlot2Input {
+            physical_strong_attack: true,
+            current_raw_slot: 3,
+            ..base
+        });
+        let _ = ctrl.step(post_slot2); // finish min pulse
+        let _ = ctrl.step(post_slot2); // 100ms into grace (slot is still 1)
+        // Second R2 press while slot is still 1 -> must NOT clobber saved_raw_slot (3).
+        let b1 = ctrl.step(HeavySlot2Input {
+            physical_strong_attack: true,
+            current_raw_slot: 1,
+            ..base
+        });
+        assert!(b1.cast_slot2 && b1.cast_started && b1.suppress_strong_attack);
+        // Hold R2 for charging -> keeps suppressing StrongAttack and injecting cast_slot2.
+        let b2 = ctrl.step(HeavySlot2Input {
+            physical_strong_attack: true,
+            current_raw_slot: 1,
+            ..base
+        });
+        assert!(b2.cast_slot2 && !b2.cast_started && b2.suppress_strong_attack);
+        // Release R2 -> exits active on next idle frame, then physical R1 immediately restores slot 3.
+        let b3 = ctrl.step(HeavySlot2Input {
+            physical_cast_held: true,
+            current_raw_slot: 1,
+            ..base
+        });
+        assert_eq!(b3.restore_raw_slot, Some(3));
+
+        // 4) Manual slot switch (D-pad Up or HoverOnly override) during grace cancels prior-slot restore.
+        let _ = ctrl.step(HeavySlot2Input {
+            physical_strong_attack: true,
+            current_raw_slot: 3,
+            ..base
+        });
+        let _ = ctrl.step(post_slot2); // finish min pulse
+        assert_eq!(
+            ctrl.step(HeavySlot2Input {
+                external_slot_override: true,
+                current_raw_slot: 1,
+                ..base
+            }),
+            HeavySlot2Action::default()
+        );
+        for _ in 0..6 {
+            assert_eq!(ctrl.step(post_slot2), HeavySlot2Action::default());
+        }
+
+        // 5) Touchpad cast interrupting an active R2 hold keeps StrongAttack suppressed until R2 releases.
+        let _ = ctrl.step(HeavySlot2Input {
+            physical_strong_attack: true,
+            current_raw_slot: 3,
+            ..base
+        });
+        let interrupted = ctrl.step(HeavySlot2Input {
+            physical_strong_attack: true,
+            touchpad_cast_active: true,
+            current_raw_slot: 1,
+            ..base
+        });
+        assert_eq!(
+            interrupted,
+            HeavySlot2Action {
+                suppress_strong_attack: true,
+                cast_slot2: false,
+                cast_started: false,
+                restore_raw_slot: None,
+            }
+        );
+        // Even after touchpad cast ends, holding the same R2 stays suppressed and does not restart/bonk.
+        let still_held = ctrl.step(HeavySlot2Input {
+            physical_strong_attack: true,
+            touchpad_cast_active: false,
+            current_raw_slot: 4,
+            ..base
+        });
+        assert_eq!(
+            still_held,
+            HeavySlot2Action {
+                suppress_strong_attack: true,
+                cast_slot2: false,
+                cast_started: false,
+                restore_raw_slot: None,
+            }
+        );
+        // Releasing R2 clears suppression.
+        assert_eq!(ctrl.step(base), HeavySlot2Action::default());
+
+        // 6) With lock_slot1_enabled = true, HeavySlot2Controller defers restoration to Slot1LockController.
+        let locked_base = HeavySlot2Input {
+            lock_slot1_enabled: true,
+            ..base
+        };
+        let _ = ctrl.step(HeavySlot2Input {
+            physical_strong_attack: true,
+            ..locked_base
+        });
+        let _ = ctrl.step(HeavySlot2Input {
+            current_raw_slot: 1,
+            ..locked_base
+        });
+        for _ in 0..6 {
+            assert_eq!(
+                ctrl.step(HeavySlot2Input {
+                    current_raw_slot: 1,
+                    ..locked_base
+                }),
+                HeavySlot2Action::default()
+            );
+        }
+
+        // 7) Ineligible weapon (melee sword / weapon catalyst) passes R2 through untouched.
+        assert_eq!(
+            ctrl.step(HeavySlot2Input {
+                eligible: false,
+                physical_strong_attack: true,
+                ..base
+            }),
+            HeavySlot2Action::default()
+        );
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn heavy_slot2_hover_only_and_touchpad_edge_interactions() {
+        let base_heavy = HeavySlot2Input {
+            enabled: true,
+            allow_update: true,
+            attuned_spell_count: 5,
+            eligible: true,
+            current_raw_slot: 2, // Spell A (compact 2)
+            slot2_raw_slot: 1,
+            min_pulse_frames: 2,
+            dt_ms: 100.0,
+            ..Default::default()
+        };
+
+        // 1) HoverOnly + Lock Slot 1 OFF: sliding thumb from Spell A -> Spell B while holding R2
+        //    clears stale saved_raw_slot and replays the deferred hover switch to B on release.
+        let mut heavy = HeavySlot2Controller::new();
+        let mut lock = Slot1LockController::new();
+        let base_lock = Slot1LockInput {
+            lock_enabled: false,
+            trigger_mode: TriggerMode::HoverOnly,
+            attuned_spell_count: 5,
+            allow_update: true,
+            dt_ms: 100.0,
+            ..Default::default()
+        };
+        // Start holding R2 while Spell A (raw 2) is selected.
+        let h1 = heavy.step(HeavySlot2Input {
+            physical_strong_attack: true,
+            ..base_heavy
+        });
+        assert!(h1.cast_slot2);
+        assert_eq!(
+            lock.step(Slot1LockInput {
+                cast_active: true,
+                hovered_spell: Some(2),
+                ..base_lock
+            }),
+            None
+        );
+        // Slide thumb to Spell B (compact 3) while R2 is still held.
+        let h2 = heavy.step(HeavySlot2Input {
+            physical_strong_attack: true,
+            external_slot_override: true,
+            current_raw_slot: 1,
+            ..base_heavy
+        });
+        assert!(h2.cast_slot2);
+        assert_eq!(
+            lock.step(Slot1LockInput {
+                cast_active: true,
+                hovered_spell: Some(3),
+                hover_edge_spell: Some(3),
+                ..base_lock
+            }),
+            None
+        );
+        // Release R2 (min_pulse already satisfied during the 2-frame hold) -> emits deferred Spell B
+        // immediately and never restores stale Spell A after grace.
+        let h3 = heavy.step(HeavySlot2Input {
+            physical_strong_attack: false,
+            current_raw_slot: 1,
+            ..base_heavy
+        });
+        assert!(!h3.cast_slot2 && h3.restore_raw_slot.is_none());
+        assert_eq!(
+            lock.step(Slot1LockInput {
+                cast_active: false,
+                hovered_spell: Some(3),
+                hover_edge_spell: None,
+                ..base_lock
+            }),
+            Some(3)
+        );
+        for _ in 0..6 {
+            assert_eq!(
+                heavy.step(HeavySlot2Input {
+                    current_raw_slot: 3,
+                    ..base_heavy
+                }),
+                HeavySlot2Action::default()
+            );
+        }
+
+        // 2) HoverOnly + Lock Slot 1 ON: stationary thumb on Spell X (compact 2) while tapping R2
+        //    holds the 500ms buffer grace before returning to X, unless R1 is pressed or thumb moves.
+        let mut locked = Slot1LockController::new();
+        let locked_hover = Slot1LockInput {
+            lock_enabled: true,
+            trigger_mode: TriggerMode::HoverOnly,
+            attuned_spell_count: 5,
+            allow_update: true,
+            dt_ms: 100.0,
+            ..Default::default()
+        };
+        assert_eq!(
+            locked.step(Slot1LockInput {
+                hovered_spell: Some(2),
+                ..locked_hover
+            }),
+            Some(2)
+        );
+        // R2 cast active while thumb rests stationary on Spell X (2).
+        assert_eq!(
+            locked.step(Slot1LockInput {
+                cast_active: true,
+                hovered_spell: Some(2),
+                ..locked_hover
+            }),
+            None
+        );
+        // R2 ends: 400ms elapsed (< 500ms grace) with stationary thumb on 2 -> keeps Slot 2 (None).
+        for _ in 0..4 {
+            assert_eq!(
+                locked.step(Slot1LockInput {
+                    hovered_spell: Some(2),
+                    ..locked_hover
+                }),
+                None
+            );
+        }
+        // 500ms elapsed -> returns to hovered Spell X (2).
+        assert_eq!(
+            locked.step(Slot1LockInput {
+                hovered_spell: Some(2),
+                ..locked_hover
+            }),
+            Some(2)
+        );
+        // Pressing physical R1 during post-cast grace immediately selects hovered Spell X (2).
+        assert_eq!(
+            locked.step(Slot1LockInput {
+                cast_active: true,
+                hovered_spell: Some(2),
+                ..locked_hover
+            }),
+            None
+        );
+        assert_eq!(
+            locked.step(Slot1LockInput {
+                hovered_spell: Some(2),
+                physical_cast_held: true,
+                ..locked_hover
+            }),
+            Some(2)
+        );
+        // Moving thumb to a different spell Y (3) during post-cast grace selects Y immediately.
+        assert_eq!(
+            locked.step(Slot1LockInput {
+                cast_active: true,
+                hovered_spell: Some(2),
+                ..locked_hover
+            }),
+            None
+        );
+        assert_eq!(
+            locked.step(Slot1LockInput {
+                hovered_spell: Some(3),
+                ..locked_hover
+            }),
+            Some(3)
+        );
+
+        // 3) R2 rising edge during an active touchpad cast is suppressed until R2 releases (no bonk).
+        let mut r2_during_pad = HeavySlot2Controller::new();
+        let a_during = r2_during_pad.step(HeavySlot2Input {
+            physical_strong_attack: true,
+            touchpad_cast_active: true,
+            ..base_heavy
+        });
+        assert_eq!(
+            a_during,
+            HeavySlot2Action {
+                suppress_strong_attack: true,
+                cast_slot2: false,
+                cast_started: false,
+                restore_raw_slot: None,
+            }
+        );
+        // Touchpad cast finishes while R2 is still held -> stays suppressed without bonking.
+        let a_after = r2_during_pad.step(HeavySlot2Input {
+            physical_strong_attack: true,
+            touchpad_cast_active: false,
+            ..base_heavy
+        });
+        assert_eq!(
+            a_after,
+            HeavySlot2Action {
+                suppress_strong_attack: true,
+                cast_slot2: false,
+                cast_started: false,
+                restore_raw_slot: None,
+            }
+        );
+        assert_eq!(r2_during_pad.step(base_heavy), HeavySlot2Action::default());
+
+        // 4) Dropping eligible or allow_update mid-hold clears active cast and suppression cleanly.
+        let _ = r2_during_pad.step(HeavySlot2Input {
+            physical_strong_attack: true,
+            ..base_heavy
+        });
+        assert_eq!(
+            r2_during_pad.step(HeavySlot2Input {
+                physical_strong_attack: true,
+                eligible: false,
+                current_raw_slot: 1,
+                ..base_heavy
+            }),
+            HeavySlot2Action::default()
+        );
+        let _ = r2_during_pad.step(base_heavy);
+        let _ = r2_during_pad.step(HeavySlot2Input {
+            physical_strong_attack: true,
+            ..base_heavy
+        });
+        assert_eq!(
+            r2_during_pad.step(HeavySlot2Input {
+                physical_strong_attack: true,
+                allow_update: false,
+                current_raw_slot: 1,
+                ..base_heavy
+            }),
+            HeavySlot2Action::default()
+        );
     }
 }

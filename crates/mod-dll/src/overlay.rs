@@ -12,8 +12,8 @@ use er_sc_core::{
     CastHand, HapticEvent, MAX_FULL_CHARGE_HOLD_MS, MAX_PRESSURE, MAX_PRIMARY_PAD_SPELLS,
     MIN_FULL_CHARGE_HOLD_MS, PadOverlayActivity, PadSample, PadSide,
     PadSplitOrder, PadZoneSpec, TriggerMode, ZoneGeometry, clamp_to_rounded_square, dynamic_zones,
-    ease_out_fade_alpha, pad_spell_indices, resolve_cast_button, rounded_square_sector_samples,
-    select_shared_overlay_pad, wedge_anchor_from_samples,
+    ease_out_fade_alpha, pad_spell_indices, resolve_cast_button, resolve_heavy_slot2_cast_button,
+    rounded_square_sector_samples, select_shared_overlay_pad, wedge_anchor_from_samples,
 };
 use hudhook::imgui::{
     Condition, Context, DrawListMut, FontConfig, FontGlyphRanges, FontId, FontSource, ImColor32,
@@ -202,6 +202,7 @@ impl SpellWheelOverlay {
                     cfg.split_order,
                     cfg.secondary_pad_enabled,
                     cfg.lock_slot1_default_spell,
+                    cfg.catalyst_heavy_casts_slot2,
                 );
                 let is_secondary = side != cfg.split_order.primary_pad();
                 if (is_secondary && !cfg.secondary_pad_enabled)
@@ -245,6 +246,7 @@ impl SpellWheelOverlay {
             cfg.split_order,
             cfg.secondary_pad_enabled,
             cfg.lock_slot1_default_spell,
+            cfg.catalyst_heavy_casts_slot2,
         );
         let l_spells = pad_spell_indices(
             PadSide::Left,
@@ -253,6 +255,7 @@ impl SpellWheelOverlay {
             cfg.split_order,
             cfg.secondary_pad_enabled,
             cfg.lock_slot1_default_spell,
+            cfg.catalyst_heavy_casts_slot2,
         );
         let base_opacity = cfg.overlay.opacity.clamp(0.0, 1.0);
         let right_activity = PadOverlayActivity {
@@ -397,6 +400,12 @@ impl SpellWheelOverlay {
                 if ui.checkbox(
                     "Lock Slot 1 to Default Spell",
                     &mut cfg.lock_slot1_default_spell,
+                ) {
+                    *dirty = true;
+                }
+                if ui.checkbox(
+                    "Catalyst Heavy Attack (R2) Casts Slot 2",
+                    &mut cfg.catalyst_heavy_casts_slot2,
                 ) {
                     *dirty = true;
                 }
@@ -748,6 +757,8 @@ impl SpellWheelOverlay {
                         };
                         let lock_tag = if cfg.lock_slot1_default_spell && spell.compact_index == 0 {
                             " [LOCKED]"
+                        } else if cfg.catalyst_heavy_casts_slot2 && spell.compact_index == 1 {
+                            " [R2]"
                         } else {
                             ""
                         };
@@ -1210,12 +1221,32 @@ fn draw_trackpad_overlay(
                 .and_then(|z| z.spell)
         })
         .or_else(|| {
-            snap.attuned_spells.first().filter(|s| {
-                cfg.lock_slot1_default_spell && s.raw_slot_index as i32 == snap.active_raw_slot
-            })
+            snap.attuned_spells
+                .first()
+                .filter(|s| {
+                    cfg.lock_slot1_default_spell && s.raw_slot_index as i32 == snap.active_raw_slot
+                })
+                .or_else(|| {
+                    snap.attuned_spells.get(1).filter(|s| {
+                        cfg.catalyst_heavy_casts_slot2
+                            && s.raw_slot_index as i32 == snap.active_raw_slot
+                    })
+                })
         });
 
-    let hand_hint: String = if !cfg.trigger_mode.casts_from_touchpad() {
+    let hand_hint: String = if banner_spell.is_some_and(|s| {
+        cfg.catalyst_heavy_casts_slot2
+            && s.compact_index == 1
+            && resolve_heavy_slot2_cast_button(
+                snap.diag.stance,
+                snap.diag.right_catalyst,
+                snap.diag.left_catalyst,
+                s.school,
+            )
+            .is_some()
+    }) {
+        "R2".to_string()
+    } else if !cfg.trigger_mode.casts_from_touchpad() {
         "HOVER SELECT".to_string()
     } else {
         match cfg.cast_hand {

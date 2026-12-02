@@ -60,6 +60,12 @@ impl CatalystCapabilities {
         self.can_sorcery || self.can_incantation
     }
 
+    /// True for dedicated non-weapon catalysts (Glintstone Staves and Sacred Seals) whose heavy
+    /// attack (`R2`) is normally a melee bonk rather than a weapon swing or weapon-catalyst cast.
+    pub fn is_pure_catalyst(self) -> bool {
+        self.can_cast_any() && !self.is_weapon_catalyst
+    }
+
     pub fn can_cast(self, school: SpellSchool) -> bool {
         match school {
             SpellSchool::Sorcery => self.can_sorcery,
@@ -219,6 +225,41 @@ pub fn active_cast_buttons(
             None,
         ],
     }
+}
+
+/// Resolves which cast button to inject when intercepting heavy attack (`R2` / `StrongAttack`)
+/// to cast Attuned Spell Slot 2.
+///
+/// Only activates when the hand controlled by `R2` (`left` in `TwoHandLeft`, `right` otherwise)
+/// holds a **pure** non-weapon catalyst (Glintstone Staff or Sacred Seal) so normal melee weapons,
+/// shields, bare hands, and hybrid weapon catalysts (e.g. Carian Sorcery Sword) keep their native
+/// `R2` behavior completely untouched.
+///
+/// If the active `R2`-hand pure catalyst can cast `slot2_school`, returns `Some(RightLight)`
+/// (`R1`, which casts right-hand or two-handed catalysts). In `OneHanded` stance, if the
+/// right-hand pure catalyst is a different school than `slot2_school` (e.g. Staff RH + Seal LH
+/// with an Incantation in Slot 2), falls back to the off-hand catalyst button when it can cast
+/// `slot2_school`. Returns `None` if no active catalyst can cast `slot2_school`.
+pub fn resolve_heavy_slot2_cast_button(
+    stance: WeaponStance,
+    right: CatalystCapabilities,
+    left: CatalystCapabilities,
+    slot2_school: SpellSchool,
+) -> Option<CastButton> {
+    let r2_hand = match stance {
+        WeaponStance::TwoHandLeft => left,
+        WeaponStance::OneHanded | WeaponStance::TwoHandRight => right,
+    };
+    if !r2_hand.is_pure_catalyst() {
+        return None;
+    }
+    if r2_hand.can_cast(slot2_school) {
+        return Some(CastButton::RightLight);
+    }
+    if stance == WeaponStance::OneHanded && left.can_cast(slot2_school) {
+        return Some(left_hand_button(left, stance));
+    }
+    None
 }
 
 #[cfg(test)]
@@ -622,6 +663,112 @@ mod tests {
         assert_eq!(
             active_cast_buttons(WeaponStance::OneHanded, plain_sword(), plain_sword()),
             [None, None]
+        );
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn heavy_slot2_only_intercepts_pure_non_weapon_catalysts() {
+        let css = carian_sorcery_sword();
+
+        // 1H pure Staff right + Sorcery in Slot 2 -> intercepts R2 and casts via R1.
+        assert_eq!(
+            resolve_heavy_slot2_cast_button(
+                WeaponStance::OneHanded,
+                staff(),
+                plain_sword(),
+                SpellSchool::Sorcery,
+            ),
+            Some(CastButton::RightLight)
+        );
+        // 1H pure Seal right + Incantation in Slot 2 -> R1.
+        assert_eq!(
+            resolve_heavy_slot2_cast_button(
+                WeaponStance::OneHanded,
+                seal(),
+                plain_sword(),
+                SpellSchool::Incantation,
+            ),
+            Some(CastButton::RightLight)
+        );
+        // 1H pure Staff right + pure Seal left + Incantation in Slot 2 -> off-hand Seal L1.
+        assert_eq!(
+            resolve_heavy_slot2_cast_button(
+                WeaponStance::OneHanded,
+                staff(),
+                seal(),
+                SpellSchool::Incantation,
+            ),
+            Some(CastButton::LeftLight)
+        );
+        // 2H Right pure Staff sheaths off-hand Seal -> Incantation cannot cast, do not intercept.
+        assert_eq!(
+            resolve_heavy_slot2_cast_button(
+                WeaponStance::TwoHandRight,
+                staff(),
+                seal(),
+                SpellSchool::Incantation,
+            ),
+            None
+        );
+        // 2H Left pure Seal (even with Sword in right hand) -> R2 belongs to Seal, casts via R1.
+        assert_eq!(
+            resolve_heavy_slot2_cast_button(
+                WeaponStance::TwoHandLeft,
+                plain_sword(),
+                seal(),
+                SpellSchool::Incantation,
+            ),
+            Some(CastButton::RightLight)
+        );
+        // 1H plain Sword right + pure Seal left -> R2 is the Sword's heavy attack, NEVER intercept.
+        assert_eq!(
+            resolve_heavy_slot2_cast_button(
+                WeaponStance::OneHanded,
+                plain_sword(),
+                seal(),
+                SpellSchool::Incantation,
+            ),
+            None
+        );
+        // Weapon catalyst (Carian Sorcery Sword) in R2 hand (1H, 2H-R, or 2H-L) -> NEVER intercept.
+        assert_eq!(
+            resolve_heavy_slot2_cast_button(
+                WeaponStance::OneHanded,
+                css,
+                seal(),
+                SpellSchool::Sorcery,
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_heavy_slot2_cast_button(
+                WeaponStance::TwoHandLeft,
+                staff(),
+                css,
+                SpellSchool::Sorcery,
+            ),
+            None
+        );
+        // Pure Staff alone with Incantation in Slot 2 -> school mismatch, do not intercept.
+        assert_eq!(
+            resolve_heavy_slot2_cast_button(
+                WeaponStance::OneHanded,
+                staff(),
+                plain_sword(),
+                SpellSchool::Incantation,
+            ),
+            None
+        );
+        // Dual-school pure Staff casts both schools on R1.
+        assert_eq!(
+            resolve_heavy_slot2_cast_button(
+                WeaponStance::OneHanded,
+                dual_staff(),
+                plain_sword(),
+                SpellSchool::Incantation,
+            ),
+            Some(CastButton::RightLight)
         );
     }
 }
