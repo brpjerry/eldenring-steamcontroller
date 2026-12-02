@@ -4,6 +4,7 @@
 //! and before `InGameStep` / `ChrIns_PreBehavior`), so spell-slot changes and injected
 //! virtual cast button presses are processed natively by the engine on the same frame.
 
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -27,8 +28,11 @@ const STALE_HID_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct GameTickState {
     sm: CastStateMachine,
+    last_frame_at: Option<Instant>,
     last_left_touch: Option<Instant>,
     last_right_touch: Option<Instant>,
+    left_peak_pressure: f32,
+    right_peak_pressure: f32,
     manual_pulse_remaining: u8,
     manual_pulse_spell: Option<usize>,
     manual_pulse_first: bool,
@@ -40,8 +44,11 @@ impl Default for GameTickState {
     fn default() -> Self {
         Self {
             sm: CastStateMachine::new(),
+            last_frame_at: None,
             last_left_touch: None,
             last_right_touch: None,
+            left_peak_pressure: 0.0,
+            right_peak_pressure: 0.0,
             manual_pulse_remaining: 0,
             manual_pulse_spell: None,
             manual_pulse_first: false,
@@ -108,11 +115,25 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         };
 
     let now = Instant::now();
-    if input.connected && input.left.touched {
-        local.last_left_touch = Some(now);
+    let dt_ms = local
+        .last_frame_at
+        .map_or(1000.0 / 60.0, |t| t.elapsed().as_secs_f32() * 1000.0);
+    local.last_frame_at = Some(now);
+
+    if shared.reset_peak_pressure.swap(false, Ordering::AcqRel) {
+        local.left_peak_pressure = 0.0;
+        local.right_peak_pressure = 0.0;
     }
-    if input.connected && input.right.touched {
-        local.last_right_touch = Some(now);
+
+    if input.connected {
+        if input.left.touched {
+            local.last_left_touch = Some(now);
+            local.left_peak_pressure = local.left_peak_pressure.max(input.left.pressure);
+        }
+        if input.right.touched {
+            local.last_right_touch = Some(now);
+            local.right_peak_pressure = local.right_peak_pressure.max(input.right.pressure);
+        }
     }
 
     let settings_open = shared.settings_open.lock().map(|g| *g).unwrap_or(false);
@@ -122,7 +143,9 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         .is_some_and(|w| w.main_player.is_some());
 
     if !in_game {
-        let _ = local.sm.step(&input, &cfg.to_state_config(), 0, false);
+        let _ = local
+            .sm
+            .step_with_timing(&input, &cfg.to_state_config(), 0, false, dt_ms, |_| false);
         local.last_left_touch = None;
         local.last_right_touch = None;
         local.manual_pulse_remaining = 0;
@@ -138,6 +161,8 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
             hud.controller_connected = input.connected;
             hud.left_sample = input.left;
             hud.right_sample = input.right;
+            hud.left_peak_pressure = local.left_peak_pressure;
+            hud.right_peak_pressure = local.right_peak_pressure;
             hud.diag.hid_backend = hid_backend;
             hud.diag.hid_open_devices = hid_open_devices;
             hud.diag.hid_reports_rx = hid_reports_rx;
@@ -255,21 +280,50 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
     }
 
     let state_cfg = cfg.to_state_config();
-    let cast_action = local.sm.step(
+    let cast_action = local.sm.step_with_timing(
         &input,
         &state_cfg,
         attuned_spells.len(),
         allow_polling && !settings_open,
+        dt_ms,
+        |idx| {
+            attuned_spells
+                .get(idx)
+                .is_some_and(|s| s.chargeable && s.has_enough_fp)
+        },
     );
 
-    let effective_cast: Option<(PadSide, usize, bool)> = match cast_action {
-        CastAction::Inject(intent) => Some((intent.source_pad, intent.spell_index, intent.is_new_press)),
+    struct EffectiveCast {
+        source_pad: PadSide,
+        compact_idx: usize,
+        is_new_press: bool,
+        is_charge_locked: bool,
+        charge_lock_engaged: bool,
+        from_state_machine: bool,
+    }
+
+    let effective_cast = match cast_action {
+        CastAction::Inject(intent) => Some(EffectiveCast {
+            source_pad: intent.source_pad,
+            compact_idx: intent.spell_index,
+            is_new_press: intent.is_new_press,
+            is_charge_locked: intent.is_charge_locked,
+            charge_lock_engaged: intent.charge_lock_engaged,
+            from_state_machine: true,
+        }),
         CastAction::None => {
             if local.manual_pulse_remaining > 0 && allow_polling {
                 local.manual_pulse_remaining -= 1;
                 let is_first = local.manual_pulse_first;
                 local.manual_pulse_first = false;
-                local.manual_pulse_spell.map(|idx| (PadSide::Right, idx, is_first))
+                local.manual_pulse_spell.map(|idx| EffectiveCast {
+                    source_pad: PadSide::Right,
+                    compact_idx: idx,
+                    is_new_press: is_first,
+                    is_charge_locked: false,
+                    charge_lock_engaged: false,
+                    from_state_machine: false,
+                })
             } else {
                 local.manual_pulse_spell = None;
                 local.manual_pulse_first = false;
@@ -279,13 +333,14 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
     };
 
     let mut active_cast_for_hud = None;
+    let mut active_cast_charge_locked = false;
 
-    if let Some((source_pad, compact_idx, is_new_press)) = effective_cast
-        && let Some(spell) = attuned_spells.get(compact_idx)
+    if let Some(ref cast) = effective_cast
+        && let Some(spell) = attuned_spells.get(cast.compact_idx)
     {
         match resolve_cast_button(
             cfg.cast_hand,
-            source_pad,
+            cast.source_pad,
             spell.school,
             stance,
             right_catalyst,
@@ -298,27 +353,47 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
                     && inject_digital_key(in_game_pad, input_key)
                 {
                     equip_magic.selected_slot = spell.raw_slot_index as i32;
-                    active_cast_for_hud = Some((source_pad, compact_idx));
-                    if is_new_press {
+                    active_cast_for_hud = Some((cast.source_pad, cast.compact_idx));
+                    active_cast_charge_locked = cast.is_charge_locked;
+                    if cast.is_new_press || cast.charge_lock_engaged {
                         let btn = button.label();
+                        let suffix = if cast.is_charge_locked {
+                            " [FULL CHARGE]"
+                        } else {
+                            ""
+                        };
                         local.last_cast_summary = format!(
-                            "{} (slot {}, {})",
+                            "{} (slot {}, {}){}",
                             spell.name,
                             spell.raw_slot_index + 1,
-                            btn
+                            btn,
+                            suffix
                         );
-                        debug!(
-                            spell = %spell.name,
-                            raw_slot = spell.raw_slot_index,
-                            button = btn,
-                            stance = stance.label(),
-                            "Triggered immediate spell cast"
-                        );
+                        if cast.charge_lock_engaged {
+                            debug!(
+                                spell = %spell.name,
+                                raw_slot = spell.raw_slot_index,
+                                button = btn,
+                                hold_ms = state_cfg.effective_full_charge_hold_ms(),
+                                "Engaged Stage 2 full-charge cast lock"
+                            );
+                        } else {
+                            debug!(
+                                spell = %spell.name,
+                                raw_slot = spell.raw_slot_index,
+                                button = btn,
+                                stance = stance.label(),
+                                "Triggered immediate spell cast"
+                            );
+                        }
                     }
                 }
             }
             None => {
-                if is_new_press {
+                if cast.from_state_machine {
+                    local.sm.cancel_active_cast();
+                }
+                if cast.is_new_press {
                     local.last_cast_summary = format!("No matching catalyst for {}", spell.name);
                     debug!(
                         spell = %spell.name,
@@ -345,6 +420,11 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
     }
 
     let active_raw_slot = equip_magic.selected_slot;
+    let active_charge_progress = if active_cast_charge_locked {
+        local.sm.active_charge_progress()
+    } else {
+        0.0
+    };
 
     if let Ok(mut hud) = shared.hud.lock() {
         hud.in_game = true;
@@ -360,11 +440,19 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         hud.right_sample = local.sm.right.sample;
         hud.left_effective_clicked = local.sm.left.effective_clicked;
         hud.right_effective_clicked = local.sm.right.effective_clicked;
+        hud.left_charge_pressed = local.sm.left.effective_charge_pressed;
+        hud.right_charge_pressed = local.sm.right.effective_charge_pressed;
+        hud.left_charge_locked = local.sm.left.is_charge_locked;
+        hud.right_charge_locked = local.sm.right.is_charge_locked;
+        hud.left_peak_pressure = local.left_peak_pressure;
+        hud.right_peak_pressure = local.right_peak_pressure;
         hud.left_hovered_zone = local.sm.left.hovered_zone;
         hud.right_hovered_zone = local.sm.right.hovered_zone;
         hud.left_hovered_spell = local.sm.left.hovered_spell_index;
         hud.right_hovered_spell = local.sm.right.hovered_spell_index;
         hud.active_cast = active_cast_for_hud;
+        hud.active_cast_charge_locked = active_cast_charge_locked;
+        hud.active_cast_charge_progress = active_charge_progress;
         hud.last_left_touch = local.last_left_touch;
         hud.last_right_touch = local.last_right_touch;
 

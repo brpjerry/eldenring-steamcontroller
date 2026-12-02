@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -49,6 +50,12 @@ pub struct HudSnapshot {
     pub right_sample: PadSample,
     pub left_effective_clicked: bool,
     pub right_effective_clicked: bool,
+    pub left_charge_pressed: bool,
+    pub right_charge_pressed: bool,
+    pub left_charge_locked: bool,
+    pub right_charge_locked: bool,
+    pub left_peak_pressure: f32,
+    pub right_peak_pressure: f32,
     pub left_hovered_zone: Option<usize>,
     pub right_hovered_zone: Option<usize>,
     pub left_hovered_spell: Option<usize>,
@@ -56,6 +63,10 @@ pub struct HudSnapshot {
 
     /// Currently casting `(source_pad, compacted_spell_index)`, if any.
     pub active_cast: Option<(PadSide, usize)>,
+    /// True while `active_cast` is latched into a Stage 2 full-charge hold.
+    pub active_cast_charge_locked: bool,
+    /// Normalized `0.0..=1.0` elapsed progress of the latched Stage 2 full-charge hold.
+    pub active_cast_charge_progress: f32,
     pub last_left_touch: Option<Instant>,
     pub last_right_touch: Option<Instant>,
 
@@ -98,6 +109,8 @@ pub struct SharedState {
     pub settings_open: Mutex<bool>,
     /// Optional manual test-cast triggered from the F9 diagnostics panel (`compacted_spell_idx`).
     pub manual_test_cast: Mutex<Option<usize>>,
+    /// One-shot flag set from F9 to clear peak pressure calibration readouts.
+    pub reset_peak_pressure: AtomicBool,
 }
 
 impl SharedState {
@@ -109,6 +122,7 @@ impl SharedState {
             hud: Mutex::new(HudSnapshot::default()),
             settings_open: Mutex::new(false),
             manual_test_cast: Mutex::new(None),
+            reset_peak_pressure: AtomicBool::new(false),
         })
     }
 }

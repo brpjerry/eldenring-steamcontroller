@@ -4,8 +4,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use er_sc_core::{
-    CastHand, DEFAULT_CENTER_DEADZONE, DEFAULT_PRIMARY_PAD_MAX_SPELLS,
-    DEFAULT_TRACKPAD_CORNER_RATIO, MAX_PRIMARY_PAD_SPELLS, PadSplitOrder, StateConfig, TriggerMode,
+    CastHand, DEFAULT_CENTER_DEADZONE, DEFAULT_CHARGE_PRESSURE_THRESHOLD,
+    DEFAULT_FULL_CHARGE_HOLD_MS, DEFAULT_PRIMARY_PAD_MAX_SPELLS, DEFAULT_TRACKPAD_CORNER_RATIO,
+    MAX_PRIMARY_PAD_SPELLS, PadSplitOrder, StateConfig, TriggerMode,
 };
 use serde::{Deserialize, Serialize};
 
@@ -30,6 +31,13 @@ pub struct ModConfig {
     pub hysteresis_deg: f32,
     /// Optional pressure threshold (0.0 = disabled, hardware click bit only).
     pub pressure_click_threshold: f32,
+    /// When true, pressing harder past `charge_pressure_threshold` automatically latches a
+    /// full-charge cast on chargeable spells.
+    pub hard_press_charge_enabled: bool,
+    /// Stage 2 normalized pressure threshold (`0.05..=2.0`, strictly above Stage 1).
+    pub charge_pressure_threshold: f32,
+    /// Duration (milliseconds) to hold the cast input when Stage 2 full-charge lock engages.
+    pub full_charge_hold_ms: u32,
     /// Minimum number of game ticks to hold the injected cast button on a tap.
     pub min_cast_pulse_frames: u8,
     /// When true, hovering over a spell zone switches Elden Ring's equipped active spell.
@@ -54,6 +62,9 @@ impl Default for ModConfig {
             center_deadzone: DEFAULT_CENTER_DEADZONE,
             hysteresis_deg: 6.0,
             pressure_click_threshold: 0.0,
+            hard_press_charge_enabled: false,
+            charge_pressure_threshold: DEFAULT_CHARGE_PRESSURE_THRESHOLD,
+            full_charge_hold_ms: DEFAULT_FULL_CHARGE_HOLD_MS,
             min_cast_pulse_frames: 4,
             switch_spell_on_hover: false,
             settings_toggle_vk: 0x78, // VK_F9
@@ -75,6 +86,9 @@ impl ModConfig {
             center_deadzone: self.center_deadzone,
             hysteresis_deg: self.hysteresis_deg,
             pressure_click_threshold: self.pressure_click_threshold,
+            hard_press_charge_enabled: self.hard_press_charge_enabled,
+            charge_pressure_threshold: self.charge_pressure_threshold,
+            full_charge_hold_ms: self.full_charge_hold_ms,
             min_cast_pulse_frames: self.min_cast_pulse_frames,
             switch_spell_on_hover: self.switch_spell_on_hover,
         }
@@ -199,9 +213,17 @@ mod tests {
         assert_eq!(cfg.trigger_mode, TriggerMode::Click);
         assert!((cfg.center_deadzone - DEFAULT_CENTER_DEADZONE).abs() < 1e-6);
         assert!(!cfg.switch_spell_on_hover);
+        assert!(!cfg.hard_press_charge_enabled);
+        assert!(
+            (cfg.charge_pressure_threshold - DEFAULT_CHARGE_PRESSURE_THRESHOLD).abs() < 1e-6
+        );
+        assert_eq!(cfg.full_charge_hold_ms, DEFAULT_FULL_CHARGE_HOLD_MS);
 
         cfg.primary_pad_max_spells = 4;
         cfg.switch_spell_on_hover = true;
+        cfg.hard_press_charge_enabled = true;
+        cfg.charge_pressure_threshold = 1.15;
+        cfg.full_charge_hold_ms = 2100;
         Arc::make_mut(&mut cfg.custom_spell_names).insert(4000, "Custom Pebble".to_string());
         let serialized = toml::to_string_pretty(&cfg).expect("config should serialize");
         let parsed: ModConfig = toml::from_str(&serialized).expect("serialized config should parse");
@@ -209,6 +231,13 @@ mod tests {
         assert_eq!(parsed.primary_pad_max_spells, 4);
         assert!(parsed.switch_spell_on_hover);
         assert!(parsed.to_state_config().switch_spell_on_hover);
+        assert!(parsed.hard_press_charge_enabled);
+        assert!((parsed.charge_pressure_threshold - 1.15).abs() < 1e-6);
+        assert_eq!(parsed.full_charge_hold_ms, 2100);
+        let parsed_state = parsed.to_state_config();
+        assert!(parsed_state.hard_press_charge_enabled);
+        assert!((parsed_state.charge_pressure_threshold - 1.15).abs() < 1e-6);
+        assert_eq!(parsed_state.full_charge_hold_ms, 2100);
         assert_eq!(
             parsed.custom_spell_names.get(&4000).map(String::as_str),
             Some("Custom Pebble")
