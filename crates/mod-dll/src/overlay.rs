@@ -4,6 +4,7 @@
 use std::f32::consts::PI;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -432,14 +433,6 @@ impl SpellWheelOverlay {
                     .display_format("%.2f (0=click bit)")
                     .build(&mut cfg.pressure_click_threshold)
                 {
-                    let min_stage2 = if cfg.pressure_click_threshold > 0.0 {
-                        (cfg.pressure_click_threshold + MIN_STAGE2_PRESSURE_GAP).min(MAX_PRESSURE)
-                    } else {
-                        MIN_STAGE2_PRESSURE_GAP
-                    };
-                    if cfg.charge_pressure_threshold < min_stage2 {
-                        cfg.charge_pressure_threshold = min_stage2;
-                    }
                     *dirty = true;
                 }
                 if ui.checkbox(
@@ -454,22 +447,17 @@ impl SpellWheelOverlay {
                     } else {
                         MIN_STAGE2_PRESSURE_GAP
                     };
-                    let clamped_s2 = cfg.charge_pressure_threshold.clamp(min_stage2, MAX_PRESSURE);
-                    if (clamped_s2 - cfg.charge_pressure_threshold).abs() > f32::EPSILON {
-                        cfg.charge_pressure_threshold = clamped_s2;
-                        *dirty = true;
-                    }
+                    let mut stage2_display =
+                        cfg.to_state_config().effective_charge_pressure_threshold();
                     if ui
                         .slider_config("Hard-Press Charge Threshold", min_stage2, MAX_PRESSURE)
                         .display_format("%.2f")
-                        .build(&mut cfg.charge_pressure_threshold)
+                        .build(&mut stage2_display)
                     {
+                        cfg.charge_pressure_threshold = stage2_display;
                         *dirty = true;
                     }
-                    let mut hold_ms = cfg
-                        .full_charge_hold_ms
-                        .clamp(MIN_FULL_CHARGE_HOLD_MS, MAX_FULL_CHARGE_HOLD_MS)
-                        as i32;
+                    let mut hold_ms = cfg.to_state_config().effective_full_charge_hold_ms() as i32;
                     if ui
                         .slider_config(
                             "Full-Charge Hold (ms)",
@@ -495,10 +483,8 @@ impl SpellWheelOverlay {
                     ),
                 );
                 ui.same_line();
-                if ui.small_button("Reset Peak")
-                    && let Ok(mut reset) = self.shared.reset_peak_pressure.lock()
-                {
-                    *reset = true;
+                if ui.small_button("Reset Peak") {
+                    self.shared.reset_peak_pressure.store(true, Ordering::Release);
                 }
 
                 ui.separator();

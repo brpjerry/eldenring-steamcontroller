@@ -4,6 +4,7 @@
 //! and before `InGameStep` / `ChrIns_PreBehavior`), so spell-slot changes and injected
 //! virtual cast button presses are processed natively by the engine on the same frame.
 
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -119,10 +120,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         .map_or(1000.0 / 60.0, |t| t.elapsed().as_secs_f32() * 1000.0);
     local.last_frame_at = Some(now);
 
-    if let Ok(mut reset) = shared.reset_peak_pressure.lock()
-        && *reset
-    {
-        *reset = false;
+    if shared.reset_peak_pressure.swap(false, Ordering::AcqRel) {
         local.left_peak_pressure = 0.0;
         local.right_peak_pressure = 0.0;
     }
@@ -376,7 +374,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
                                 spell = %spell.name,
                                 raw_slot = spell.raw_slot_index,
                                 button = btn,
-                                hold_ms = cfg.full_charge_hold_ms,
+                                hold_ms = state_cfg.effective_full_charge_hold_ms(),
                                 "Engaged Stage 2 full-charge cast lock"
                             );
                         } else {

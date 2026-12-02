@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -109,7 +110,7 @@ pub struct SharedState {
     /// Optional manual test-cast triggered from the F9 diagnostics panel (`compacted_spell_idx`).
     pub manual_test_cast: Mutex<Option<usize>>,
     /// One-shot flag set from F9 to clear peak pressure calibration readouts.
-    pub reset_peak_pressure: Mutex<bool>,
+    pub reset_peak_pressure: AtomicBool,
 }
 
 impl SharedState {
@@ -121,7 +122,7 @@ impl SharedState {
             hud: Mutex::new(HudSnapshot::default()),
             settings_open: Mutex::new(false),
             manual_test_cast: Mutex::new(None),
-            reset_peak_pressure: Mutex::new(false),
+            reset_peak_pressure: AtomicBool::new(false),
         })
     }
 }

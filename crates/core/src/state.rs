@@ -120,6 +120,13 @@ impl StateConfig {
         self.charge_pressure_threshold
             .clamp(min_stage2, MAX_PRESSURE)
     }
+
+    /// Returns the effective Stage 2 full-charge hold duration clamped to
+    /// `[MIN_FULL_CHARGE_HOLD_MS, MAX_FULL_CHARGE_HOLD_MS]`.
+    pub fn effective_full_charge_hold_ms(&self) -> u32 {
+        self.full_charge_hold_ms
+            .clamp(MIN_FULL_CHARGE_HOLD_MS, MAX_FULL_CHARGE_HOLD_MS)
+    }
 }
 
 impl Default for StateConfig {
@@ -279,10 +286,7 @@ impl CastStateMachine {
         } else {
             0.0
         };
-        let charge_target_ms = cfg
-            .full_charge_hold_ms
-            .clamp(MIN_FULL_CHARGE_HOLD_MS, MAX_FULL_CHARGE_HOLD_MS)
-            as f32;
+        let charge_target_ms = cfg.effective_full_charge_hold_ms() as f32;
 
         if !input.connected {
             self.left = PadRuntimeState::default();
@@ -566,7 +570,10 @@ impl CastStateMachine {
                 }
             }
             TriggerMode::TouchRelease => {
-                if stage2_rising && let Some(idx) = hovered_spell_index {
+                if stage2_rising
+                    && !state.touch_release_consumed
+                    && let Some(idx) = hovered_spell_index
+                {
                     state.touch_release_consumed = true;
                     state.prev_armed_spell = None;
                     Some(PendingCast {
@@ -1391,7 +1398,16 @@ mod tests {
                 charge_lock_engaged: true,
             })
         );
-        // Easing pressure while still touching, then lifting, must NOT interrupt with a duplicate lift-cast!
+        // Easing pressure while still touching, dipping below Stage 2 hysteresis, and squeezing
+        // past Stage 2 again must NOT interrupt or restart the latched cast.
+        assert!(matches!(
+            sm.step_with_timing(&state_right_p(true, false, 0.0, -0.8, 0.30), &cfg, 4, true, 16.67, |_| true),
+            CastAction::Inject(i) if i.spell_index == 0 && !i.is_new_press && i.is_charge_locked && !i.charge_lock_engaged
+        ));
+        assert!(matches!(
+            sm.step_with_timing(&state_right_p(true, false, 0.0, -0.8, 0.95), &cfg, 4, true, 16.67, |_| true),
+            CastAction::Inject(i) if i.spell_index == 0 && !i.is_new_press && i.is_charge_locked && !i.charge_lock_engaged
+        ));
         assert!(matches!(
             sm.step_with_timing(&state_right_p(true, false, 0.0, -0.8, 0.30), &cfg, 4, true, 16.67, |_| true),
             CastAction::Inject(i) if i.spell_index == 0 && !i.is_new_press && i.is_charge_locked
@@ -1399,6 +1415,53 @@ mod tests {
         assert!(matches!(
             sm.step_with_timing(&state_right_p(false, false, 0.0, 0.0, 0.0), &cfg, 4, true, 16.67, |_| true),
             CastAction::Inject(i) if i.spell_index == 0 && !i.is_new_press && i.is_charge_locked
+        ));
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn stage2_re_squeeze_during_click_lock_does_not_restart_and_deadzone_slide_fallback_starts_cast() {
+        let mut sm = CastStateMachine::new();
+        let cfg = StateConfig {
+            trigger_mode: TriggerMode::Click,
+            hard_press_charge_enabled: true,
+            pressure_click_threshold: 0.45,
+            charge_pressure_threshold: 0.85,
+            full_charge_hold_ms: 1000,
+            min_cast_pulse_frames: 2,
+            ..Default::default()
+        };
+
+        // Click in the center deadzone (no spell), slide out to East (spell 1) while still clicked,
+        // then squeeze past Stage 2 -> fallback path starts a latched full-charge cast cleanly.
+        assert_eq!(
+            sm.step_with_timing(&state_right_p(true, true, 0.0, 0.0, 0.60), &cfg, 4, true, 20.0, |_| true),
+            CastAction::None
+        );
+        assert_eq!(
+            sm.step_with_timing(&state_right_p(true, true, 0.8, 0.0, 0.60), &cfg, 4, true, 20.0, |_| true),
+            CastAction::None
+        );
+        assert_eq!(
+            sm.step_with_timing(&state_right_p(true, true, 0.8, 0.0, 0.95), &cfg, 4, true, 20.0, |_| true),
+            CastAction::Inject(CastIntent {
+                source_pad: PadSide::Right,
+                spell_index: 1,
+                is_new_press: true,
+                is_charge_locked: true,
+                charge_lock_engaged: true,
+            })
+        );
+
+        // Pressure dips below Stage 2 exit (0.82) while still clicked, then squeezes past Stage 2 again:
+        // must keep holding smoothly without interrupting or re-emitting charge_lock_engaged.
+        assert!(matches!(
+            sm.step_with_timing(&state_right_p(true, true, 0.8, 0.0, 0.60), &cfg, 4, true, 20.0, |_| true),
+            CastAction::Inject(i) if i.spell_index == 1 && !i.is_new_press && i.is_charge_locked && !i.charge_lock_engaged
+        ));
+        assert!(matches!(
+            sm.step_with_timing(&state_right_p(true, true, 0.8, 0.0, 0.98), &cfg, 4, true, 20.0, |_| true),
+            CastAction::Inject(i) if i.spell_index == 1 && !i.is_new_press && i.is_charge_locked && !i.charge_lock_engaged
         ));
     }
 }
