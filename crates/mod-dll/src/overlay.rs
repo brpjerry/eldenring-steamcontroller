@@ -8,8 +8,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use er_sc_core::{
-    CastHand, MAX_PRIMARY_PAD_SPELLS, PadOverlayActivity, PadSample, PadSide, PadSplitOrder,
-    PadZoneSpec, TriggerMode, ZoneGeometry, clamp_to_rounded_square, dynamic_zones,
+    CastHand, MAX_FULL_CHARGE_HOLD_MS, MAX_PRESSURE, MAX_PRIMARY_PAD_SPELLS,
+    MIN_FULL_CHARGE_HOLD_MS, MIN_STAGE2_PRESSURE_GAP, PadOverlayActivity, PadSample, PadSide,
+    PadSplitOrder, PadZoneSpec, TriggerMode, ZoneGeometry, clamp_to_rounded_square, dynamic_zones,
     ease_out_fade_alpha, pad_spell_slice, resolve_cast_button, rounded_square_sector_samples,
     select_shared_overlay_pad, wedge_anchor_from_samples,
 };
@@ -427,11 +428,77 @@ impl SpellWheelOverlay {
                     *dirty = true;
                 }
                 if ui
-                    .slider_config("Soft-Press Threshold", 0.0, 1.0)
+                    .slider_config("Soft-Press Threshold", 0.0, 1.50)
                     .display_format("%.2f (0=click bit)")
                     .build(&mut cfg.pressure_click_threshold)
                 {
+                    let min_stage2 = if cfg.pressure_click_threshold > 0.0 {
+                        (cfg.pressure_click_threshold + MIN_STAGE2_PRESSURE_GAP).min(MAX_PRESSURE)
+                    } else {
+                        MIN_STAGE2_PRESSURE_GAP
+                    };
+                    if cfg.charge_pressure_threshold < min_stage2 {
+                        cfg.charge_pressure_threshold = min_stage2;
+                    }
                     *dirty = true;
+                }
+                if ui.checkbox(
+                    "Press Harder to Charge Cast",
+                    &mut cfg.hard_press_charge_enabled,
+                ) {
+                    *dirty = true;
+                }
+                if cfg.hard_press_charge_enabled {
+                    let min_stage2 = if cfg.pressure_click_threshold > 0.0 {
+                        (cfg.pressure_click_threshold + MIN_STAGE2_PRESSURE_GAP).min(MAX_PRESSURE)
+                    } else {
+                        MIN_STAGE2_PRESSURE_GAP
+                    };
+                    let clamped_s2 = cfg.charge_pressure_threshold.clamp(min_stage2, MAX_PRESSURE);
+                    if (clamped_s2 - cfg.charge_pressure_threshold).abs() > f32::EPSILON {
+                        cfg.charge_pressure_threshold = clamped_s2;
+                        *dirty = true;
+                    }
+                    if ui
+                        .slider_config("Hard-Press Charge Threshold", min_stage2, MAX_PRESSURE)
+                        .display_format("%.2f")
+                        .build(&mut cfg.charge_pressure_threshold)
+                    {
+                        *dirty = true;
+                    }
+                    let mut hold_ms = cfg
+                        .full_charge_hold_ms
+                        .clamp(MIN_FULL_CHARGE_HOLD_MS, MAX_FULL_CHARGE_HOLD_MS)
+                        as i32;
+                    if ui
+                        .slider_config(
+                            "Full-Charge Hold (ms)",
+                            MIN_FULL_CHARGE_HOLD_MS as i32,
+                            MAX_FULL_CHARGE_HOLD_MS as i32,
+                        )
+                        .display_format("%d ms")
+                        .build(&mut hold_ms)
+                    {
+                        cfg.full_charge_hold_ms = (hold_ms as u32)
+                            .clamp(MIN_FULL_CHARGE_HOLD_MS, MAX_FULL_CHARGE_HOLD_MS);
+                        *dirty = true;
+                    }
+                }
+                ui.text_colored(
+                    [0.82, 0.76, 0.62, 1.0],
+                    format!(
+                        "Pressure  R: {:.2} (peak {:.2})  |  L: {:.2} (peak {:.2})",
+                        snap.right_sample.pressure,
+                        snap.right_peak_pressure,
+                        snap.left_sample.pressure,
+                        snap.left_peak_pressure,
+                    ),
+                );
+                ui.same_line();
+                if ui.small_button("Reset Peak")
+                    && let Ok(mut reset) = self.shared.reset_peak_pressure.lock()
+                {
+                    *reset = true;
                 }
 
                 ui.separator();
@@ -561,21 +628,27 @@ impl SpellWheelOverlay {
                         snap.current_fp, snap.max_fp, snap.unlocked_magic_slots, snap.active_raw_slot
                     ));
                     ui.text(format!(
-                        "R Pad: t={} c={} ({:+.2},{:+.2}) p={:.2} z={:?}",
+                        "R Pad: t={} c={} s2={} lk={} ({:+.2},{:+.2}) p={:.2} pk={:.2} z={:?}",
                         snap.right_sample.touched as u8,
                         snap.right_sample.clicked as u8,
+                        snap.right_charge_pressed as u8,
+                        snap.right_charge_locked as u8,
                         snap.right_sample.x,
                         snap.right_sample.y,
                         snap.right_sample.pressure,
+                        snap.right_peak_pressure,
                         snap.right_hovered_zone,
                     ));
                     ui.text(format!(
-                        "L Pad: t={} c={} ({:+.2},{:+.2}) p={:.2} z={:?}",
+                        "L Pad: t={} c={} s2={} lk={} ({:+.2},{:+.2}) p={:.2} pk={:.2} z={:?}",
                         snap.left_sample.touched as u8,
                         snap.left_sample.clicked as u8,
+                        snap.left_charge_pressed as u8,
+                        snap.left_charge_locked as u8,
                         snap.left_sample.x,
                         snap.left_sample.y,
                         snap.left_sample.pressure,
+                        snap.left_peak_pressure,
                         snap.left_hovered_zone,
                     ));
                     ui.text(format!(
@@ -954,6 +1027,9 @@ fn draw_trackpad_overlay(
         draw_diamond(draw, pt, diamond_r, diamond_col);
     }
 
+    let pad_casting = snap.active_cast.is_some_and(|(p, _)| p == side);
+    let pad_charge_locked = pad_casting && snap.active_cast_charge_locked;
+
     // Layer 5: Center deadzone medallion (covers wedge apexes cleanly for zero seam artifacts).
     if inner_r > 0.0 {
         let centered_hover = sample.touched && hovered_zone.is_none();
@@ -979,6 +1055,17 @@ fn draw_trackpad_overlay(
             .thickness((0.9 * scale).max(0.8))
             .num_segments(40)
             .build();
+        }
+        if pad_charge_locked {
+            draw_arc(
+                draw,
+                center,
+                inner_r + 1.5 * scale,
+                snap.active_cast_charge_progress.clamp(0.05, 1.0),
+                rgba(1.0, 0.89 + 0.07 * pulse, 0.46 + 0.10 * pulse, 0.96 * alpha),
+                (2.8 * scale).max(2.0),
+                36,
+            );
         }
 
         if hovered_zone.is_some() {
@@ -1088,16 +1175,21 @@ fn draw_trackpad_overlay(
         }
     };
 
-    let sub_line = format!(
-        "{}  |  {}  |  FP {}/{}",
-        match side {
-            PadSide::Right => "R PAD",
-            PadSide::Left => "L PAD",
-        },
-        hand_hint,
-        snap.current_fp,
-        snap.max_fp
-    );
+    let pad_tag = match side {
+        PadSide::Right => "R PAD",
+        PadSide::Left => "L PAD",
+    };
+    let sub_line = if pad_charge_locked {
+        format!(
+            "{pad_tag}  |  {hand_hint}  |  CHARGING  |  FP {}/{}",
+            snap.current_fp, snap.max_fp
+        )
+    } else {
+        format!(
+            "{pad_tag}  |  {hand_hint}  |  FP {}/{}",
+            snap.current_fp, snap.max_fp
+        )
+    };
     let [sub_w, sub_h] = ui.calc_text_size(&sub_line);
 
     let title_line = banner_spell.map(|sp| {
@@ -1163,16 +1255,50 @@ fn draw_trackpad_overlay(
         );
     }
 
-    // Layer 9: Tactile thumb cursor dot + golden active-cast pulse ring.
+    // Layer 9: Tactile thumb cursor dot + golden active-cast pulse & Stage 2 force-gauge ring.
     if sample.touched {
-        let effective_clicked = match side {
-            PadSide::Left => snap.left_effective_clicked,
-            PadSide::Right => snap.right_effective_clicked,
+        let (effective_clicked, charge_pressed) = match side {
+            PadSide::Left => (snap.left_effective_clicked, snap.left_charge_pressed),
+            PadSide::Right => (snap.right_effective_clicked, snap.right_charge_pressed),
         };
-        let pad_casting = snap.active_cast.is_some_and(|(p, _)| p == side);
         let [tx, ty] = clamp_to_rounded_square(sample.x, sample.y, corner_ratio);
         let dot = [center[0] + tx * half, center[1] + ty * half];
         let active_press = effective_clicked || pad_casting;
+        let stage2_flare = pad_charge_locked || charge_pressed;
+
+        if cfg.hard_press_charge_enabled {
+            let show_gauge = stage2_flare
+                || hovered_spell_info.is_some_and(|sp| sp.chargeable && sp.has_enough_fp);
+            if show_gauge {
+                let stage2_thresh = cfg.to_state_config().effective_charge_pressure_threshold();
+                let frac = if stage2_flare {
+                    1.0
+                } else {
+                    (sample.pressure / stage2_thresh).clamp(0.0, 1.0)
+                };
+                let gauge_r = (if stage2_flare { 15.5 + 2.0 * pulse } else { 14.0 }) * scale;
+                draw.add_circle(dot, gauge_r, rgb_a(COL_GOLD_DIM, 0.34 * alpha))
+                    .thickness((1.2 * scale).max(1.0))
+                    .num_segments(24)
+                    .build();
+                if frac > 0.02 {
+                    let arc_col = if stage2_flare {
+                        rgba(1.0, 0.90 + 0.06 * pulse, 0.45 + 0.12 * pulse, 0.98 * alpha)
+                    } else {
+                        rgb_a(COL_GOLD_BRIGHT, (0.55 + 0.35 * frac) * alpha)
+                    };
+                    draw_arc(
+                        draw,
+                        dot,
+                        gauge_r,
+                        frac,
+                        arc_col,
+                        (if stage2_flare { 2.8 } else { 2.0 } * scale).max(1.5),
+                        24,
+                    );
+                }
+            }
+        }
 
         if active_press {
             let glow_r = (11.5 + 3.5 * pulse) * scale;
@@ -1195,7 +1321,9 @@ fn draw_trackpad_overlay(
         }
 
         let core_r = (if active_press { 6.5 } else { 4.8 }) * scale;
-        let dot_col = if active_press {
+        let dot_col = if stage2_flare {
+            rgba(1.0, 0.94, 0.62, 0.98 * alpha)
+        } else if active_press {
             rgb_a(COL_GOLD_BRIGHT, 0.98 * alpha)
         } else {
             rgb_a(COL_IVORY, 0.92 * alpha)
@@ -1631,6 +1759,28 @@ fn draw_diamond(draw: &DrawListMut<'_>, center: [f32; 2], r: f32, color: ImColor
         [center[0] - r, center[1]],
     ];
     draw.add_polyline(pts, color).filled(true).build();
+}
+
+/// Draws a clockwise circular progress arc starting at 12 o'clock (`fraction` in `0.0..=1.0`).
+fn draw_arc(
+    draw: &DrawListMut<'_>,
+    center: [f32; 2],
+    radius: f32,
+    fraction: f32,
+    color: ImColor32,
+    thickness: f32,
+    segments: usize,
+) {
+    let frac = fraction.clamp(0.0, 1.0);
+    if frac <= 0.001 || radius <= 0.5 {
+        return;
+    }
+    let steps = ((segments as f32 * frac).ceil() as usize).max(2);
+    let sweep_deg = 360.0 * frac;
+    let pts: Vec<[f32; 2]> = (0..=steps)
+        .map(|i| polar_point(center, radius, sweep_deg * (i as f32 / steps as f32)))
+        .collect();
+    draw.add_polyline(pts, color).thickness(thickness).build();
 }
 
 fn polar_point(center: [f32; 2], radius: f32, angle_deg: f32) -> [f32; 2] {

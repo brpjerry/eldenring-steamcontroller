@@ -17,8 +17,9 @@ pub use layout::{
     zone_anchor_normalized,
 };
 pub use state::{
-    CastAction, CastIntent, CastStateMachine, PadRuntimeState, PadSample, StateConfig,
-    TouchpadState,
+    CastAction, CastIntent, CastStateMachine, DEFAULT_CHARGE_PRESSURE_THRESHOLD,
+    DEFAULT_FULL_CHARGE_HOLD_MS, MAX_FULL_CHARGE_HOLD_MS, MAX_PRESSURE, MIN_FULL_CHARGE_HOLD_MS,
+    MIN_STAGE2_PRESSURE_GAP, PadRuntimeState, PadSample, StateConfig, TouchpadState,
 };
 pub use triton::{
     ParsedReport, VALVE_VENDOR_ID, ValveUeventInfo, is_supported_valve_pid, is_triton_pid,
