@@ -2,6 +2,30 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
+
+pub const AUTO_SAVE_DEBOUNCE: Duration = Duration::from_millis(350);
+pub const AUTO_SAVE_MAX_DELAY: Duration = Duration::from_millis(1000);
+
+/// Decides whether pending in-memory settings edits should be flushed to disk on the current frame.
+pub fn should_flush_auto_save(
+    force_save_now: bool,
+    settings_open: bool,
+    any_item_active: bool,
+    since_first_edit: Option<Duration>,
+    since_last_edit: Option<Duration>,
+) -> bool {
+    if force_save_now {
+        return true;
+    }
+    let Some(first_elapsed) = since_first_edit else {
+        return false;
+    };
+    if !settings_open || first_elapsed >= AUTO_SAVE_MAX_DELAY {
+        return true;
+    }
+    !any_item_active && since_last_edit.is_some_and(|d| d >= AUTO_SAVE_DEBOUNCE)
+}
 
 use er_sc_core::{
     CastHand, DEFAULT_CENTER_DEADZONE, DEFAULT_CHARGE_PRESSURE_THRESHOLD,
@@ -338,5 +362,58 @@ mod tests {
         let on_disk = fs::read_to_string(&tmp).expect("file should still exist");
         assert_eq!(on_disk, bad_toml, "malformed config file must not be overwritten");
         let _ = fs::remove_file(&tmp);
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn auto_save_flush_respects_debounce_active_drag_max_delay_and_close() {
+        // Nothing pending -> never flush unless explicitly forced.
+        assert!(!should_flush_auto_save(false, true, false, None, None));
+        assert!(should_flush_auto_save(true, true, true, None, None));
+
+        let short = Duration::from_millis(100);
+        let past_debounce = AUTO_SAVE_DEBOUNCE;
+        let past_max = AUTO_SAVE_MAX_DELAY;
+
+        // Within debounce window while menu is open -> wait.
+        assert!(!should_flush_auto_save(
+            false,
+            true,
+            false,
+            Some(short),
+            Some(short)
+        ));
+        // Past debounce while still actively dragging a slider -> wait until release or max delay.
+        assert!(!should_flush_auto_save(
+            false,
+            true,
+            true,
+            Some(past_debounce),
+            Some(past_debounce)
+        ));
+        // Released widget past debounce -> flush.
+        assert!(should_flush_auto_save(
+            false,
+            true,
+            false,
+            Some(past_debounce),
+            Some(past_debounce)
+        ));
+        // Continuous drag exceeding max delay -> flush periodically.
+        assert!(should_flush_auto_save(
+            false,
+            true,
+            true,
+            Some(past_max),
+            Some(short)
+        ));
+        // Closing menu with pending edit -> flush immediately even before debounce expires.
+        assert!(should_flush_auto_save(
+            false,
+            false,
+            false,
+            Some(short),
+            Some(short)
+        ));
     }
 }

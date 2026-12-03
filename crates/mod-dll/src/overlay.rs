@@ -27,13 +27,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetWindowThreadProcessId, WM_INPUT, WM_MOUSEMOVE,
 };
 
-use crate::config::ModConfig;
+use crate::config::{ModConfig, should_flush_auto_save};
 use crate::icons::IconTextureManager;
 use crate::spells::{AttunedSpellInfo, SpellSchool};
 use crate::state::{HudSnapshot, SharedState};
 
-const AUTO_SAVE_DEBOUNCE: Duration = Duration::from_millis(350);
-const AUTO_SAVE_MAX_DELAY: Duration = Duration::from_millis(1000);
 const NO_MOUSEMOVE_SENTINEL: u64 = u64::MAX;
 
 // Elden Ring HUD color palette (restrained obsidian charcoal, parchment ivory, antique gold).
@@ -209,10 +207,6 @@ impl ImguiRenderLoop for SpellWheelOverlay {
                         io.add_mouse_pos_event(clamped);
                     }
                 }
-            } else if self.prev_settings_open {
-                self.first_mousemove_packed
-                    .store(NO_MOUSEMOVE_SENTINEL, Ordering::Release);
-                self.os_cursor_unlocked.store(false, Ordering::Release);
             }
             self.prev_settings_open = settings_open;
         }
@@ -286,21 +280,13 @@ impl ImguiRenderLoop for SpellWheelOverlay {
             }
         }
 
-        let should_flush = if force_save_now {
-            true
-        } else if let Some(first_edit) = self.pending_save_since {
-            if !settings_open || first_edit.elapsed() >= AUTO_SAVE_MAX_DELAY {
-                true
-            } else {
-                !ui.is_any_item_active()
-                    && self
-                        .last_edit_at
-                        .is_some_and(|t| t.elapsed() >= AUTO_SAVE_DEBOUNCE)
-            }
-        } else {
-            false
-        };
-        if should_flush {
+        if should_flush_auto_save(
+            force_save_now,
+            settings_open,
+            ui.is_any_item_active(),
+            self.pending_save_since.map(|t| t.elapsed()),
+            self.last_edit_at.map(|t| t.elapsed()),
+        ) {
             self.flush_auto_save(&cfg);
         }
     }
@@ -788,7 +774,10 @@ impl SpellWheelOverlay {
 
                 ui.separator();
                 if ui.button("Reset Defaults") {
-                    *cfg = ModConfig::default();
+                    *cfg = ModConfig {
+                        custom_spell_names: cfg.custom_spell_names.clone(),
+                        ..ModConfig::default()
+                    };
                     *dirty = true;
                     *force_save_now = true;
                 }
@@ -801,7 +790,8 @@ impl SpellWheelOverlay {
                     } else {
                         [0.55, 0.86, 0.58, 0.90]
                     };
-                    ui.text_colored(col, msg);
+                    let _text_col = ui.push_style_color(StyleColor::Text, col);
+                    ui.text_wrapped(msg);
                 } else {
                     ui.text_colored([0.72, 0.67, 0.56, 0.78], "Changes auto-save to TOML");
                 }

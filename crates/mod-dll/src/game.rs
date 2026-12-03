@@ -43,7 +43,6 @@ struct GameTickState {
     manual_pulse_first: bool,
     last_cast_summary: String,
     logged_vidx: bool,
-    prev_settings_open: bool,
     saved_show_cursor: Option<bool>,
     saved_disable_mouse_cursor: Option<bool>,
 }
@@ -64,7 +63,6 @@ impl Default for GameTickState {
             manual_pulse_first: false,
             last_cast_summary: "None yet".to_string(),
             logged_vidx: false,
-            prev_settings_open: false,
             saved_show_cursor: None,
             saved_disable_mouse_cursor: None,
         }
@@ -816,7 +814,7 @@ fn sync_settings_cursor_and_mouse_block(settings_open: bool, local: &mut GameTic
         if let Ok(pad_man) = unsafe { FD4PadManager::instance_mut() } {
             block_game_mouse_inputs(pad_man);
         }
-    } else if local.prev_settings_open {
+    } else {
         if let Some(prev) = local.saved_show_cursor.take()
             && let Ok(mouse_man) = unsafe { CSMouseMan::instance_mut() }
         {
@@ -828,7 +826,6 @@ fn sync_settings_cursor_and_mouse_block(settings_open: bool, local: &mut GameTic
             menu_man.disable_mouse_cursor = prev;
         }
     }
-    local.prev_settings_open = settings_open;
 }
 
 fn block_game_mouse_inputs(pad_man: &mut FD4PadManager) {
@@ -901,7 +898,11 @@ fn clear_pad_mouse_bindings(pad: &mut CSPad) {
     let multi_device = unsafe { pad_device.virtual_multi_device.as_mut() };
     let bit_cap = multi_device.virtual_input_data.dynamic_bitset.integer_count * 32;
     for pair in key_assign.mouse_button_states_map.iter() {
-        if pair.second != -1 && pair.first >= 0 && (pair.first as usize) < bit_cap {
+        if pair.second > 1000
+            && pair.second <= 1080
+            && pair.first >= 0
+            && (pair.first as usize) < bit_cap
+        {
             multi_device.set_virtual_digital_state(pair.first as usize, false);
         }
     }
