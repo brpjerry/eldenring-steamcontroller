@@ -224,6 +224,7 @@ impl ImguiRenderLoop for SpellWheelOverlay {
                 hud.attuned_spells
                     .iter()
                     .filter_map(|s| s.icon_id)
+                    .chain(hud.equipped_consumables.iter().filter_map(|i| i.icon_id))
                     .collect()
             })
             .unwrap_or_default();
@@ -898,6 +899,7 @@ impl SpellWheelOverlay {
                 if ui.button("Reset Defaults") {
                     *cfg = ModConfig {
                         custom_spell_names: cfg.custom_spell_names.clone(),
+                        custom_item_names: cfg.custom_item_names.clone(),
                         ..ModConfig::default()
                     };
                     *dirty = true;
@@ -975,16 +977,20 @@ impl SpellWheelOverlay {
                         snap.diag.left_catalyst.is_weapon_catalyst as u8,
                     ));
                     ui.text(format!(
-                        "Virtual Input Idx: R1={:?} R2={:?} L1={:?} L2={:?}",
+                        "Virtual Input Idx: R1={:?} R2={:?} L1={:?} L2={:?} UseItem={:?}",
                         snap.diag.attack_vidx,
                         snap.diag.strong_attack_vidx,
                         snap.diag.guard_vidx,
                         snap.diag.skill_vidx,
+                        snap.diag.use_item_vidx,
                     ));
-                    ui.text(format!("Last Cast: {}", snap.diag.last_cast_summary));
+                    ui.text(format!(
+                        "Last Action: {} | Goods FMG Names: {}",
+                        snap.diag.last_cast_summary, snap.diag.goods_names_loaded
+                    ));
                     let icon_stats = self.icons.stats();
                     ui.text(format!(
-                        "Spell Icons: {} GPU / {} decoded / {} queued / {} missing",
+                        "Icons: {} GPU / {} decoded / {} queued / {} missing",
                         icon_stats.gpu_loaded,
                         icon_stats.cpu_decoded,
                         icon_stats.pending_upload,
@@ -1025,6 +1031,51 @@ impl SpellWheelOverlay {
                             && let Ok(mut m) = self.shared.manual_test_cast.lock()
                         {
                             *m = Some(spell.compact_index);
+                        }
+                    }
+
+                    if !snap.equipped_consumables.is_empty() {
+                        ui.separator();
+                        ui.text(format!(
+                            "Equipped Quick Items (active raw slot {}):",
+                            snap.active_quick_raw_slot
+                        ));
+                        for item in &snap.equipped_consumables {
+                            let active_tag = if item.raw_slot_index as i32 == snap.active_quick_raw_slot {
+                                " [ACTIVE]"
+                            } else {
+                                ""
+                            };
+                            let lock_tag = if has_consumables
+                                && cfg.lock_slot1_default_consumable
+                                && item.compact_index == 0
+                            {
+                                " [LOCKED]"
+                            } else {
+                                ""
+                            };
+                            let qty_tag = if item.is_consumable {
+                                format!("x{}", item.quantity)
+                            } else {
+                                "reusable".to_string()
+                            };
+                            let fp_tag = if item.fp_cost > 0 {
+                                format!(", {} FP", item.fp_cost)
+                            } else {
+                                String::new()
+                            };
+                            ui.text(format!(
+                                "#{:02}{}{} [raw {}, id {}, icon {:?}] {} ({}{})",
+                                item.compact_index + 1,
+                                lock_tag,
+                                active_tag,
+                                item.raw_slot_index,
+                                item.param_id,
+                                item.icon_id,
+                                item.name,
+                                qty_tag,
+                                fp_tag,
+                            ));
                         }
                     }
                 }

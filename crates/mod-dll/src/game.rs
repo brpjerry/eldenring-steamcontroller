@@ -4,26 +4,29 @@
 //! and before `InGameStep` / `ChrIns_PreBehavior`), so spell-slot changes and injected
 //! virtual cast button presses are processed natively by the engine on the same frame.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use eldenring::cs::{
     CSInGamePad, CSMenuManImp, CSMouseMan, CSPad, CSTaskGroupIndex, CSTaskImp, ChrAsmArmStyle,
-    EquipParamGoods, EquipParamWeapon, GameDataMan, Magic, SoloParamRepository, UserInputKey,
-    WorldChrMan,
+    EquipGameData, EquipParamGoods, EquipParamWeapon, GameDataMan, ItemCategory, ItemId, Magic,
+    SoloParamRepository, UserInputKey, WorldChrMan,
 };
 use eldenring::fd4::{FD4PadManager, FD4TaskData, InputType};
 use er_sc_core::{
     CastAction, CastButton, CastStateMachine, CatalystCapabilities, FrameHapticInput,
     HeavySlot2Controller, HeavySlot2Input, PadCategory, PadSide, Slot1LockController,
     Slot1LockInput, TouchpadState, WeaponStance, active_cast_buttons, compact_attuned_spells,
-    resolve_cast_button, resolve_heavy_slot2_cast_button, select_frame_haptic,
+    compact_equipped_items, resolve_cast_button, resolve_heavy_slot2_cast_button,
+    select_frame_haptic,
 };
 use fromsoftware_shared::{FromStatic, SharedTaskImpExt};
 use tracing::{debug, info};
 
 use crate::config::ModConfig;
+use crate::items::{EquippedConsumableInfo, classify_goods_state, lookup_item_name};
 use crate::spells::{AttunedSpellInfo, SpellSchool, lookup_spell_name};
 use crate::state::{DiagnosticsInfo, SharedState};
 
@@ -197,6 +200,11 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
             hud.diag.hid_last_error = hid_last_error;
             hud.diag.hid_haptics_ok = hid_haptics_ok;
             hud.diag.hid_haptics_status = hid_haptics_status;
+            hud.diag.goods_names_loaded = shared
+                .goods_names
+                .try_read()
+                .map(|g| g.len())
+                .unwrap_or(0);
         }
         return;
     }
@@ -224,6 +232,24 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
 
     let right_catalyst = inspect_catalyst(solo_param, right_weapon_id);
     let left_catalyst = inspect_catalyst(solo_param, left_weapon_id);
+
+    let (active_quick_raw_slot, equipped_consumables, goods_names_loaded) = {
+        let goods_guard = shared.goods_names.try_read().ok();
+        let empty_names = BTreeMap::new();
+        let goods_names = goods_guard.as_deref().unwrap_or(&empty_names);
+        let items = extract_equipped_consumables(
+            &player_data.equipment,
+            solo_param,
+            current_fp,
+            goods_names,
+            &cfg.custom_item_names,
+        );
+        (
+            player_data.equipment.equip_item_data.selected_quick_slot,
+            items,
+            goods_names.len(),
+        )
+    };
 
     let equip_magic = &mut *player_data.equipment.equip_magic_data;
     let raw_ids: [i32; 14] = std::array::from_fn(|i| equip_magic.entries[i].param_id);
@@ -278,6 +304,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         strong_attack_vidx,
         guard_vidx,
         skill_vidx,
+        use_item_vidx,
     ) = match pad_man.as_deref() {
         Some(pm) if !pm.is_back_ground_window => match pm.get_in_game_pad() {
             Some(pad) => (
@@ -291,23 +318,26 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
                 resolve_digital_vidx(pad, UserInputKey::StrongAttack),
                 resolve_digital_vidx(pad, UserInputKey::Guard),
                 resolve_digital_vidx(pad, UserInputKey::Skill),
+                resolve_digital_vidx(pad, UserInputKey::UseItem),
             ),
-            None => (false, false, false, None, None, None, None),
+            None => (false, false, false, None, None, None, None, None),
         },
-        _ => (false, false, false, None, None, None, None),
+        _ => (false, false, false, None, None, None, None, None),
     };
 
     if !local.logged_vidx
         && (attack_vidx.is_some()
             || strong_attack_vidx.is_some()
             || guard_vidx.is_some()
-            || skill_vidx.is_some())
+            || skill_vidx.is_some()
+            || use_item_vidx.is_some())
     {
         info!(
             ?attack_vidx,
             ?strong_attack_vidx,
             ?guard_vidx,
             ?skill_vidx,
+            ?use_item_vidx,
             "Resolved CSInGamePad virtual digital input indices"
         );
         local.logged_vidx = true;
@@ -596,6 +626,8 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         hud.unlocked_magic_slots = unlocked_slots;
         hud.active_raw_slot = active_raw_slot;
         hud.attuned_spells = attuned_spells;
+        hud.active_quick_raw_slot = active_quick_raw_slot;
+        hud.equipped_consumables = equipped_consumables;
 
         hud.left_sample = local.sm.left.sample;
         hud.right_sample = local.sm.right.sample;
@@ -629,6 +661,8 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
             strong_attack_vidx,
             guard_vidx,
             skill_vidx,
+            use_item_vidx,
+            goods_names_loaded,
             last_cast_summary: local.last_cast_summary.clone(),
             hid_backend,
             hid_open_devices,
@@ -639,6 +673,77 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
             hid_haptics_status,
         };
     }
+}
+
+fn extract_equipped_consumables(
+    equipment: &EquipGameData,
+    solo_param: Option<&SoloParamRepository>,
+    current_fp: u32,
+    fmg_names: &BTreeMap<i32, String>,
+    custom_names: &BTreeMap<i32, String>,
+) -> Vec<EquippedConsumableInfo> {
+    let raw_quick_ids: [Option<u32>; 10] = std::array::from_fn(|i| {
+        equipment.equipment_entries.quick_tems[i]
+            .as_valid()
+            .filter(|id| id.category() == ItemCategory::Goods)
+            .map(|id| id.param_id())
+    });
+    let compacted = compact_equipped_items(&raw_quick_ids);
+    let items_data = &equipment.equip_inventory_data.items_data;
+
+    compacted
+        .into_iter()
+        .map(|slot_ref| {
+            let quick_slot = &equipment.equip_item_data.quick_slots[slot_ref.raw_slot_index];
+            let raw_quantity = u32::try_from(quick_slot.index)
+                .ok()
+                .and_then(|inv_slot| items_data.entry_at_slot(inv_slot))
+                .and_then(|entry| entry.as_option())
+                .filter(|entry| {
+                    entry.item_id.category() == ItemCategory::Goods
+                        && entry.item_id.param_id() == slot_ref.param_id
+                })
+                .map(|entry| entry.quantity)
+                .or_else(|| {
+                    ItemId::new(ItemCategory::Goods, slot_ref.param_id)
+                        .ok()
+                        .and_then(|id| items_data.get_entry(id))
+                        .map(|entry| entry.quantity)
+                })
+                .unwrap_or(0);
+
+            let param = solo_param.and_then(|sp| sp.get::<EquipParamGoods>(slot_ref.param_id));
+            let icon_id = param.map(|p| p.icon_id()).filter(|&id| id != u16::MAX);
+            let fp_cost = param.map(|p| p.consume_mp()).unwrap_or(0);
+            let usage = match param {
+                Some(p) => classify_goods_state(
+                    p.is_consume(),
+                    p.is_supple_item(),
+                    p.is_full_supple_item(),
+                    p.supple_type(),
+                    p.max_num(),
+                    raw_quantity,
+                    fp_cost,
+                    current_fp,
+                ),
+                None => classify_goods_state(true, false, false, 0, 99, raw_quantity, 0, current_fp),
+            };
+            let name = lookup_item_name(slot_ref.param_id, fmg_names, custom_names);
+
+            EquippedConsumableInfo {
+                compact_index: slot_ref.compact_index,
+                raw_slot_index: slot_ref.raw_slot_index,
+                param_id: slot_ref.param_id,
+                icon_id,
+                name,
+                quantity: usage.effective_quantity,
+                fp_cost,
+                is_consumable: usage.is_consumable,
+                has_enough_fp: usage.has_enough_fp,
+                can_use: usage.can_use,
+            }
+        })
+        .collect()
 }
 
 fn inspect_catalyst(

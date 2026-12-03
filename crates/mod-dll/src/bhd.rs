@@ -6,7 +6,7 @@
 //!   and optional loose `PNG` overrides
 //! - Premultiplied-alpha area-average downscaling to icon display resolution.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{Cursor, Read, Seek, SeekFrom};
 
 use aes::Aes128;
@@ -60,6 +60,14 @@ pub struct Bhd5Archive {
 pub struct SoloEntry {
     pub data_offset: u64,
     pub size: usize,
+}
+
+/// A single embedded file extracted from a FromSoftware `BND4` archive (e.g. `item.msgbnd`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Bnd4Entry<'a> {
+    pub id: i32,
+    pub name: String,
+    pub data: &'a [u8],
 }
 
 /// Parsed DCX wrapper payload.
@@ -409,6 +417,218 @@ pub fn parse_bhf4_knowledge_index(bhf4: &[u8]) -> Result<HashMap<u16, SoloEntry>
     Ok(index)
 }
 
+/// Parses a FromSoftware `BND4` container (such as `item.msgbnd` after outer DCX decompression)
+/// into its embedded entries with `(id, name, data)`.
+pub fn parse_bnd4(data: &[u8]) -> Result<Vec<Bnd4Entry<'_>>, String> {
+    if data.len() < 64 || &data[..4] != b"BND4" {
+        return Err("invalid BND4 header".to_string());
+    }
+    let big_endian = data[9] != 0;
+    if big_endian {
+        return Err("big-endian BND4 is not supported".to_string());
+    }
+    let bit_big_endian = data[10] != 0;
+    let file_count = read_u32_le(data, 12)? as usize;
+    let header_size = read_u64_le(data, 16)? as usize;
+    let entry_size = read_u64_le(data, 32)? as usize;
+    let unicode = data[48] != 0;
+    let raw_format = data[49];
+
+    let compute_entry_size = |fmt: u8| -> usize {
+        let mut sz = 16usize; // flags (4) + neg1 (4) + compressed_size (8)
+        if (fmt & 0x20) != 0 {
+            sz += 8; // uncompressed_size
+        }
+        sz += if (fmt & 0x10) != 0 { 8 } else { 4 }; // data_offset
+        if (fmt & 0x02) != 0 {
+            sz += 4; // id
+        }
+        if (fmt & 0x0C) != 0 {
+            sz += 4; // name_offset
+        }
+        sz
+    };
+
+    let primary_fmt = if bit_big_endian {
+        raw_format
+    } else {
+        raw_format.reverse_bits()
+    };
+    let alt_fmt = primary_fmt.reverse_bits();
+    let format = if compute_entry_size(primary_fmt) == entry_size {
+        primary_fmt
+    } else if compute_entry_size(alt_fmt) == entry_size {
+        alt_fmt
+    } else {
+        return Err(format!(
+            "unsupported BND4 entry size {entry_size} for format 0x{raw_format:02x}"
+        ));
+    };
+
+    let has_ids = (format & 0x02) != 0;
+    let has_names = (format & 0x0C) != 0;
+    let has_long_offsets = (format & 0x10) != 0;
+    let has_compression = (format & 0x20) != 0;
+
+    let mut out = Vec::with_capacity(file_count.min(256));
+    for i in 0..file_count {
+        let mut pos = header_size
+            .checked_add(
+                i.checked_mul(entry_size)
+                    .ok_or_else(|| "BND4 entry offset overflow".to_string())?,
+            )
+            .ok_or_else(|| "BND4 entry offset overflow".to_string())?;
+        if pos
+            .checked_add(entry_size)
+            .is_none_or(|end| end > data.len())
+        {
+            return Err("BND4 entry table truncated".to_string());
+        }
+
+        // flags (4 bytes) + neg1 (4 bytes)
+        pos += 8;
+        let comp_size = read_u64_le(data, pos)? as usize;
+        pos += 8;
+        if has_compression {
+            // uncompressed_size (8 bytes)
+            pos += 8;
+        }
+        let data_offset = if has_long_offsets {
+            let off = read_u64_le(data, pos)? as usize;
+            pos += 8;
+            off
+        } else {
+            let off = read_u32_le(data, pos)? as usize;
+            pos += 4;
+            off
+        };
+        let id = if has_ids {
+            let v = read_i32_le(data, pos)?;
+            pos += 4;
+            v
+        } else {
+            i as i32
+        };
+        let name = if has_names {
+            let name_off = read_u32_le(data, pos)? as usize;
+            read_bhf4_string(data, name_off, unicode).unwrap_or_default()
+        } else {
+            String::new()
+        };
+
+        let slice_end = data_offset
+            .checked_add(comp_size)
+            .ok_or_else(|| "BND4 entry slice overflow".to_string())?;
+        let slice = data
+            .get(data_offset..slice_end)
+            .ok_or_else(|| "BND4 entry data out of bounds".to_string())?;
+        out.push(Bnd4Entry {
+            id,
+            name,
+            data: slice,
+        });
+    }
+
+    Ok(out)
+}
+
+/// Parses a FromSoftware `FMG` localization table (v1 32-bit or v2 64-bit little-endian,
+/// UTF-16LE strings) into a sorted `id -> text` map, skipping empty and `%null%` placeholders.
+pub fn parse_fmg(data: &[u8]) -> Result<BTreeMap<i32, String>, String> {
+    if data.len() < 28 {
+        return Err("FMG buffer too short".to_string());
+    }
+    if data[0] != 0 || data[3] != 0 {
+        return Err("invalid FMG header markers".to_string());
+    }
+    let big_endian = data[1] != 0;
+    if big_endian {
+        return Err("big-endian FMG is not supported".to_string());
+    }
+    let version = data[2];
+    let wide = match version {
+        1 => false,
+        2 => true,
+        other => return Err(format!("unsupported FMG version {other}")),
+    };
+
+    let min_header = if wide { 40 } else { 28 };
+    if data.len() < min_header {
+        return Err("FMG header truncated".to_string());
+    }
+    let group_count = read_i32_le(data, 12)?;
+    let string_count = read_i32_le(data, 16)?;
+    if group_count < 0 || string_count < 0 {
+        return Err("negative FMG group/string count".to_string());
+    }
+    let group_count = group_count as usize;
+    let string_offsets_off = if wide {
+        read_u64_le(data, 24)? as usize
+    } else {
+        read_u32_le(data, 20)? as usize
+    };
+    let group_entry_size = if wide { 16usize } else { 12usize };
+    let offset_entry_size = if wide { 8usize } else { 4usize };
+
+    let mut map = BTreeMap::new();
+    for g in 0..group_count {
+        let goff = min_header
+            .checked_add(
+                g.checked_mul(group_entry_size)
+                    .ok_or_else(|| "FMG group offset overflow".to_string())?,
+            )
+            .ok_or_else(|| "FMG group offset overflow".to_string())?;
+        if goff
+            .checked_add(group_entry_size)
+            .is_none_or(|end| end > data.len())
+        {
+            return Err("FMG group table truncated".to_string());
+        }
+
+        let offset_index = read_i32_le(data, goff)?;
+        let first_id = read_i32_le(data, goff + 4)?;
+        let last_id = read_i32_le(data, goff + 8)?;
+        if offset_index < 0 || last_id < first_id {
+            continue;
+        }
+        let span = (last_id as i64 - first_id as i64 + 1) as usize;
+        let base_idx = offset_index as usize;
+        let last_off_end = base_idx
+            .checked_add(span)
+            .and_then(|end| end.checked_mul(offset_entry_size))
+            .and_then(|bytes| string_offsets_off.checked_add(bytes));
+        if span > 1_000_000 || last_off_end.is_none_or(|end| end > data.len()) {
+            return Err("FMG group span out of bounds".to_string());
+        }
+
+        for j in 0..span {
+            let soff_pos = string_offsets_off
+                .checked_add(
+                    (base_idx + j)
+                        .checked_mul(offset_entry_size)
+                        .ok_or_else(|| "FMG string offset index overflow".to_string())?,
+                )
+                .ok_or_else(|| "FMG string offset position overflow".to_string())?;
+            let str_off = if wide {
+                read_u64_le(data, soff_pos)? as usize
+            } else {
+                read_u32_le(data, soff_pos)? as usize
+            };
+            if str_off == 0 {
+                continue;
+            }
+            if let Some(raw_text) = read_bhf4_string(data, str_off, true) {
+                let text = raw_text.trim();
+                if !text.is_empty() && !text.eq_ignore_ascii_case("%null%") {
+                    map.insert(first_id + j as i32, text.to_string());
+                }
+            }
+        }
+    }
+
+    Ok(map)
+}
+
 /// Extracts the numeric `icon_id` from a `00_Solo\MENU_Knowledge_XXXXX.tpf.dcx` entry name.
 pub fn parse_knowledge_icon_id(name: &str) -> Option<u16> {
     let lower = name.to_ascii_lowercase();
@@ -705,6 +925,15 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         return None;
     }
     haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn read_i32_le(buf: &[u8], off: usize) -> Result<i32, String> {
+    let bytes: [u8; 4] = buf
+        .get(off..off + 4)
+        .ok_or_else(|| format!("i32_le out of bounds at {off}"))?
+        .try_into()
+        .map_err(|_| "slice conversion failed".to_string())?;
+    Ok(i32::from_le_bytes(bytes))
 }
 
 fn read_u32_le(buf: &[u8], off: usize) -> Result<u32, String> {
@@ -1036,5 +1265,105 @@ mod tests {
         let dec_ga = decode_png_rgba(&ga_png, 128).expect("GA PNG should decode");
         assert_eq!((dec_ga.width, dec_ga.height), (1, 1));
         assert_eq!(dec_ga.rgba, vec![180, 180, 180, 128]);
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn parse_bnd4_and_fmg_v2_extract_utf16_names_and_skip_placeholders() {
+        // Build a valid FMG v2 (64-bit offsets, little-endian) with 2 groups:
+        // Group 0: IDs 1000..=1001 -> "Flask of Crimson Tears", "%null%" (skipped)
+        // Group 1: IDs 250..=251  -> "Flask of Wondrous Physick", null offset (skipped)
+        let utf16 = |s: &str| -> Vec<u8> {
+            s.encode_utf16()
+                .chain(std::iter::once(0u16))
+                .flat_map(u16::to_le_bytes)
+                .collect()
+        };
+        let s0 = utf16("Flask of Crimson Tears");
+        let s1 = utf16("%null%");
+        let s2 = utf16("Flask of Wondrous Physick");
+
+        let groups_off = 40usize;
+        let offsets_off = groups_off + 2 * 16; // 72
+        let strings_off = offsets_off + 4 * 8; // 104
+        let s0_off = strings_off;
+        let s1_off = s0_off + s0.len();
+        let s2_off = s1_off + s1.len();
+        let fmg_len = s2_off + s2.len();
+
+        let mut fmg = vec![0u8; offsets_off];
+        fmg[2] = 2; // version 2 (wide)
+        fmg[4..8].copy_from_slice(&(fmg_len as i32).to_le_bytes());
+        fmg[8] = 1;
+        fmg[12..16].copy_from_slice(&2i32.to_le_bytes()); // group_count = 2
+        fmg[16..20].copy_from_slice(&4i32.to_le_bytes()); // string_count = 4
+        fmg[20..24].copy_from_slice(&0xFFi32.to_le_bytes());
+        fmg[24..32].copy_from_slice(&(offsets_off as u64).to_le_bytes());
+
+        // Group 0
+        fmg[40..44].copy_from_slice(&0i32.to_le_bytes()); // offset_index = 0
+        fmg[44..48].copy_from_slice(&1000i32.to_le_bytes()); // first_id = 1000
+        fmg[48..52].copy_from_slice(&1001i32.to_le_bytes()); // last_id = 1001
+        // Group 1
+        fmg[56..60].copy_from_slice(&2i32.to_le_bytes()); // offset_index = 2
+        fmg[60..64].copy_from_slice(&250i32.to_le_bytes()); // first_id = 250
+        fmg[64..68].copy_from_slice(&251i32.to_le_bytes()); // last_id = 251
+
+        for off in [s0_off as u64, s1_off as u64, s2_off as u64, 0u64] {
+            fmg.extend_from_slice(&off.to_le_bytes());
+        }
+        fmg.extend_from_slice(&s0);
+        fmg.extend_from_slice(&s1);
+        fmg.extend_from_slice(&s2);
+
+        let parsed_fmg = parse_fmg(&fmg).expect("FMG v2 should parse");
+        assert_eq!(parsed_fmg.len(), 2);
+        assert_eq!(
+            parsed_fmg.get(&1000).map(String::as_str),
+            Some("Flask of Crimson Tears")
+        );
+        assert_eq!(
+            parsed_fmg.get(&250).map(String::as_str),
+            Some("Flask of Wondrous Physick")
+        );
+        assert!(!parsed_fmg.contains_key(&1001));
+        assert!(!parsed_fmg.contains_key(&251));
+
+        // Wrap that FMG inside a synthetic BND4 container (HasIDs | HasNames1 | HasLongOffsets = 0x16, entry_size = 32).
+        let name_bytes = utf16("N:\\GR\\data\\INTERROOT_win64\\msg\\engUS\\GoodsName.fmg");
+        let header_size = 64usize;
+        let entry_size = 32usize;
+        let name_off = header_size + entry_size;
+        let data_off = name_off + name_bytes.len();
+
+        let mut bnd4 = vec![0u8; header_size];
+        bnd4[0..4].copy_from_slice(b"BND4");
+        bnd4[10] = 1; // bit_big_endian = true
+        bnd4[12..16].copy_from_slice(&1u32.to_le_bytes()); // file_count = 1
+        bnd4[16..24].copy_from_slice(&(header_size as u64).to_le_bytes());
+        bnd4[32..40].copy_from_slice(&(entry_size as u64).to_le_bytes());
+        bnd4[48] = 1; // unicode = true
+        bnd4[49] = 0x16; // HasIDs | HasNames1 | HasLongOffsets
+
+        let mut entry = [0u8; 32];
+        entry[0] = 0x40;
+        entry[4..8].copy_from_slice(&(-1i32).to_le_bytes());
+        entry[8..16].copy_from_slice(&(fmg.len() as u64).to_le_bytes());
+        entry[16..24].copy_from_slice(&(data_off as u64).to_le_bytes());
+        entry[24..28].copy_from_slice(&10i32.to_le_bytes()); // id = 10
+        entry[28..32].copy_from_slice(&(name_off as u32).to_le_bytes());
+        bnd4.extend_from_slice(&entry);
+        bnd4.extend_from_slice(&name_bytes);
+        bnd4.extend_from_slice(&fmg);
+
+        let entries = parse_bnd4(&bnd4).expect("BND4 should parse");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id, 10);
+        assert!(entries[0].name.ends_with("GoodsName.fmg"));
+        assert_eq!(parse_fmg(entries[0].data).expect("nested FMG"), parsed_fmg);
+
+        // Truncated/corrupt inputs return Err cleanly instead of panicking.
+        assert!(parse_bnd4(&bnd4[..20]).is_err());
+        assert!(parse_fmg(&fmg[..10]).is_err());
     }
 }

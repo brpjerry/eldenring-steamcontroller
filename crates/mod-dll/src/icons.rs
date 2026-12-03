@@ -18,9 +18,9 @@ pub const ICON_MAX_DIM: u32 = 128;
 /// Maximum GPU texture uploads performed per DX12 `before_render` frame to prevent frame hitches.
 pub const MAX_GPU_UPLOADS_PER_FRAME: usize = 2;
 
-/// Cap on unique icons cached in CPU/GPU memory per session (a player has <=14 attuned spells,
-/// so 64 comfortably covers frequent Site of Grace spell swaps while bounding `hudhook` staging).
-pub const MAX_CACHED_ICONS: usize = 64;
+/// Cap on unique icons cached in CPU/GPU memory per session (comfortably covers attuned spells,
+/// equipped Quick Items, flask fill-state variants, and frequent Site of Grace swaps).
+pub const MAX_CACHED_ICONS: usize = 128;
 
 /// Decoded spell icon ready for DX12 texture upload.
 #[derive(Debug, Clone)]
@@ -283,12 +283,12 @@ mod runtime {
         thread_phase: i32,
     ) -> isize;
 
-    struct OodleDecompressor {
+    pub(crate) struct OodleDecompressor {
         func: OodleDecompressFn,
     }
 
     impl OodleDecompressor {
-        fn load(game_dir: Option<&Path>) -> Option<Self> {
+        pub(crate) fn load(game_dir: Option<&Path>) -> Option<Self> {
             let loaded_names = [
                 s!("oo2core_6_win64.dll"),
                 s!("oo2core_8_win64.dll"),
@@ -333,7 +333,11 @@ mod runtime {
             None
         }
 
-        fn decompress(&self, compressed: &[u8], uncompressed_size: usize) -> Result<Vec<u8>, String> {
+        pub(crate) fn decompress(
+            &self,
+            compressed: &[u8],
+            uncompressed_size: usize,
+        ) -> Result<Vec<u8>, String> {
             let mut out = vec![0u8; uncompressed_size];
             let written = unsafe {
                 (self.func)(
@@ -604,7 +608,7 @@ mod runtime {
         None
     }
 
-    fn resolve_exe_path() -> Option<PathBuf> {
+    pub(crate) fn resolve_exe_path() -> Option<PathBuf> {
         let mut buf = vec![0u16; 32_768];
         let len = unsafe { GetModuleFileNameW(None, &mut buf) } as usize;
         if len == 0 || len >= buf.len() {
@@ -616,6 +620,8 @@ mod runtime {
 
 #[cfg(windows)]
 pub use runtime::IconTextureManager;
+#[cfg(windows)]
+pub(crate) use runtime::{OodleDecompressor, resolve_exe_path};
 
 #[cfg(test)]
 mod tests {
