@@ -29,8 +29,9 @@ pub fn should_flush_auto_save(
 
 use er_sc_core::{
     CastHand, DEFAULT_CENTER_DEADZONE, DEFAULT_CHARGE_PRESSURE_THRESHOLD,
-    DEFAULT_FULL_CHARGE_HOLD_MS, DEFAULT_HAPTIC_STRENGTH, DEFAULT_PRIMARY_PAD_MAX_SPELLS,
-    DEFAULT_TRACKPAD_CORNER_RATIO, MAX_PRIMARY_PAD_SPELLS, PadSplitOrder, StateConfig, TriggerMode,
+    DEFAULT_FULL_CHARGE_HOLD_MS, DEFAULT_HAPTIC_STRENGTH, DEFAULT_PRESSURE_CLICK_THRESHOLD,
+    DEFAULT_PRIMARY_PAD_MAX_SPELLS, DEFAULT_TRACKPAD_CORNER_RATIO, MAX_PRIMARY_PAD_SPELLS,
+    PadSplitOrder, StateConfig, TriggerMode,
 };
 use serde::{Deserialize, Serialize};
 
@@ -40,7 +41,7 @@ pub struct ModConfig {
     /// Which hand casts spells triggered from the touchpads. Default: Auto.
     pub cast_hand: CastHand,
     /// Maximum number of spells placed on the primary trackpad (`1..=12`); extras overflow
-    /// onto the secondary trackpad. Default: 8.
+    /// onto the secondary trackpad. Default: 4.
     pub primary_pad_max_spells: usize,
     /// Whether spells beyond `primary_pad_max_spells` activate the secondary trackpad.
     /// Set `false` to keep the secondary trackpad inert (e.g. for Steam Input D-pad bindings).
@@ -98,13 +99,13 @@ impl Default for ModConfig {
             secondary_pad_enabled: true,
             split_order: PadSplitOrder::RightFirst,
             trigger_mode: TriggerMode::Click,
-            lock_slot1_default_spell: false,
-            catalyst_heavy_casts_slot2: false,
+            lock_slot1_default_spell: true,
+            catalyst_heavy_casts_slot2: true,
             rotate_zones_half_step: false,
             center_deadzone: DEFAULT_CENTER_DEADZONE,
             hysteresis_deg: 6.0,
-            pressure_click_threshold: 0.0,
-            hard_press_charge_enabled: false,
+            pressure_click_threshold: DEFAULT_PRESSURE_CLICK_THRESHOLD,
+            hard_press_charge_enabled: true,
             charge_pressure_threshold: DEFAULT_CHARGE_PRESSURE_THRESHOLD,
             full_charge_hold_ms: DEFAULT_FULL_CHARGE_HOLD_MS,
             min_cast_pulse_frames: 4,
@@ -201,7 +202,7 @@ impl Default for OverlayConfig {
             enabled: true,
             always_show: false,
             fade_out_ms: 260,
-            wheel_radius_px: 155.0,
+            wheel_radius_px: 110.0,
             pad_corner_ratio: DEFAULT_TRACKPAD_CORNER_RATIO,
             opacity: 0.92,
             center_opacity: 0.0,
@@ -257,34 +258,41 @@ mod tests {
     #[test]
     fn default_config_matches_auto_catalyst_and_dynamic_primary_cap() {
         let mut cfg = ModConfig::default();
+        assert_eq!(cfg.to_state_config(), StateConfig::default());
         assert_eq!(cfg.cast_hand, CastHand::Auto);
         assert_eq!(cfg.primary_pad_max_spells, DEFAULT_PRIMARY_PAD_MAX_SPELLS);
+        assert_eq!(cfg.primary_pad_max_spells, 4);
         assert_eq!(cfg.split_order, PadSplitOrder::RightFirst);
         assert_eq!(cfg.trigger_mode, TriggerMode::Click);
-        assert!(!cfg.lock_slot1_default_spell);
-        assert!(!cfg.catalyst_heavy_casts_slot2);
+        assert!(cfg.lock_slot1_default_spell);
+        assert!(cfg.catalyst_heavy_casts_slot2);
         assert!(!cfg.rotate_zones_half_step);
         assert!((cfg.center_deadzone - DEFAULT_CENTER_DEADZONE).abs() < 1e-6);
-        assert!(!cfg.hard_press_charge_enabled);
+        assert!((cfg.center_deadzone - 0.40).abs() < 1e-6);
+        assert!((cfg.pressure_click_threshold - DEFAULT_PRESSURE_CLICK_THRESHOLD).abs() < 1e-6);
+        assert!((cfg.pressure_click_threshold - 0.20).abs() < 1e-6);
+        assert!(cfg.hard_press_charge_enabled);
         assert!(
             (cfg.charge_pressure_threshold - DEFAULT_CHARGE_PRESSURE_THRESHOLD).abs() < 1e-6
         );
+        assert!((cfg.charge_pressure_threshold - 0.40).abs() < 1e-6);
         assert_eq!(cfg.full_charge_hold_ms, DEFAULT_FULL_CHARGE_HOLD_MS);
         assert!(cfg.haptics_enabled);
         assert!(cfg.haptic_hover_ticks);
         assert!((cfg.haptic_strength - DEFAULT_HAPTIC_STRENGTH).abs() < 1e-6);
         assert_eq!(cfg.settings_toggle_vk, 0x21);
+        assert!((cfg.overlay.wheel_radius_px - 110.0).abs() < 1e-6);
         assert!((cfg.overlay.center_opacity - 0.0).abs() < 1e-6);
         assert!((cfg.overlay.shared_anchor_x - 0.097).abs() < 1e-6);
         assert!((cfg.overlay.shared_anchor_y - 0.791).abs() < 1e-6);
 
-        cfg.primary_pad_max_spells = 4;
+        cfg.primary_pad_max_spells = 6;
         cfg.overlay.center_opacity = 0.45;
         cfg.trigger_mode = TriggerMode::HoverOnly;
-        cfg.lock_slot1_default_spell = true;
-        cfg.catalyst_heavy_casts_slot2 = true;
+        cfg.lock_slot1_default_spell = false;
+        cfg.catalyst_heavy_casts_slot2 = false;
         cfg.rotate_zones_half_step = true;
-        cfg.hard_press_charge_enabled = true;
+        cfg.hard_press_charge_enabled = false;
         cfg.charge_pressure_threshold = 1.15;
         cfg.full_charge_hold_ms = 2100;
         cfg.haptics_enabled = false;
@@ -294,16 +302,16 @@ mod tests {
         let serialized = toml::to_string_pretty(&cfg).expect("config should serialize");
         let parsed: ModConfig = toml::from_str(&serialized).expect("serialized config should parse");
         assert_eq!(parsed.cast_hand, CastHand::Auto);
-        assert_eq!(parsed.primary_pad_max_spells, 4);
+        assert_eq!(parsed.primary_pad_max_spells, 6);
         assert_eq!(parsed.trigger_mode, TriggerMode::HoverOnly);
         assert!(!parsed.trigger_mode.casts_from_touchpad());
-        assert!(parsed.lock_slot1_default_spell);
-        assert!(parsed.to_state_config().lock_slot1_default_spell);
-        assert!(parsed.catalyst_heavy_casts_slot2);
-        assert!(parsed.to_state_config().catalyst_heavy_casts_slot2);
+        assert!(!parsed.lock_slot1_default_spell);
+        assert!(!parsed.to_state_config().lock_slot1_default_spell);
+        assert!(!parsed.catalyst_heavy_casts_slot2);
+        assert!(!parsed.to_state_config().catalyst_heavy_casts_slot2);
         assert!(parsed.rotate_zones_half_step);
         assert!(parsed.to_state_config().rotate_zones_half_step);
-        assert!(parsed.hard_press_charge_enabled);
+        assert!(!parsed.hard_press_charge_enabled);
         assert!((parsed.charge_pressure_threshold - 1.15).abs() < 1e-6);
         assert_eq!(parsed.full_charge_hold_ms, 2100);
         assert!(!parsed.haptics_enabled);
@@ -312,7 +320,7 @@ mod tests {
         assert!((parsed.overlay.center_opacity - 0.45).abs() < 1e-6);
         let parsed_state = parsed.to_state_config();
         assert_eq!(parsed_state.trigger_mode, TriggerMode::HoverOnly);
-        assert!(parsed_state.hard_press_charge_enabled);
+        assert!(!parsed_state.hard_press_charge_enabled);
         assert!((parsed_state.charge_pressure_threshold - 1.15).abs() < 1e-6);
         assert_eq!(parsed_state.full_charge_hold_ms, 2100);
         assert_eq!(

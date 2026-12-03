@@ -8,7 +8,7 @@ use crate::state::PadSample;
 pub const MAX_PRIMARY_PAD_SPELLS: usize = 12;
 
 /// Default maximum spells assigned to the primary touchpad before overflowing.
-pub const DEFAULT_PRIMARY_PAD_MAX_SPELLS: usize = 8;
+pub const DEFAULT_PRIMARY_PAD_MAX_SPELLS: usize = 4;
 
 /// Default Steam Controller 2 ("Triton") rounded-square trackpad corner radius as a fraction
 /// of full pad side length (`0.0` = sharp square, `0.5` = circle).
@@ -16,8 +16,8 @@ pub const DEFAULT_TRACKPAD_CORNER_RATIO: f32 = 0.18;
 
 /// Default normalized center deadzone radius (`0.0..=0.75`, settings slider `0.0..=0.65`) so resting
 /// a thumb in the center of the trackpad feels comfortable without accidentally selecting or
-/// casting a spell.
-pub const DEFAULT_CENTER_DEADZONE: f32 = 0.35;
+/// casting a spell, while framing Elden Ring's stock bottom-left top spell slot.
+pub const DEFAULT_CENTER_DEADZONE: f32 = 0.40;
 
 /// Radial hysteresis applied when exiting an already-hovered zone inward toward the center
 /// deadzone, preventing boundary jitter from flickering between `None` and `Some(zone)`.
@@ -866,12 +866,12 @@ mod tests {
         // Zero deadzone allows selecting right at the origin.
         assert_eq!(resolve_zone(4, touch(0.0, 0.0), 0.0, 6.0, None, false), Some(0));
 
-        // Radial deadzone hysteresis keeps an active zone stable against boundary jitter near 0.35,
-        // while moving well inside (< 0.32) exits cleanly back to the deadzone.
+        // Radial deadzone hysteresis keeps an active zone stable against boundary jitter near 0.40,
+        // while moving well inside (< 0.37) exits cleanly back to the deadzone.
         let dz = DEFAULT_CENTER_DEADZONE;
-        assert_eq!(resolve_zone(4, touch(0.0, -0.34), dz, 6.0, None, false), None);
-        assert_eq!(resolve_zone(4, touch(0.0, -0.34), dz, 6.0, Some(0), false), Some(0));
-        assert_eq!(resolve_zone(4, touch(0.0, -0.31), dz, 6.0, Some(0), false), None);
+        assert_eq!(resolve_zone(4, touch(0.0, -0.39), dz, 6.0, None, false), None);
+        assert_eq!(resolve_zone(4, touch(0.0, -0.39), dz, 6.0, Some(0), false), Some(0));
+        assert_eq!(resolve_zone(4, touch(0.0, -0.36), dz, 6.0, Some(0), false), None);
         // Tiny positive deadzone still cancels cleanly at the origin.
         assert_eq!(resolve_zone(4, touch(0.0, 0.0), 0.02, 6.0, Some(0), false), None);
     }

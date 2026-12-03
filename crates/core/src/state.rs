@@ -9,8 +9,11 @@ use crate::triton::HapticEvent;
 /// Upper bound of normalized Triton trackpad pressure (`u16::MAX / 32768.0 ≈ 2.0`).
 pub const MAX_PRESSURE: f32 = 2.0;
 
+/// Default Stage 1 soft-press normalized pressure threshold in Click mode (`0.0` = hardware click bit only).
+pub const DEFAULT_PRESSURE_CLICK_THRESHOLD: f32 = 0.20;
+
 /// Default Stage 2 hard-press normalized pressure threshold (`0.05..=2.0`).
-pub const DEFAULT_CHARGE_PRESSURE_THRESHOLD: f32 = 0.85;
+pub const DEFAULT_CHARGE_PRESSURE_THRESHOLD: f32 = 0.40;
 
 /// Minimum configurable hold duration (milliseconds) for a Stage 2 latched full-charge cast.
 pub const MIN_FULL_CHARGE_HOLD_MS: u32 = 300;
@@ -88,7 +91,7 @@ pub struct TouchpadState {
     pub right: PadSample,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StateConfig {
     /// Maximum number of spells assigned to the primary pad (`1..=12`); extras overflow to secondary.
     pub primary_pad_max_spells: usize,
@@ -158,13 +161,13 @@ impl Default for StateConfig {
             secondary_pad_enabled: true,
             split_order: PadSplitOrder::RightFirst,
             trigger_mode: TriggerMode::Click,
-            lock_slot1_default_spell: false,
-            catalyst_heavy_casts_slot2: false,
+            lock_slot1_default_spell: true,
+            catalyst_heavy_casts_slot2: true,
             rotate_zones_half_step: false,
             center_deadzone: DEFAULT_CENTER_DEADZONE,
             hysteresis_deg: 6.0,
-            pressure_click_threshold: 0.0,
-            hard_press_charge_enabled: false,
+            pressure_click_threshold: DEFAULT_PRESSURE_CLICK_THRESHOLD,
+            hard_press_charge_enabled: true,
             charge_pressure_threshold: DEFAULT_CHARGE_PRESSURE_THRESHOLD,
             full_charge_hold_ms: DEFAULT_FULL_CHARGE_HOLD_MS,
             min_cast_pulse_frames: 4,
@@ -1096,6 +1099,27 @@ impl CastStateMachine {
 mod tests {
     use super::*;
 
+    /// Baseline isolated config with optional slot-lock and pressure-threshold features off,
+    /// used by unit tests exercising individual state-machine behaviors independently.
+    fn test_base_cfg() -> StateConfig {
+        StateConfig {
+            primary_pad_max_spells: 8,
+            secondary_pad_enabled: true,
+            split_order: PadSplitOrder::RightFirst,
+            trigger_mode: TriggerMode::Click,
+            lock_slot1_default_spell: false,
+            catalyst_heavy_casts_slot2: false,
+            rotate_zones_half_step: false,
+            center_deadzone: 0.35,
+            hysteresis_deg: 6.0,
+            pressure_click_threshold: 0.0,
+            hard_press_charge_enabled: false,
+            charge_pressure_threshold: 0.85,
+            full_charge_hold_ms: DEFAULT_FULL_CHARGE_HOLD_MS,
+            min_cast_pulse_frames: 4,
+        }
+    }
+
     fn state_right(touched: bool, clicked: bool, x: f32, y: f32) -> TouchpadState {
         state_right_p(touched, clicked, x, y, if clicked { 1.0 } else { 0.4 })
     }
@@ -1164,7 +1188,7 @@ mod tests {
         let mut sm = CastStateMachine::new();
         let cfg = StateConfig {
             min_cast_pulse_frames: 2,
-            ..Default::default()
+            ..test_base_cfg()
         };
 
         let s_hover = state_right(true, false, 0.0, -0.8);
@@ -1192,7 +1216,7 @@ mod tests {
         let mut sm = CastStateMachine::new();
         let cfg = StateConfig {
             min_cast_pulse_frames: 3,
-            ..Default::default()
+            ..test_base_cfg()
         };
 
         let s_click = state_right(true, true, 0.8, 0.0);
@@ -1220,7 +1244,7 @@ mod tests {
         let cfg = StateConfig {
             trigger_mode: TriggerMode::TouchRelease,
             min_cast_pulse_frames: 2,
-            ..Default::default()
+            ..test_base_cfg()
         };
 
         assert_eq!(
@@ -1261,7 +1285,7 @@ mod tests {
         let cfg = StateConfig {
             trigger_mode: TriggerMode::TouchImmediate,
             min_cast_pulse_frames: 4,
-            ..Default::default()
+            ..test_base_cfg()
         };
 
         assert_eq!(
@@ -1285,7 +1309,7 @@ mod tests {
         let cfg = StateConfig {
             trigger_mode: TriggerMode::TouchImmediate,
             min_cast_pulse_frames: 1,
-            ..Default::default()
+            ..test_base_cfg()
         };
 
         // Zone 0 (North) starts immediately.
@@ -1321,7 +1345,7 @@ mod tests {
         let cfg = StateConfig {
             trigger_mode: TriggerMode::TouchRelease,
             min_cast_pulse_frames: 2,
-            ..Default::default()
+            ..test_base_cfg()
         };
 
         // Touch while suppressed (e.g. menu or settings open).
@@ -1346,7 +1370,7 @@ mod tests {
         let cfg = StateConfig {
             trigger_mode: TriggerMode::TouchImmediate,
             min_cast_pulse_frames: 2,
-            ..Default::default()
+            ..test_base_cfg()
         };
 
         let s_north = state_right(true, false, 0.0, -0.8);
@@ -1374,7 +1398,7 @@ mod tests {
         let cfg = StateConfig {
             trigger_mode: TriggerMode::Click,
             min_cast_pulse_frames: 2,
-            ..Default::default()
+            ..test_base_cfg()
         };
 
         // Click spell 0 (2 spells attuned -> center deadzone active), then release during min pulse.
@@ -1403,7 +1427,7 @@ mod tests {
             split_order: PadSplitOrder::RightFirst,
             trigger_mode: TriggerMode::Click,
             min_cast_pulse_frames: 1,
-            ..Default::default()
+            ..test_base_cfg()
         };
 
         // 6 spells attuned with primary cap 4: Right gets 0..4 (4 quadrants), Left gets 4..6 (2 halves).
@@ -1439,41 +1463,80 @@ mod tests {
 
     // Bugs caught: 0, False positives: 0
     #[test]
-    fn default_center_deadzone_is_0_35_and_protects_center_rest() {
+    fn default_config_protects_center_rest_reserves_slots_1_and_2_and_uses_dual_force_thresholds() {
         let cfg = StateConfig::default();
-        assert!((cfg.center_deadzone - 0.35).abs() < 1e-6);
+        assert_eq!(cfg.primary_pad_max_spells, 4);
         assert_eq!(cfg.trigger_mode, TriggerMode::Click);
+        assert!(cfg.lock_slot1_default_spell);
+        assert!(cfg.catalyst_heavy_casts_slot2);
+        assert!((cfg.center_deadzone - 0.40).abs() < 1e-6);
+        assert!((cfg.pressure_click_threshold - 0.20).abs() < 1e-6);
+        assert!(cfg.hard_press_charge_enabled);
+        assert!((cfg.charge_pressure_threshold - 0.40).abs() < 1e-6);
 
         let mut sm = CastStateMachine::new();
-        // Resting thumb at r = 0.30 stays safely inside the 0.35 center deadzone.
+        // Resting thumb at r = 0.35 stays safely inside the 0.40 center deadzone.
         assert_eq!(
-            sm.step(&state_right(true, false, 0.0, -0.30), &cfg, 4, true),
+            sm.step(&state_right_p(true, false, 0.0, -0.35, 0.10), &cfg, 6, true),
             CastAction::None
         );
         assert_eq!(sm.right.hovered_zone, None);
         assert_eq!(sm.right.hovered_spell_index, None);
 
-        // Moving outside 0.35 selects the North spell cleanly.
+        // Moving outside 0.40 with light touch (p=0.10 < 0.20) previews North (Slot 3 / index 2,
+        // since Slots 1 and 2 are reserved by default) without casting.
         assert_eq!(
-            sm.step(&state_right(true, false, 0.0, -0.40), &cfg, 4, true),
+            sm.step(&state_right_p(true, false, 0.0, -0.50, 0.10), &cfg, 6, true),
             CastAction::None
         );
         assert_eq!(sm.right.hovered_zone, Some(0));
-        assert_eq!(sm.right.hovered_spell_index, Some(0));
+        assert_eq!(sm.right.hovered_spell_index, Some(2));
+
+        // Soft press (p=0.25 >= 0.20, < 0.40) triggers Stage 1 cast of Slot 3 (index 2).
+        assert_eq!(
+            sm.step_with_timing(
+                &state_right_p(true, false, 0.0, -0.50, 0.25),
+                &cfg,
+                6,
+                true,
+                16.0,
+                |_| true,
+            ),
+            CastAction::Inject(plain_intent(PadSide::Right, 2, true))
+        );
+
+        // Hard press (p=0.45 >= 0.40) escalates into Stage 2 full-charge latch.
+        assert_eq!(
+            sm.step_with_timing(
+                &state_right_p(true, false, 0.0, -0.50, 0.45),
+                &cfg,
+                6,
+                true,
+                16.0,
+                |_| true,
+            ),
+            CastAction::Inject(CastIntent {
+                source_pad: PadSide::Right,
+                spell_index: 2,
+                is_new_press: false,
+                is_charge_locked: true,
+                charge_lock_engaged: true,
+            })
+        );
     }
 
     // Bugs caught: 0, False positives: 1
     #[test]
     fn hover_only_mode_selects_on_edges_disables_touchpad_casts_and_supports_rotation() {
         let mut sm = CastStateMachine::new();
-        let click_cfg = StateConfig::default();
+        let click_cfg = test_base_cfg();
         let hover_cfg = StateConfig {
             trigger_mode: TriggerMode::HoverOnly,
             pressure_click_threshold: 0.30,
             hard_press_charge_enabled: true,
             charge_pressure_threshold: 0.70,
             min_cast_pulse_frames: 2,
-            ..Default::default()
+            ..test_base_cfg()
         };
 
         // Cast modes preview on hover without emitting hover-select.
@@ -1564,7 +1627,7 @@ mod tests {
         let rot_cfg = StateConfig {
             trigger_mode: TriggerMode::HoverOnly,
             rotate_zones_half_step: true,
-            ..Default::default()
+            ..test_base_cfg()
         };
         assert_eq!(
             rot_sm.step(&state_right(true, false, 0.6, -0.6), &rot_cfg, 4, true),
@@ -1588,7 +1651,7 @@ mod tests {
             primary_pad_max_spells: 4,
             split_order: PadSplitOrder::RightFirst,
             trigger_mode: TriggerMode::HoverOnly,
-            ..Default::default()
+            ..test_base_cfg()
         };
 
         // 6 spells: Right gets 0..4, Left gets 4..6 (top = 4, bottom = 5).
@@ -1650,7 +1713,7 @@ mod tests {
         let mut cfg = StateConfig {
             pressure_click_threshold: 0.60,
             charge_pressure_threshold: 0.40, // inverted below Stage 1
-            ..Default::default()
+            ..test_base_cfg()
         };
         assert!((cfg.effective_charge_pressure_threshold() - 0.65).abs() < 1e-6);
 
@@ -1673,7 +1736,7 @@ mod tests {
                 trigger_mode: mode,
                 pressure_click_threshold: 1.0,
                 charge_pressure_threshold: 0.70,
-                ..Default::default()
+                ..test_base_cfg()
             };
             assert!((non_click.min_charge_pressure_threshold() - MIN_STAGE2_PRESSURE_GAP).abs() < 1e-6);
             assert!((non_click.effective_charge_pressure_threshold() - 0.70).abs() < 1e-6);
@@ -1690,7 +1753,7 @@ mod tests {
                 charge_pressure_threshold: 0.90,
                 full_charge_hold_ms: 1000,
                 min_cast_pulse_frames: 2,
-                ..Default::default()
+                ..test_base_cfg()
             };
 
             // Immediate hard press on chargeable spell 0 (North).
@@ -1746,7 +1809,7 @@ mod tests {
             charge_pressure_threshold: 0.90,
             full_charge_hold_ms: 1000,
             min_cast_pulse_frames: 2,
-            ..Default::default()
+            ..test_base_cfg()
         };
 
         let stage1 = state_right_p(true, true, 0.0, -0.8, 0.60);
@@ -1801,7 +1864,7 @@ mod tests {
             charge_pressure_threshold: 0.85,
             full_charge_hold_ms: 1800,
             min_cast_pulse_frames: 2,
-            ..Default::default()
+            ..test_base_cfg()
         };
 
         let hard = state_right_p(true, true, 0.8, 0.0, 1.20);
@@ -1833,7 +1896,7 @@ mod tests {
             charge_pressure_threshold: 0.85,
             full_charge_hold_ms: 1800,
             min_cast_pulse_frames: 2,
-            ..Default::default()
+            ..test_base_cfg()
         };
 
         let hard_north = state_right_p(true, true, 0.0, -0.8, 1.10);
@@ -1888,7 +1951,7 @@ mod tests {
             charge_pressure_threshold: 0.85,
             full_charge_hold_ms: 1000,
             min_cast_pulse_frames: 2,
-            ..Default::default()
+            ..test_base_cfg()
         };
 
         // Light touch aims spell 0.
@@ -1936,7 +1999,7 @@ mod tests {
             charge_pressure_threshold: 0.85,
             full_charge_hold_ms: 1000,
             min_cast_pulse_frames: 2,
-            ..Default::default()
+            ..test_base_cfg()
         };
 
         let collect_new_presses = |frames: &[TouchpadState]| -> Vec<usize> {
@@ -2047,7 +2110,7 @@ mod tests {
             charge_pressure_threshold: 0.85,
             full_charge_hold_ms: 1000,
             min_cast_pulse_frames: 2,
-            ..Default::default()
+            ..test_base_cfg()
         };
 
         // Click in the center deadzone (no spell), slide out to East (spell 1) while still clicked,
@@ -2087,7 +2150,7 @@ mod tests {
     #[test]
     fn zone_crossed_and_frame_haptic_selection_follow_event_edges_without_overlap() {
         let mut sm = CastStateMachine::new();
-        let cfg = StateConfig::default();
+        let cfg = test_base_cfg();
 
         // Resting in deadzone does not cross a zone.
         let _ = sm.step(&state_right(true, false, 0.0, 0.0), &cfg, 4, true);
@@ -2266,7 +2329,7 @@ mod tests {
         let imm_cfg = StateConfig {
             trigger_mode: TriggerMode::TouchImmediate,
             min_cast_pulse_frames: 4,
-            ..Default::default()
+            ..test_base_cfg()
         };
         let first = imm_sm.step(&state_right(true, false, 0.0, -0.8), &imm_cfg, 4, true);
         let first_intent = match first {
@@ -2334,7 +2397,7 @@ mod tests {
             trigger_mode: TriggerMode::Click,
             lock_slot1_default_spell: true,
             min_cast_pulse_frames: 2,
-            ..Default::default()
+            ..test_base_cfg()
         };
         assert_eq!(
             sm.step(&state_right(true, true, 0.0, -0.8), &click_cfg, 5, true),
@@ -2536,7 +2599,7 @@ mod tests {
             primary_pad_max_spells: 4,
             lock_slot1_default_spell: false,
             catalyst_heavy_casts_slot2: true,
-            ..Default::default()
+            ..test_base_cfg()
         };
         // 5 spells with Slot 2 excluded -> Right pad has 4 zones [0, 2, 3, 4] (N, E, S, W).
         let north = state_right(true, false, 0.0, -0.8);
