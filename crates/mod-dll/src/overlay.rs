@@ -1,12 +1,12 @@
 //! DirectX 12 ImGui trackpad spell overlay styled to match Elden Ring's native HUD,
-//! plus an F9 in-game settings window.
+//! plus a Page Up in-game settings window.
 
 use std::f32::consts::PI;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use er_sc_core::{
     CastHand, HapticEvent, MAX_FULL_CHARGE_HOLD_MS, MAX_PRESSURE, MAX_PRIMARY_PAD_SPELLS,
@@ -17,17 +17,22 @@ use er_sc_core::{
 };
 use hudhook::imgui::{
     Condition, Context, DrawListMut, FontConfig, FontGlyphRanges, FontId, FontSource, ImColor32,
-    StyleColor, TreeNodeFlags, Ui,
+    Io, StyleColor, TreeNodeFlags, Ui,
 };
-use hudhook::{ImguiRenderLoop, RenderContext};
+use hudhook::windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use hudhook::{BeforeWndProc, ImguiRenderLoop, MessageFilter, RenderContext};
 use tracing::{debug, info, warn};
 use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
-use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetForegroundWindow, GetWindowThreadProcessId, WM_INPUT, WM_MOUSEMOVE,
+};
 
-use crate::config::ModConfig;
+use crate::config::{ModConfig, should_flush_auto_save};
 use crate::icons::IconTextureManager;
 use crate::spells::{AttunedSpellInfo, SpellSchool};
 use crate::state::{HudSnapshot, SharedState};
+
+const NO_MOUSEMOVE_SENTINEL: u64 = u64::MAX;
 
 // Elden Ring HUD color palette (restrained obsidian charcoal, parchment ivory, antique gold).
 const COL_OBSIDIAN: [f32; 3] = [0.055, 0.050, 0.044];
@@ -47,7 +52,14 @@ pub struct SpellWheelOverlay {
     banner_font_index: Option<usize>,
     font_init_height: f32,
     prev_toggle_down: bool,
-    save_status: Option<String>,
+    prev_settings_open: bool,
+    /// Tracks whether `WM_MOUSEMOVE` has delivered moving client coordinates while settings are
+    /// open so we can suppress duplicate relative `WM_INPUT` mouse deltas from `hudhook`.
+    first_mousemove_packed: AtomicU64,
+    os_cursor_unlocked: AtomicBool,
+    pending_save_since: Option<Instant>,
+    last_edit_at: Option<Instant>,
+    save_status: Option<(String, bool)>,
 }
 
 impl SpellWheelOverlay {
@@ -58,6 +70,11 @@ impl SpellWheelOverlay {
             banner_font_index: None,
             font_init_height: 1080.0,
             prev_toggle_down: false,
+            prev_settings_open: false,
+            first_mousemove_packed: AtomicU64::new(NO_MOUSEMOVE_SENTINEL),
+            os_cursor_unlocked: AtomicBool::new(false),
+            pending_save_since: None,
+            last_edit_at: None,
             save_status: None,
         }
     }
@@ -69,14 +86,29 @@ impl SpellWheelOverlay {
             unsafe {
                 GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut foreground_pid));
             }
-            if foreground_pid == std::process::id()
-                && let Ok(mut open) = self.shared.settings_open.lock()
-            {
-                *open = !*open;
-                info!(settings_open = *open, "Toggled Steam Controller spell settings UI");
+            if foreground_pid == std::process::id() {
+                let was_open = self.shared.settings_open.fetch_xor(true, Ordering::AcqRel);
+                info!(
+                    settings_open = !was_open,
+                    "Toggled Steam Controller spell settings UI"
+                );
             }
         }
         self.prev_toggle_down = down;
+    }
+
+    fn flush_auto_save(&mut self, cfg: &ModConfig) {
+        self.pending_save_since = None;
+        self.last_edit_at = None;
+        match cfg.save(&self.shared.config_path) {
+            Ok(()) => {
+                self.save_status = Some(("Auto-saved".to_string(), false));
+            }
+            Err(e) => {
+                warn!("Failed auto-saving config: {e}");
+                self.save_status = Some((format!("Auto-save error: {e}"), true));
+            }
+        }
     }
 }
 
@@ -94,11 +126,91 @@ impl ImguiRenderLoop for SpellWheelOverlay {
         self.icons.on_renderer_reset();
     }
 
+    fn before_wnd_proc(
+        &self,
+        _hwnd: HWND,
+        umsg: u32,
+        _wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> BeforeWndProc {
+        if !self.shared.settings_open.load(Ordering::Acquire) {
+            return BeforeWndProc::Continue;
+        }
+        match umsg {
+            WM_MOUSEMOVE => {
+                let raw = lparam.0 as u32;
+                let packed = raw as u64;
+                let prev = self.first_mousemove_packed.compare_exchange(
+                    NO_MOUSEMOVE_SENTINEL,
+                    packed,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+                if let Err(first) = prev
+                    && first != packed
+                {
+                    self.os_cursor_unlocked.store(true, Ordering::Release);
+                }
+                BeforeWndProc::Continue
+            }
+            WM_INPUT if self.os_cursor_unlocked.load(Ordering::Acquire) => BeforeWndProc::Break,
+            _ => BeforeWndProc::Continue,
+        }
+    }
+
+    fn message_filter(&self, _io: &Io) -> MessageFilter {
+        if self.shared.settings_open.load(Ordering::Acquire) {
+            MessageFilter::InputAll
+        } else {
+            MessageFilter::empty()
+        }
+    }
+
     fn before_render<'a>(
         &'a mut self,
         ctx: &mut Context,
         render_context: &'a mut dyn RenderContext,
     ) {
+        let toggle_vk = self
+            .shared
+            .config
+            .lock()
+            .map(|c| c.settings_toggle_vk)
+            .unwrap_or(0x21);
+        self.poll_settings_hotkey(toggle_vk);
+
+        let settings_open = self.shared.settings_open.load(Ordering::Acquire);
+        {
+            let io = ctx.io_mut();
+            let [disp_w, disp_h] = io.display_size;
+            io.mouse_draw_cursor = settings_open;
+            if settings_open {
+                if !self.prev_settings_open {
+                    self.first_mousemove_packed
+                        .store(NO_MOUSEMOVE_SENTINEL, Ordering::Release);
+                    self.os_cursor_unlocked.store(false, Ordering::Release);
+                    if disp_w > 1.0
+                        && disp_h > 1.0
+                        && (io.mouse_pos[0] < 0.0
+                            || io.mouse_pos[1] < 0.0
+                            || io.mouse_pos[0] > disp_w
+                            || io.mouse_pos[1] > disp_h)
+                    {
+                        io.add_mouse_pos_event([disp_w * 0.5, disp_h * 0.5]);
+                    }
+                } else if disp_w > 1.0 && disp_h > 1.0 {
+                    let clamped = [
+                        io.mouse_pos[0].clamp(0.0, disp_w - 1.0),
+                        io.mouse_pos[1].clamp(0.0, disp_h - 1.0),
+                    ];
+                    if clamped != io.mouse_pos {
+                        io.add_mouse_pos_event(clamped);
+                    }
+                }
+            }
+            self.prev_settings_open = settings_open;
+        }
+
         let cur_h = ctx.io().display_size[1];
         if cur_h > 100.0 && self.font_init_height > 100.0 {
             ctx.io_mut().font_global_scale = (cur_h / self.font_init_height).clamp(0.5, 2.0);
@@ -123,24 +235,18 @@ impl ImguiRenderLoop for SpellWheelOverlay {
             Err(_) => return,
         };
 
-        self.poll_settings_hotkey(cfg.settings_toggle_vk);
-
         let snap = match self.shared.hud.lock() {
             Ok(g) => g.clone(),
             Err(_) => return,
         };
 
-        let mut settings_open = self
-            .shared
-            .settings_open
-            .lock()
-            .map(|g| *g)
-            .unwrap_or(false);
+        let mut settings_open = self.shared.settings_open.load(Ordering::Acquire);
 
         if cfg.overlay.enabled && (snap.in_game || settings_open) {
             self.render_pad_wheels(ui, &cfg, &snap, settings_open);
         }
 
+        let mut force_save_now = false;
         if settings_open {
             let mut config_dirty = false;
             self.render_settings_window(
@@ -149,15 +255,19 @@ impl ImguiRenderLoop for SpellWheelOverlay {
                 &snap,
                 &mut settings_open,
                 &mut config_dirty,
+                &mut force_save_now,
             );
 
             if config_dirty {
+                let now = Instant::now();
+                self.pending_save_since.get_or_insert(now);
+                self.last_edit_at = Some(now);
                 let mut haptics_transition = None;
                 if let Ok(mut guard) = self.shared.config.lock() {
                     if guard.haptics_enabled != cfg.haptics_enabled {
                         haptics_transition = Some(cfg.haptics_enabled);
                     }
-                    *guard = cfg;
+                    *guard = cfg.clone();
                 }
                 match haptics_transition {
                     Some(true) => self.shared.probe_haptics(),
@@ -165,9 +275,19 @@ impl ImguiRenderLoop for SpellWheelOverlay {
                     None => {}
                 }
             }
-            if let Ok(mut guard) = self.shared.settings_open.lock() {
-                *guard = settings_open;
+            if !settings_open {
+                self.shared.settings_open.store(false, Ordering::Release);
             }
+        }
+
+        if should_flush_auto_save(
+            force_save_now,
+            settings_open,
+            ui.is_any_item_active(),
+            self.pending_save_since.map(|t| t.elapsed()),
+            self.last_edit_at.map(|t| t.elapsed()),
+        ) {
+            self.flush_auto_save(&cfg);
         }
     }
 }
@@ -335,6 +455,7 @@ impl SpellWheelOverlay {
         snap: &HudSnapshot,
         settings_open: &mut bool,
         dirty: &mut bool,
+        force_save_now: &mut bool,
     ) {
         let [disp_w, disp_h] = ui.io().display_size;
         let scale = overlay_ui_scale(disp_h);
@@ -652,27 +773,27 @@ impl SpellWheelOverlay {
                 }
 
                 ui.separator();
-                if ui.button("Save Config (TOML)") {
-                    match cfg.save(&self.shared.config_path) {
-                        Ok(()) => {
-                            self.save_status = Some(format!(
-                                "Saved to {}",
-                                self.shared.config_path.display()
-                            ));
-                        }
-                        Err(e) => {
-                            warn!("Failed saving config: {e}");
-                            self.save_status = Some(format!("Save error: {e}"));
-                        }
-                    }
+                if ui.button("Reset Defaults") {
+                    *cfg = ModConfig {
+                        custom_spell_names: cfg.custom_spell_names.clone(),
+                        ..ModConfig::default()
+                    };
+                    *dirty = true;
+                    *force_save_now = true;
                 }
                 ui.same_line();
-                if ui.button("Reset Defaults") {
-                    *cfg = ModConfig::default();
-                    *dirty = true;
-                }
-                if let Some(ref msg) = self.save_status {
+                if self.pending_save_since.is_some() {
+                    ui.text_colored([0.82, 0.76, 0.62, 0.85], "Saving...");
+                } else if let Some((ref msg, is_err)) = self.save_status {
+                    let col = if is_err {
+                        [0.95, 0.45, 0.40, 1.0]
+                    } else {
+                        [0.55, 0.86, 0.58, 0.90]
+                    };
+                    let _text_col = ui.push_style_color(StyleColor::Text, col);
                     ui.text_wrapped(msg);
+                } else {
+                    ui.text_colored([0.72, 0.67, 0.56, 0.78], "Changes auto-save to TOML");
                 }
 
                 ui.separator();

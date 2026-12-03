@@ -14,7 +14,7 @@ pub const DEFAULT_PRIMARY_PAD_MAX_SPELLS: usize = 8;
 /// of full pad side length (`0.0` = sharp square, `0.5` = circle).
 pub const DEFAULT_TRACKPAD_CORNER_RATIO: f32 = 0.18;
 
-/// Default normalized center deadzone radius (`0.0..=0.75`, F9 slider `0.0..=0.65`) so resting
+/// Default normalized center deadzone radius (`0.0..=0.75`, settings slider `0.0..=0.65`) so resting
 /// a thumb in the center of the trackpad feels comfortable without accidentally selecting or
 /// casting a spell.
 pub const DEFAULT_CENTER_DEADZONE: f32 = 0.35;

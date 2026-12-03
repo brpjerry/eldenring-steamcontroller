@@ -38,7 +38,7 @@ pub enum IconLoadOutcome {
     Missing(u16),
 }
 
-/// Lightweight telemetry snapshot for the F9 diagnostics panel.
+/// Lightweight telemetry snapshot for the in-game diagnostics panel.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct IconCacheStats {
     pub gpu_loaded: usize,

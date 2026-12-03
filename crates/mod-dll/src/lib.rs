@@ -92,9 +92,23 @@ mod entrypoint {
 
             let config_path = dll_dir.join("er-steamcontroller.toml");
             let config = ModConfig::load_or_create(&config_path).unwrap_or_else(|e| {
-                error!(path = %config_path.display(), "Using default settings: {e}");
+                let bak_path = config_path.with_extension("toml.bak");
+                if config_path.exists()
+                    && let Err(copy_err) = std::fs::copy(&config_path, &bak_path)
+                {
+                    error!(
+                        path = %bak_path.display(),
+                        "Failed backing up unreadable config before fallback: {copy_err}"
+                    );
+                }
+                error!(
+                    path = %config_path.display(),
+                    backup = %bak_path.display(),
+                    "Using default settings (previous file backed up): {e}"
+                );
                 ModConfig::default()
             });
+            let settings_toggle_vk = config.settings_toggle_vk;
             let shared = SharedState::new(config_path, config);
 
             // Wait for Elden Ring's core engine singletons and task scheduler.
@@ -120,7 +134,10 @@ mod entrypoint {
             {
                 error!("Failed to attach DX12 overlay hook (casting still active): {e:?}");
             } else {
-                info!("DX12 spell wheel overlay attached cleanly (press F9 for settings)");
+                info!(
+                    settings_toggle_vk,
+                    "DX12 spell wheel overlay attached cleanly (default settings hotkey: 33 = Page Up)"
+                );
             }
         });
 

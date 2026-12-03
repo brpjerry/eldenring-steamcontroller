@@ -791,7 +791,7 @@ impl CastStateMachine {
 
         if !casting_enabled {
             self.cancel_active_cast();
-            // Track stationary hover while menus/F9 are open so closing a menu never triggers
+            // Track stationary hover while menus/settings are open so closing a menu never triggers
             // an unexpected switch until the thumb moves to a fresh zone.
             self.prev_hover_target = hover_candidate;
             return CastAction::None;
@@ -1324,7 +1324,7 @@ mod tests {
             ..Default::default()
         };
 
-        // Touch while suppressed (e.g. menu or F9 settings open).
+        // Touch while suppressed (e.g. menu or settings open).
         assert_eq!(
             sm.step(&state_right(true, false, 0.0, -0.8), &cfg, 10, false),
             CastAction::None
@@ -1540,7 +1540,7 @@ mod tests {
         );
         assert_eq!(sm.hover_select_spell(), Some(2));
 
-        // Hovering while menu/F9 is open (`casting_enabled == false`) does not switch, nor on resume while stationary.
+        // Hovering while menu/settings is open (`casting_enabled == false`) does not switch, nor on resume while stationary.
         let _ = sm.step(&state_right(true, false, 0.0, 0.8), &hover_cfg, 8, false);
         assert_eq!(sm.hover_select_spell(), None);
         let _ = sm.step(&state_right(true, false, 0.0, 0.8), &hover_cfg, 8, true);
@@ -2107,7 +2107,7 @@ mod tests {
         let _ = sm.step(&state_right(false, false, 0.0, 0.0), &cfg, 4, true);
         assert!(!sm.right.zone_crossed);
 
-        // While menus / F9 are open (`casting_enabled = false`), zone_crossed stays suppressed.
+        // While menus / settings are open (`casting_enabled = false`), zone_crossed stays suppressed.
         let _ = sm.step(&state_right(true, false, 0.0, -0.8), &cfg, 4, false);
         assert!(!sm.right.zone_crossed);
 
