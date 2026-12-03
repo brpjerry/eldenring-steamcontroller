@@ -34,8 +34,8 @@ pub const MIN_STAGE2_PRESSURE_GAP: f32 = 0.05;
 /// restores Slot 1 immediately on the same frame.
 pub const SLOT1_RESTORE_GRACE_MS: f32 = 500.0;
 
-/// Release hysteresis on the Stage 2 pressure threshold to avoid bouncing right at the edge.
-const STAGE2_PRESSURE_HYSTERESIS: f32 = 0.03;
+/// Release hysteresis on Stage 1 and Stage 2 pressure thresholds to avoid bouncing right at the edge.
+const PRESSURE_HYSTERESIS: f32 = 0.03;
 
 /// Per-frame delta-time cap (ms) so brief loading hitches do not prematurely exhaust a charge hold.
 const MAX_STEP_DT_MS: f32 = 100.0;
@@ -964,7 +964,7 @@ impl CastStateMachine {
         let casts_from_pad = cfg.trigger_mode.casts_from_touchpad();
         let stage2_threshold = cfg.effective_charge_pressure_threshold();
         let stage2_exit =
-            (stage2_threshold - STAGE2_PRESSURE_HYSTERESIS.min(stage2_threshold * 0.25)).max(0.0);
+            (stage2_threshold - PRESSURE_HYSTERESIS.min(stage2_threshold * 0.25)).max(0.0);
         let effective_charge_pressed = casts_from_pad
             && cfg.hard_press_charge_enabled
             && sample.touched
@@ -975,13 +975,21 @@ impl CastStateMachine {
             };
         let stage2_rising = effective_charge_pressed && !prev_charge_pressed;
 
+        let stage1_threshold = cfg.pressure_click_threshold;
+        let stage1_exit =
+            (stage1_threshold - PRESSURE_HYSTERESIS.min(stage1_threshold * 0.25)).max(0.0);
         let effective_clicked = casts_from_pad
             && sample.touched
             && (sample.clicked
                 || effective_charge_pressed
                 || (cfg.trigger_mode == TriggerMode::Click
-                    && cfg.pressure_click_threshold > 0.0
-                    && sample.pressure >= cfg.pressure_click_threshold));
+                    && stage1_threshold > 0.0
+                    && sample.pressure
+                        >= if prev_clicked {
+                            stage1_exit
+                        } else {
+                            stage1_threshold
+                        }));
 
         let pad_spells = pad_spell_indices(
             side,
@@ -1522,6 +1530,87 @@ mod tests {
                 is_charge_locked: true,
                 charge_lock_engaged: true,
             })
+        );
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn stage1_soft_press_hysteresis_ignores_pressure_wobble_around_threshold() {
+        let cfg = StateConfig::default();
+        let mut sm = CastStateMachine::new();
+
+        // Press just past 0.20 -> single rising press on Slot 3 (index 2).
+        assert_eq!(
+            sm.step_with_timing(
+                &state_right_p(true, false, 0.0, -0.80, 0.21),
+                &cfg,
+                6,
+                true,
+                16.0,
+                |_| true,
+            ),
+            CastAction::Inject(plain_intent(PadSide::Right, 2, true))
+        );
+
+        // Wobble slightly below 0.20 (0.19 >= 0.17 exit) and back to 0.21:
+        // stays continuously held with no release gap and no duplicate new press.
+        assert_eq!(
+            sm.step_with_timing(
+                &state_right_p(true, false, 0.0, -0.80, 0.19),
+                &cfg,
+                6,
+                true,
+                16.0,
+                |_| true,
+            ),
+            CastAction::Inject(plain_intent(PadSide::Right, 2, false))
+        );
+        assert_eq!(
+            sm.step_with_timing(
+                &state_right_p(true, false, 0.0, -0.80, 0.21),
+                &cfg,
+                6,
+                true,
+                16.0,
+                |_| true,
+            ),
+            CastAction::Inject(plain_intent(PadSide::Right, 2, false))
+        );
+
+        // Dropping clearly below the 0.17 release threshold releases cleanly after min pulse frames.
+        for _ in 0..4 {
+            let _ = sm.step_with_timing(
+                &state_right_p(true, false, 0.0, -0.80, 0.14),
+                &cfg,
+                6,
+                true,
+                16.0,
+                |_| true,
+            );
+        }
+        assert_eq!(
+            sm.step_with_timing(
+                &state_right_p(true, false, 0.0, -0.80, 0.14),
+                &cfg,
+                6,
+                true,
+                16.0,
+                |_| true,
+            ),
+            CastAction::None
+        );
+
+        // Subsequent deliberate press past 0.20 emits a fresh cast press.
+        assert_eq!(
+            sm.step_with_timing(
+                &state_right_p(true, false, 0.0, -0.80, 0.21),
+                &cfg,
+                6,
+                true,
+                16.0,
+                |_| true,
+            ),
+            CastAction::Inject(plain_intent(PadSide::Right, 2, true))
         );
     }
 

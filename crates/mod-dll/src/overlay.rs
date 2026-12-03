@@ -313,6 +313,9 @@ impl SpellWheelOverlay {
         let banner_font = self
             .banner_font_index
             .and_then(|idx| ui.fonts().fonts().get(idx).copied());
+        // Match `game.rs`: only hide Slot 2 from the trackpad wheel while R2 can cast it with the
+        // currently active pure catalyst.
+        let reserve_slot2 = slot2_reserved_for_heavy(cfg, snap);
 
         if cfg.overlay.always_show {
             for side in [PadSide::Right, PadSide::Left] {
@@ -323,7 +326,7 @@ impl SpellWheelOverlay {
                     cfg.split_order,
                     cfg.secondary_pad_enabled,
                     cfg.lock_slot1_default_spell,
-                    cfg.catalyst_heavy_casts_slot2,
+                    reserve_slot2,
                 );
                 let is_secondary = side != cfg.split_order.primary_pad();
                 if (is_secondary && !cfg.secondary_pad_enabled)
@@ -367,7 +370,7 @@ impl SpellWheelOverlay {
             cfg.split_order,
             cfg.secondary_pad_enabled,
             cfg.lock_slot1_default_spell,
-            cfg.catalyst_heavy_casts_slot2,
+            reserve_slot2,
         );
         let l_spells = pad_spell_indices(
             PadSide::Left,
@@ -376,7 +379,7 @@ impl SpellWheelOverlay {
             cfg.split_order,
             cfg.secondary_pad_enabled,
             cfg.lock_slot1_default_spell,
-            cfg.catalyst_heavy_casts_slot2,
+            reserve_slot2,
         );
         let base_opacity = cfg.overlay.opacity.clamp(0.0, 1.0);
         let right_activity = PadOverlayActivity {
@@ -878,6 +881,7 @@ impl SpellWheelOverlay {
                     ));
 
                     ui.separator();
+                    let reserve_slot2 = slot2_reserved_for_heavy(cfg, snap);
                     for spell in &snap.attuned_spells {
                         let school_tag = match spell.school {
                             SpellSchool::Sorcery => "Sor",
@@ -886,7 +890,7 @@ impl SpellWheelOverlay {
                         };
                         let lock_tag = if cfg.lock_slot1_default_spell && spell.compact_index == 0 {
                             " [LOCKED]"
-                        } else if cfg.catalyst_heavy_casts_slot2 && spell.compact_index == 1 {
+                        } else if reserve_slot2 && spell.compact_index == 1 {
                             " [R2]"
                         } else {
                             ""
@@ -912,6 +916,19 @@ impl SpellWheelOverlay {
                 }
             });
     }
+}
+
+fn slot2_reserved_for_heavy(cfg: &ModConfig, snap: &HudSnapshot) -> bool {
+    cfg.catalyst_heavy_casts_slot2
+        && snap.attuned_spells.get(1).is_some_and(|s| {
+            resolve_heavy_slot2_cast_button(
+                snap.diag.stance,
+                snap.diag.right_catalyst,
+                snap.diag.left_catalyst,
+                s.school,
+            )
+            .is_some()
+        })
 }
 
 fn compute_pad_alpha(

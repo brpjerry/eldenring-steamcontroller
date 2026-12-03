@@ -321,7 +321,13 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         local.manual_pulse_first = true;
     }
 
-    let state_cfg = cfg.to_state_config();
+    let heavy_slot2_button = attuned_spells.get(1).and_then(|slot2| {
+        resolve_heavy_slot2_cast_button(stance, right_catalyst, left_catalyst, slot2.school)
+    });
+    let mut state_cfg = cfg.to_state_config();
+    // Reserve Slot 2 off the trackpad wheel only while R2 can actually cast it with the
+    // currently active pure catalyst; otherwise keep Slot 2 reachable on the wheel.
+    state_cfg.catalyst_heavy_casts_slot2 &= heavy_slot2_button.is_some();
     let cast_action = local.sm.step_with_timing(
         &input,
         &state_cfg,
@@ -465,9 +471,6 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         }
     }
 
-    let heavy_slot2_button = attuned_spells.get(1).and_then(|slot2| {
-        resolve_heavy_slot2_cast_button(stance, right_catalyst, left_catalyst, slot2.school)
-    });
     let slot2_raw_slot = attuned_spells
         .get(1)
         .map(|s| s.raw_slot_index as i32)
