@@ -11,10 +11,10 @@ use std::time::{Duration, Instant};
 use er_sc_core::{
     CastHand, HapticEvent, MAX_FULL_CHARGE_HOLD_MS, MAX_PRESSURE, MAX_PRIMARY_PAD_SPELLS,
     MIN_FULL_CHARGE_HOLD_MS, PadOverlayActivity, PadSample, PadSide,
-    PadSplitOrder, PadZoneSpec, TriggerMode, ZoneGeometry, clamp_to_rounded_square, dynamic_zones,
-    ease_out_fade_alpha, pad_spell_indices, resolve_cast_button, resolve_heavy_slot2_cast_button,
-    rounded_square_boundary_point, rounded_square_sector_samples, select_shared_overlay_pad,
-    wedge_anchor_from_samples,
+    PadSplitOrder, PadZoneSpec, TriggerMode, ZoneGeometry, clamp_to_rounded_square,
+    compute_icon_layout, dynamic_zones, ease_out_fade_alpha, pad_spell_indices,
+    resolve_cast_button, resolve_heavy_slot2_cast_button, rounded_square_boundary_point,
+    rounded_square_sector_samples, select_shared_overlay_pad,
 };
 use hudhook::imgui::{
     Condition, Context, DrawListMut, FontConfig, FontGlyphRanges, FontId, FontSource, ImColor32,
@@ -1123,6 +1123,8 @@ fn draw_trackpad_overlay(
         );
     }
 
+    let icon_layout = compute_icon_layout(zones, half, inner_r, corner_ratio, scale);
+
     // Precompute zone metadata and clipped boundary samples so painter's order stays clean.
     struct PreparedZone<'a> {
         spec: PadZoneSpec,
@@ -1138,9 +1140,10 @@ fn draw_trackpad_overlay(
     let prepared: Vec<PreparedZone<'_>> = zones
         .iter()
         .copied()
-        .map(|spec| {
+        .enumerate()
+        .map(|(i, spec)| {
             let spell_idx = spell_indices.get(spec.zone_index).copied();
-            let spell = spell_idx.and_then(|i| snap.attuned_spells.get(i));
+            let spell = spell_idx.and_then(|idx| snap.attuned_spells.get(idx));
             let is_hovered = hovered_zone == Some(spec.zone_index);
             let is_casting = snap
                 .active_cast
@@ -1148,20 +1151,19 @@ fn draw_trackpad_overlay(
             let is_selected_in_game =
                 spell.is_some_and(|s| s.raw_slot_index as i32 == snap.active_raw_slot);
 
-            let (samples, anchor) = match spec.geometry {
-                ZoneGeometry::FullPad => (Vec::new(), center),
+            let samples = match spec.geometry {
+                ZoneGeometry::FullPad => Vec::new(),
                 ZoneGeometry::Wedge {
                     center_deg,
                     span_deg,
                 } => {
                     let start_deg = center_deg - span_deg * 0.5;
                     let end_deg = center_deg + span_deg * 0.5;
-                    let s = rounded_square_sector_samples(start_deg, end_deg, corner_ratio);
-                    let a_norm =
-                        wedge_anchor_from_samples(center_deg, &s, inner_norm, corner_ratio);
-                    (s, [center[0] + a_norm[0] * half, center[1] + a_norm[1] * half])
+                    rounded_square_sector_samples(start_deg, end_deg, corner_ratio)
                 }
             };
+            let offset = icon_layout.offsets.get(i).copied().unwrap_or([0.0, 0.0]);
+            let anchor = [center[0] + offset[0], center[1] + offset[1]];
 
             PreparedZone {
                 spec,
@@ -1371,17 +1373,22 @@ fn draw_trackpad_overlay(
     }
 
     // Layer 6: Native spell icons, active-slot diamond pip, and crisp compact labels.
+    let mut content_min_y = pad_min[1];
+    let mut content_max_y = pad_max[1];
+    let half_base_icon = icon_layout.base_side * 0.5;
     for z in &prepared {
+        if z.spell.is_some() {
+            content_min_y = content_min_y.min(z.anchor[1] - half_base_icon);
+            content_max_y = content_max_y.max(z.anchor[1] + half_base_icon);
+        }
         draw_spell_content(
             draw,
             ui,
             icons,
             z.anchor,
-            [pad_min[1], pad_max[1]],
-            half,
-            inner_r,
+            icon_layout.base_side,
+            icon_layout.max_boosted_side,
             scale,
-            zones.len(),
             z.spell,
             z.spell_idx,
             z.spec.short_dir,
@@ -1403,7 +1410,8 @@ fn draw_trackpad_overlay(
         let [tw, th] = ui.calc_text_size(badge);
         let ribbon_w = (tw + 44.0 * scale).max(110.0 * scale);
         let ribbon_h = th + 8.0 * scale;
-        let ribbon_center = [center[0], pad_min[1] - ribbon_h * 0.5 - 8.0 * scale];
+        let ribbon_y = (content_min_y - ribbon_h * 0.5 - 8.0 * scale).max(ribbon_h * 0.5 + 4.0 * scale);
+        let ribbon_center = [center[0], ribbon_y];
         draw_elden_ring_ribbon(draw, ribbon_center, ribbon_w, ribbon_h, scale, alpha);
         draw_centered_text(
             draw,
@@ -1533,7 +1541,7 @@ fn draw_trackpad_overlay(
     } else {
         center[0]
     };
-    let raw_banner_y = pad_max[1] + 12.0 * scale + banner_h * 0.5;
+    let raw_banner_y = content_max_y + 10.0 * scale + banner_h * 0.5;
     let banner_y = if disp_h > banner_h + 12.0 * scale {
         raw_banner_y.min(disp_h - banner_h * 0.5 - 6.0 * scale)
     } else {
@@ -1665,11 +1673,9 @@ fn draw_spell_content(
     ui: &Ui,
     icons: &IconTextureManager,
     anchor: [f32; 2],
-    pad_y_bounds: [f32; 2],
-    half: f32,
-    inner_r: f32,
+    base_side: f32,
+    max_boosted_side: f32,
     scale: f32,
-    zone_count: usize,
     spell: Option<&AttunedSpellInfo>,
     spell_idx: Option<usize>,
     short_dir: &str,
@@ -1683,12 +1689,6 @@ fn draw_spell_content(
     if let Some(spell) = spell
         && let Some(tex_id) = icons.texture_for(spell.icon_id)
     {
-        let base_ratio = match zone_count {
-            0..=1 => 0.90,
-            2..=4 => 0.54,
-            5..=8 => 0.40,
-            _ => 0.30,
-        };
         let hover_boost = if is_casting {
             1.06 + 0.03 * pulse
         } else if is_hovered {
@@ -1697,28 +1697,9 @@ fn draw_spell_content(
             1.0
         };
         let has_caption = cfg.overlay.show_fp_cost || cfg.overlay.show_slot_badges;
-        let caption_clearance = if has_caption { 21.0 * scale } else { 0.0 };
-        let mut base_side = half * base_ratio;
-        let mut max_boosted_side = 240.0 * scale;
-        if zone_count >= 2 && inner_r > 0.0 {
-            let cardinal_band = (half - inner_r - 10.0 * scale).max(16.0 * scale);
-            let band_cap = (cardinal_band - caption_clearance - 4.0 * scale).max(20.0 * scale);
-            base_side = base_side.min(band_cap);
-            max_boosted_side = (cardinal_band - caption_clearance - 1.5 * scale)
-                .max(20.0 * scale)
-                .min(max_boosted_side);
-        }
-        let icon_side = (base_side * hover_boost).clamp(20.0 * scale, max_boosted_side);
+        let icon_side = (base_side * hover_boost).min(max_boosted_side).max(1.0);
         let half_icon = icon_side * 0.5;
-        let y_shift = if has_caption { -9.0 * scale } else { 0.0 };
-        let min_cy = pad_y_bounds[0] + 10.0 * scale + half_icon;
-        let max_cy = pad_y_bounds[1] - 10.0 * scale - half_icon - caption_clearance;
-        let icon_cy = if max_cy >= min_cy {
-            (anchor[1] + y_shift).clamp(min_cy, max_cy)
-        } else {
-            anchor[1] + y_shift
-        };
-        let icon_center = [anchor[0], icon_cy];
+        let icon_center = anchor;
         let img_min = [icon_center[0] - half_icon, icon_center[1] - half_icon];
         let img_max = [icon_center[0] + half_icon, icon_center[1] + half_icon];
 
@@ -1756,10 +1737,13 @@ fn draw_spell_content(
         }
 
         if has_caption {
+            // Align the compact slot/FP pill flush with the icon's bottom edge so North icons
+            // never hang into the transparent center deadzone or collide with the bottom banner.
             draw_spell_sub_caption(
                 draw,
                 ui,
-                [icon_center[0], img_max[1] + 7.5 * scale],
+                [icon_center[0], img_max[1]],
+                true,
                 spell,
                 cfg,
                 scale,
@@ -1836,6 +1820,7 @@ fn draw_spell_label(
             draw,
             ui,
             [anchor[0], anchor[1] + 10.0 * scale],
+            false,
             spell,
             cfg,
             scale,
@@ -1844,10 +1829,12 @@ fn draw_spell_label(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_spell_sub_caption(
     draw: &DrawListMut<'_>,
     ui: &Ui,
     pos: [f32; 2],
+    align_bottom: bool,
     spell: &AttunedSpellInfo,
     cfg: &ModConfig,
     scale: f32,
@@ -1870,9 +1857,14 @@ fn draw_spell_sub_caption(
     let [tw, th] = ui.calc_text_size(&sub);
     let pad_x = 5.0 * scale;
     let pad_y = 1.5 * scale;
+    let center = if align_bottom {
+        [pos[0], pos[1] - th * 0.5 - pad_y]
+    } else {
+        pos
+    };
     draw.add_rect(
-        [pos[0] - tw * 0.5 - pad_x, pos[1] - th * 0.5 - pad_y],
-        [pos[0] + tw * 0.5 + pad_x, pos[1] + th * 0.5 + pad_y],
+        [center[0] - tw * 0.5 - pad_x, center[1] - th * 0.5 - pad_y],
+        [center[0] + tw * 0.5 + pad_x, center[1] + th * 0.5 + pad_y],
         rgb_a(COL_OBSIDIAN, 0.62 * alpha),
     )
     .filled(true)
@@ -1888,7 +1880,7 @@ fn draw_spell_sub_caption(
             SpellSchool::Other => rgb_a(COL_IVORY, 0.82 * alpha),
         }
     };
-    draw_centered_text(draw, ui, pos, &sub, sub_col, alpha);
+    draw_centered_text(draw, ui, center, &sub, sub_col, alpha);
 }
 
 fn slice_fill_color(
