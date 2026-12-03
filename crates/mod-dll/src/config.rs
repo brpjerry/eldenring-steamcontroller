@@ -35,7 +35,7 @@ pub struct ModConfig {
     /// When true, rotate all spell sectors clockwise by `(360 / N) / 2` degrees (e.g. 4 spells
     /// align to NE/SE/SW/NW corner quadrants). Default: false.
     pub rotate_zones_half_step: bool,
-    /// Normalized center deadzone radius (`0.0..=0.75`, F9 slider `0.0..=0.65`).
+    /// Normalized center deadzone radius (`0.0..=0.75`, settings slider `0.0..=0.65`).
     pub center_deadzone: f32,
     /// Angular hysteresis in degrees to prevent boundary flicker near diagonals.
     pub hysteresis_deg: f32,
@@ -57,7 +57,7 @@ pub struct ModConfig {
     pub haptic_hover_ticks: bool,
     /// Normalized haptic intensity scaling (`0.0..=1.0`, `0.0` mutes haptics).
     pub haptic_strength: f32,
-    /// Virtual-key code to toggle the in-game settings panel (default: 0x78 = F9).
+    /// Virtual-key code to toggle the in-game settings panel (default: 0x21 = Page Up).
     pub settings_toggle_vk: i32,
     /// Overlay appearance and placement settings.
     pub overlay: OverlayConfig,
@@ -87,7 +87,7 @@ impl Default for ModConfig {
             haptics_enabled: true,
             haptic_hover_ticks: true,
             haptic_strength: DEFAULT_HAPTIC_STRENGTH,
-            settings_toggle_vk: 0x78, // VK_F9
+            settings_toggle_vk: 0x21, // VK_PRIOR (Page Up)
             overlay: OverlayConfig::default(),
             custom_spell_names: Arc::default(),
         }
@@ -245,6 +245,7 @@ mod tests {
         assert!(cfg.haptics_enabled);
         assert!(cfg.haptic_hover_ticks);
         assert!((cfg.haptic_strength - DEFAULT_HAPTIC_STRENGTH).abs() < 1e-6);
+        assert_eq!(cfg.settings_toggle_vk, 0x21);
 
         cfg.primary_pad_max_spells = 4;
         cfg.trigger_mode = TriggerMode::HoverOnly;

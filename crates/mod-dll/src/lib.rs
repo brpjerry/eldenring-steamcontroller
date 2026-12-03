@@ -120,7 +120,7 @@ mod entrypoint {
             {
                 error!("Failed to attach DX12 overlay hook (casting still active): {e:?}");
             } else {
-                info!("DX12 spell wheel overlay attached cleanly (press F9 for settings)");
+                info!("DX12 spell wheel overlay attached cleanly (press Page Up for settings)");
             }
         });
 

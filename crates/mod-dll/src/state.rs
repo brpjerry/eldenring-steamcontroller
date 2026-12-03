@@ -41,7 +41,7 @@ pub enum HapticMessage {
     Trigger(HapticRequest),
 }
 
-/// Diagnostics snapshot for the F9 in-game settings panel.
+/// Diagnostics snapshot for the Page Up in-game settings panel.
 #[derive(Debug, Clone, Default)]
 pub struct DiagnosticsInfo {
     pub in_game: bool,
@@ -146,11 +146,11 @@ pub struct SharedState {
     pub config: Mutex<ModConfig>,
     pub hid: Mutex<LiveHidState>,
     pub hud: Mutex<HudSnapshot>,
-    /// True while the user has the interactive F9 settings window open.
-    pub settings_open: Mutex<bool>,
-    /// Optional manual test-cast triggered from the F9 diagnostics panel (`compacted_spell_idx`).
+    /// True while the user has the interactive Page Up settings window open.
+    pub settings_open: AtomicBool,
+    /// Optional manual test-cast triggered from the Page Up diagnostics panel (`compacted_spell_idx`).
     pub manual_test_cast: Mutex<Option<usize>>,
-    /// One-shot flag set from F9 to clear peak pressure calibration readouts.
+    /// One-shot flag set from Page Up settings to clear peak pressure calibration readouts.
     pub reset_peak_pressure: AtomicBool,
     haptic_tx: SyncSender<HapticMessage>,
     haptic_rx: Mutex<Option<Receiver<HapticMessage>>>,
@@ -164,7 +164,7 @@ impl SharedState {
             config: Mutex::new(config),
             hid: Mutex::new(LiveHidState::default()),
             hud: Mutex::new(HudSnapshot::default()),
-            settings_open: Mutex::new(false),
+            settings_open: AtomicBool::new(false),
             manual_test_cast: Mutex::new(None),
             reset_peak_pressure: AtomicBool::new(false),
             haptic_tx,

@@ -9,8 +9,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use eldenring::cs::{
-    CSInGamePad, CSTaskGroupIndex, CSTaskImp, ChrAsmArmStyle, EquipParamGoods, EquipParamWeapon,
-    GameDataMan, Magic, SoloParamRepository, UserInputKey, WorldChrMan,
+    CSInGamePad, CSMenuManImp, CSMouseMan, CSPad, CSTaskGroupIndex, CSTaskImp, ChrAsmArmStyle,
+    EquipParamGoods, EquipParamWeapon, GameDataMan, Magic, SoloParamRepository, UserInputKey,
+    WorldChrMan,
 };
 use eldenring::fd4::{FD4PadManager, FD4TaskData, InputType};
 use er_sc_core::{
@@ -42,6 +43,9 @@ struct GameTickState {
     manual_pulse_first: bool,
     last_cast_summary: String,
     logged_vidx: bool,
+    prev_settings_open: bool,
+    saved_show_cursor: Option<bool>,
+    saved_disable_mouse_cursor: Option<bool>,
 }
 
 impl Default for GameTickState {
@@ -60,6 +64,9 @@ impl Default for GameTickState {
             manual_pulse_first: false,
             last_cast_summary: "None yet".to_string(),
             logged_vidx: false,
+            prev_settings_open: false,
+            saved_show_cursor: None,
+            saved_disable_mouse_cursor: None,
         }
     }
 }
@@ -155,7 +162,8 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         }
     }
 
-    let settings_open = shared.settings_open.lock().map(|g| *g).unwrap_or(false);
+    let settings_open = shared.settings_open.load(Ordering::Acquire);
+    sync_settings_cursor_and_mouse_block(settings_open, local);
 
     let in_game = unsafe { WorldChrMan::instance() }
         .ok()
@@ -717,7 +725,7 @@ fn inject_digital_key(pad: &mut CSInGamePad, key: UserInputKey) -> bool {
     }
 }
 
-fn clear_digital_key(pad: &mut CSInGamePad, key: UserInputKey) {
+fn clear_digital_key(pad: &mut CSPad, key: UserInputKey) {
     let mut targets: [Option<(usize, InputType, Option<usize>)>; 4] = [None; 4];
     let mut target_count = 0usize;
     {
@@ -781,6 +789,120 @@ fn clear_digital_key(pad: &mut CSInGamePad, key: UserInputKey) {
                 multi_device.set_virtual_analog_state(vidx, 0.0);
             }
             InputType::AreKeysUp => {}
+        }
+    }
+}
+
+/// Reveals Elden Ring's cursor and suppresses DirectInput / pad mouse inputs while the
+/// interactive settings panel is open, then restores prior cursor state on close.
+fn sync_settings_cursor_and_mouse_block(settings_open: bool, local: &mut GameTickState) {
+    if settings_open {
+        if local.saved_show_cursor.is_none() {
+            local.saved_show_cursor = unsafe { CSMouseMan::instance() }
+                .ok()
+                .map(|m| m.show_cursor);
+        }
+        if local.saved_disable_mouse_cursor.is_none() {
+            local.saved_disable_mouse_cursor = unsafe { CSMenuManImp::instance() }
+                .ok()
+                .map(|m| m.disable_mouse_cursor);
+        }
+        if let Ok(mouse_man) = unsafe { CSMouseMan::instance_mut() } {
+            mouse_man.show_cursor = true;
+        }
+        if let Ok(menu_man) = unsafe { CSMenuManImp::instance_mut() } {
+            menu_man.disable_mouse_cursor = false;
+        }
+        if let Ok(pad_man) = unsafe { FD4PadManager::instance_mut() } {
+            block_game_mouse_inputs(pad_man);
+        }
+    } else if local.prev_settings_open {
+        if let Some(prev) = local.saved_show_cursor.take()
+            && let Ok(mouse_man) = unsafe { CSMouseMan::instance_mut() }
+        {
+            mouse_man.show_cursor = prev;
+        }
+        if let Some(prev) = local.saved_disable_mouse_cursor.take()
+            && let Ok(menu_man) = unsafe { CSMenuManImp::instance_mut() }
+        {
+            menu_man.disable_mouse_cursor = prev;
+        }
+    }
+    local.prev_settings_open = settings_open;
+}
+
+fn block_game_mouse_inputs(pad_man: &mut FD4PadManager) {
+    for pad_device_ptr in pad_man.pad_device_list.iter_mut() {
+        let pad_device = unsafe { pad_device_ptr.as_mut() };
+        pad_device.unk78.mouse_button_states.fill(false);
+
+        let mouse_device = unsafe { pad_device.mouse_device.as_mut() };
+        mouse_device.di_mouse_state.lx = 0;
+        mouse_device.di_mouse_state.ly = 0;
+        mouse_device.di_mouse_state.lz = 0;
+        mouse_device.di_mouse_state.buttons.fill(0);
+        mouse_device.normalized_lx = 0.0;
+        mouse_device.normalized_ly = 0.0;
+        mouse_device.normalized_lz = 0.0;
+
+        let multi_device = unsafe { pad_device.virtual_multi_device.as_mut() };
+        let mouse_bits = mouse_device
+            .virtual_input_data
+            .dynamic_bitset
+            .as_slice_mut();
+        let multi_bits = multi_device
+            .virtual_input_data
+            .dynamic_bitset
+            .as_slice_mut();
+        if mouse_bits.len() == multi_bits.len() {
+            for (m_word, v_word) in mouse_bits.iter_mut().zip(multi_bits.iter_mut()) {
+                *v_word &= !*m_word;
+                *m_word = 0;
+            }
+        } else {
+            mouse_bits.fill(0);
+        }
+
+        let mouse_analog = &mut mouse_device.virtual_input_data.analog_key_info.vector;
+        let multi_analog = &mut multi_device.virtual_input_data.analog_key_info.vector;
+        if mouse_analog.len() == multi_analog.len() {
+            for i in 0..mouse_analog.len() {
+                if let Some(m_val) = mouse_analog.get_mut(i)
+                    && *m_val != 0.0
+                {
+                    if let Some(v_val) = multi_analog.get_mut(i) {
+                        *v_val = 0.0;
+                    }
+                    *m_val = 0.0;
+                }
+            }
+        } else {
+            for i in 0..mouse_analog.len() {
+                if let Some(m_val) = mouse_analog.get_mut(i) {
+                    *m_val = 0.0;
+                }
+            }
+        }
+    }
+
+    if let Some(in_game_pad) = pad_man.get_in_game_pad_mut() {
+        clear_pad_mouse_bindings(in_game_pad);
+    }
+    if let Some(menu_pad) = pad_man.get_menu_viewer_pad_mut() {
+        clear_pad_mouse_bindings(menu_pad);
+    }
+}
+
+fn clear_pad_mouse_bindings(pad: &mut CSPad) {
+    clear_digital_key(pad, UserInputKey::MouseMovementX);
+    clear_digital_key(pad, UserInputKey::MouseMovementY);
+    let key_assign = unsafe { pad.key_assign.as_ref() };
+    let pad_device = unsafe { pad.pad_device.as_mut() };
+    let multi_device = unsafe { pad_device.virtual_multi_device.as_mut() };
+    let bit_cap = multi_device.virtual_input_data.dynamic_bitset.integer_count * 32;
+    for pair in key_assign.mouse_button_states_map.iter() {
+        if pair.second != -1 && pair.first >= 0 && (pair.first as usize) < bit_cap {
+            multi_device.set_virtual_digital_state(pair.first as usize, false);
         }
     }
 }
