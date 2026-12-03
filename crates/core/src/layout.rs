@@ -23,6 +23,21 @@ pub const DEFAULT_CENTER_DEADZONE: f32 = 0.35;
 /// deadzone, preventing boundary jitter from flickering between `None` and `Some(zone)`.
 const DEADZONE_RADIAL_HYSTERESIS: f32 = 0.03;
 
+/// Maximum hover/cast pulse scale factor applied to a spell icon (`1.06 + 0.03 * 1.0`).
+pub const MAX_ICON_HOVER_BOOST: f32 = 1.09;
+
+/// Pure per-pad spell icon placement and size budget computed for a pad's zones.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PadIconLayout {
+    /// Icon centers relative to the trackpad center (in pixels, matching `half` and `scale`).
+    pub offsets: Vec<[f32; 2]>,
+    /// Unboosted square icon side length in pixels.
+    pub base_side: f32,
+    /// Maximum allowed square icon side length at peak hover/cast pulse boost (`>= base_side`),
+    /// strictly bounded so no two spell icons overlap even when icons overflow the pad outline.
+    pub max_boosted_side: f32,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PadSide {
     Left,
@@ -519,6 +534,152 @@ pub fn zone_anchor_normalized(
             let samples = rounded_square_sector_samples(start_deg, end_deg, corner_ratio);
             wedge_anchor_from_samples(center_deg, &samples, center_deadzone, corner_ratio)
         }
+    }
+}
+
+/// Minimum Euclidean distance from the origin `(0, 0)` to an axis-aligned square of half-side
+/// `half_side` centered at `(cx, cy)`.
+fn min_dist_origin_to_square(cx: f32, cy: f32, half_side: f32) -> f32 {
+    let dx = (cx.abs() - half_side).max(0.0);
+    let dy = (cy.abs() - half_side).max(0.0);
+    (dx * dx + dy * dy).sqrt()
+}
+
+/// Computes generous, legible spell icon centers and sizes for a pad overlay.
+///
+/// Icons are allowed to overflow the outer bounds of the rounded-square trackpad graphic so they
+/// remain crisp and readable on compact overlays, while strictly obeying two geometric invariants:
+/// 1. Every icon's bounding square clears the center deadzone (`inner_r`) so Elden Ring's stock
+///    spell slot remains unobstructed when centered behind the deadzone.
+/// 2. No two spell icons can ever overlap each other, even at peak hover/cast pulse scale
+///    ([`MAX_ICON_HOVER_BOOST`]).
+pub fn compute_icon_layout(
+    zones: &[PadZoneSpec],
+    half: f32,
+    inner_r: f32,
+    corner_ratio: f32,
+    scale: f32,
+) -> PadIconLayout {
+    let n = zones.len();
+    if n == 0 || half <= 0.0 || scale <= 0.0 {
+        return PadIconLayout {
+            offsets: Vec::new(),
+            base_side: 0.0,
+            max_boosted_side: 0.0,
+        };
+    }
+    if n == 1 {
+        let base_side = (half * 1.08).clamp(52.0 * scale, 160.0 * scale);
+        return PadIconLayout {
+            offsets: vec![[0.0, 0.0]],
+            base_side,
+            max_boosted_side: base_side * MAX_ICON_HOVER_BOOST,
+        };
+    }
+
+    let desired_ratio = match n {
+        2 => 0.78,
+        3 => 0.74,
+        4 => 0.70,
+        5 => 0.62,
+        6 => 0.56,
+        7 => 0.50,
+        8 => 0.46,
+        _ => 0.38,
+    };
+    let min_desired = match n {
+        2 => 72.0,
+        3 => 68.0,
+        4 => 64.0,
+        5 => 56.0,
+        6 => 50.0,
+        7 => 44.0,
+        8 => 40.0,
+        _ => 32.0,
+    } * scale;
+    let target_side = (half * desired_ratio).max(min_desired).min(150.0 * scale);
+
+    let dz_margin = 3.5 * scale;
+    let pair_gap = 4.0 * scale;
+    let clamped_inner_r = inner_r.max(0.0);
+
+    let place_for_side = |side: f32| -> Vec<[f32; 2]> {
+        let hs = side * 0.5;
+        zones
+            .iter()
+            .map(|spec| match spec.geometry {
+                ZoneGeometry::FullPad => [0.0, 0.0],
+                ZoneGeometry::Wedge { center_deg, .. } => {
+                    let rad = center_deg.to_radians();
+                    let ux = rad.sin();
+                    let uy = -rad.cos();
+                    let outer_r = half * ray_rounded_square_distance(center_deg, corner_ratio);
+                    let mut r = if clamped_inner_r > 0.0 {
+                        clamped_inner_r + (outer_r - clamped_inner_r).max(0.0) * 0.58
+                    } else {
+                        outer_r * 0.55
+                    };
+                    if clamped_inner_r > 0.0 {
+                        let target_clear = clamped_inner_r + dz_margin;
+                        if min_dist_origin_to_square(ux * r, uy * r, hs) < target_clear {
+                            let mut lo = r;
+                            let mut hi = target_clear + hs * std::f32::consts::SQRT_2 + 1.0;
+                            for _ in 0..16 {
+                                let mid = 0.5 * (lo + hi);
+                                if min_dist_origin_to_square(ux * mid, uy * mid, hs) < target_clear
+                                {
+                                    lo = mid;
+                                } else {
+                                    hi = mid;
+                                }
+                            }
+                            r = hi;
+                        }
+                    }
+                    r = r.min(outer_r + hs * 0.55);
+                    [ux * r, uy * r]
+                }
+            })
+            .collect()
+    };
+
+    let min_pairwise_chebyshev = |pts: &[[f32; 2]]| -> f32 {
+        let mut best = f32::INFINITY;
+        for i in 0..pts.len() {
+            for j in (i + 1)..pts.len() {
+                let cheb = (pts[i][0] - pts[j][0])
+                    .abs()
+                    .max((pts[i][1] - pts[j][1]).abs());
+                best = best.min(cheb);
+            }
+        }
+        best
+    };
+
+    let mut side = target_side;
+    for _ in 0..3 {
+        let offsets = place_for_side(side);
+        let min_cheb = min_pairwise_chebyshev(&offsets);
+        let max_allowed_boosted = (min_cheb - pair_gap).max(min_cheb * 0.90).max(1.0);
+        let max_base = max_allowed_boosted / MAX_ICON_HOVER_BOOST;
+        if side <= max_base + 0.05 {
+            break;
+        }
+        side = max_base;
+    }
+
+    let offsets = place_for_side(side);
+    let min_cheb = min_pairwise_chebyshev(&offsets);
+    let max_boosted_side = (min_cheb - pair_gap)
+        .max(min_cheb * 0.90)
+        .max(1.0)
+        .min(target_side * MAX_ICON_HOVER_BOOST);
+    let base_side = side.min(max_boosted_side / MAX_ICON_HOVER_BOOST);
+
+    PadIconLayout {
+        offsets,
+        base_side,
+        max_boosted_side,
     }
 }
 
@@ -1337,5 +1498,78 @@ mod tests {
         assert_eq!(a_end, 0.0);
         assert_eq!(a_past, 0.0);
         assert_eq!(ease_out_fade_alpha(10.0, 0.0, base), 0.0);
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn icon_layout_never_overlaps_across_sizes_rotations_and_zone_counts() {
+        for &scale in &[1.0_f32, 2.0] {
+            for &wheel_r in &[70.0_f32, 95.0, 110.0, 130.0, 155.0, 220.0] {
+                let half = wheel_r * scale;
+                for &dz in &[0.0_f32, 0.25, 0.40, 0.65] {
+                    let inner_r = half * dz;
+                    for &corner_ratio in &[0.0_f32, DEFAULT_TRACKPAD_CORNER_RATIO, 0.50] {
+                        for rotate in [false, true] {
+                            for n in 1..=MAX_PRIMARY_PAD_SPELLS {
+                                let zones = dynamic_zones(n, rotate);
+                                let layout = compute_icon_layout(
+                                    &zones,
+                                    half,
+                                    if n >= 2 { inner_r } else { 0.0 },
+                                    corner_ratio,
+                                    scale,
+                                );
+                                assert_eq!(layout.offsets.len(), n);
+                                assert!(layout.base_side > 0.0);
+                                assert!(layout.max_boosted_side >= layout.base_side - 1e-4);
+
+                                for i in 0..n {
+                                    for j in (i + 1)..n {
+                                        let dx = (layout.offsets[i][0] - layout.offsets[j][0]).abs();
+                                        let dy = (layout.offsets[i][1] - layout.offsets[j][1]).abs();
+                                        let cheb = dx.max(dy);
+                                        assert!(
+                                            cheb > layout.max_boosted_side,
+                                            "overlap for n={n} rot={rotate} r={wheel_r} dz={dz} cr={corner_ratio} scale={scale}: cheb={cheb} <= boosted={}",
+                                            layout.max_boosted_side
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn compact_four_zone_icon_layout_is_large_and_clears_center_deadzone() {
+        let scale = 1.0_f32;
+        let half = 110.0_f32;
+        let inner_r = half * 0.40;
+        for rotate in [false, true] {
+            let zones = dynamic_zones(4, rotate);
+            let layout = compute_icon_layout(
+                &zones,
+                half,
+                inner_r,
+                DEFAULT_TRACKPAD_CORNER_RATIO,
+                scale,
+            );
+            assert!(
+                layout.base_side >= 68.0,
+                "compact 4-zone icons should stay large & legible (got {}, rotate={rotate})",
+                layout.base_side
+            );
+            for offset in &layout.offsets {
+                let clear = min_dist_origin_to_square(offset[0], offset[1], layout.base_side * 0.5);
+                assert!(
+                    clear > inner_r,
+                    "icon must stay clear of transparent center deadzone (clear={clear} <= inner_r={inner_r}, rotate={rotate})"
+                );
+            }
+        }
     }
 }
