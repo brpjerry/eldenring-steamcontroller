@@ -13,7 +13,8 @@ use er_sc_core::{
     MIN_FULL_CHARGE_HOLD_MS, PadOverlayActivity, PadSample, PadSide,
     PadSplitOrder, PadZoneSpec, TriggerMode, ZoneGeometry, clamp_to_rounded_square, dynamic_zones,
     ease_out_fade_alpha, pad_spell_indices, resolve_cast_button, resolve_heavy_slot2_cast_button,
-    rounded_square_sector_samples, select_shared_overlay_pad, wedge_anchor_from_samples,
+    rounded_square_boundary_point, rounded_square_sector_samples, select_shared_overlay_pad,
+    wedge_anchor_from_samples,
 };
 use hudhook::imgui::{
     Condition, Context, DrawListMut, FontConfig, FontGlyphRanges, FontId, FontSource, ImColor32,
@@ -706,7 +707,7 @@ impl SpellWheelOverlay {
                     *dirty = true;
                 }
                 if ui
-                    .slider_config("Overlay Size (1080p px)", 95.0, 260.0)
+                    .slider_config("Overlay Size (1080p px)", 70.0, 260.0)
                     .display_format("%.0f")
                     .build(&mut cfg.overlay.wheel_radius_px)
                 {
@@ -726,46 +727,53 @@ impl SpellWheelOverlay {
                 {
                     *dirty = true;
                 }
+                if ui
+                    .slider_config("Center Opacity", 0.0, 1.0)
+                    .display_format("%.2f")
+                    .build(&mut cfg.overlay.center_opacity)
+                {
+                    *dirty = true;
+                }
                 if cfg.overlay.always_show {
                     if ui
-                        .slider_config("Right Anchor X", 0.10, 0.90)
-                        .display_format("%.2f")
+                        .slider_config("Right Anchor X", 0.020, 0.980)
+                        .display_format("%.3f")
                         .build(&mut cfg.overlay.right_anchor_x)
                     {
                         *dirty = true;
                     }
                     if ui
-                        .slider_config("Right Anchor Y", 0.15, 0.85)
-                        .display_format("%.2f")
+                        .slider_config("Right Anchor Y", 0.020, 0.980)
+                        .display_format("%.3f")
                         .build(&mut cfg.overlay.right_anchor_y)
                     {
                         *dirty = true;
                     }
                     if ui
-                        .slider_config("Left Anchor X", 0.10, 0.90)
-                        .display_format("%.2f")
+                        .slider_config("Left Anchor X", 0.020, 0.980)
+                        .display_format("%.3f")
                         .build(&mut cfg.overlay.left_anchor_x)
                     {
                         *dirty = true;
                     }
                     if ui
-                        .slider_config("Left Anchor Y", 0.15, 0.85)
-                        .display_format("%.2f")
+                        .slider_config("Left Anchor Y", 0.020, 0.980)
+                        .display_format("%.3f")
                         .build(&mut cfg.overlay.left_anchor_y)
                     {
                         *dirty = true;
                     }
                 } else {
                     if ui
-                        .slider_config("Shared Anchor X", 0.08, 0.92)
-                        .display_format("%.2f")
+                        .slider_config("Shared Anchor X", 0.020, 0.980)
+                        .display_format("%.3f")
                         .build(&mut cfg.overlay.shared_anchor_x)
                     {
                         *dirty = true;
                     }
                     if ui
-                        .slider_config("Shared Anchor Y", 0.12, 0.88)
-                        .display_format("%.2f")
+                        .slider_config("Shared Anchor Y", 0.020, 0.980)
+                        .display_format("%.3f")
                         .build(&mut cfg.overlay.shared_anchor_y)
                     {
                         *dirty = true;
@@ -1007,28 +1015,96 @@ fn draw_trackpad_overlay(
     let inner_r = half * inner_norm;
 
     // Layer 1: Feathered dark outer shadow + deep obsidian trackpad backing.
+    // When a center deadzone hole is active (`inner_r > 0.5`), draw the backing and outer halos
+    // strictly outside `inner_r` so configurable `center_opacity` lets Elden Ring's stock spell
+    // slot shine completely unobstructed through the center deadzone.
     let outer_halo = 10.0 * scale;
     let inner_halo = 5.0 * scale;
-    draw.add_rect(
-        [pad_min[0] - outer_halo, pad_min[1] - outer_halo],
-        [pad_max[0] + outer_halo, pad_max[1] + outer_halo],
-        rgba(0.015, 0.014, 0.012, 0.24 * alpha),
-    )
-    .filled(true)
-    .rounding(corner_px + outer_halo * 0.85)
-    .build();
-    draw.add_rect(
-        [pad_min[0] - inner_halo, pad_min[1] - inner_halo],
-        [pad_max[0] + inner_halo, pad_max[1] + inner_halo],
-        rgba(0.025, 0.023, 0.020, 0.50 * alpha),
-    )
-    .filled(true)
-    .rounding(corner_px + inner_halo * 0.85)
-    .build();
-    draw.add_rect(pad_min, pad_max, rgb_a(COL_OBSIDIAN, 0.85 * alpha))
+    if inner_r > 0.5 {
+        let mut ring_samples = rounded_square_sector_samples(0.0, 360.0, corner_ratio);
+        if ring_samples.len() > 2 {
+            // Drop duplicate 360 deg endpoint (closed ring connects last -> first).
+            ring_samples.pop();
+        }
+        let inner_halo_half = half + inner_halo;
+        let outer_halo_half = half + outer_halo;
+        let inner_halo_ratio =
+            ((corner_px + inner_halo * 0.85) / (2.0 * inner_halo_half)).clamp(0.0, 0.5);
+        let outer_halo_ratio =
+            ((corner_px + outer_halo * 0.85) / (2.0 * outer_halo_half)).clamp(0.0, 0.5);
+
+        let inner_ring: Vec<[f32; 2]> = ring_samples
+            .iter()
+            .map(|&(a, _)| polar_point(center, inner_r, a))
+            .collect();
+        let pad_ring: Vec<[f32; 2]> = ring_samples
+            .iter()
+            .map(|&(_, p)| [center[0] + p[0] * half, center[1] + p[1] * half])
+            .collect();
+        let inner_halo_ring: Vec<[f32; 2]> = ring_samples
+            .iter()
+            .map(|&(a, _)| {
+                let p = rounded_square_boundary_point(a, inner_halo_ratio);
+                [
+                    center[0] + p[0] * inner_halo_half,
+                    center[1] + p[1] * inner_halo_half,
+                ]
+            })
+            .collect();
+        let outer_halo_ring: Vec<[f32; 2]> = ring_samples
+            .iter()
+            .map(|&(a, _)| {
+                let p = rounded_square_boundary_point(a, outer_halo_ratio);
+                [
+                    center[0] + p[0] * outer_halo_half,
+                    center[1] + p[1] * outer_halo_half,
+                ]
+            })
+            .collect();
+
+        draw_annular_strip(
+            draw,
+            &inner_halo_ring,
+            &outer_halo_ring,
+            true,
+            rgba(0.015, 0.014, 0.012, 0.24 * alpha),
+        );
+        draw_annular_strip(
+            draw,
+            &pad_ring,
+            &inner_halo_ring,
+            true,
+            rgba(0.025, 0.023, 0.020, 0.50 * alpha),
+        );
+        draw_annular_strip(
+            draw,
+            &inner_ring,
+            &pad_ring,
+            true,
+            rgb_a(COL_OBSIDIAN, 0.85 * alpha),
+        );
+    } else {
+        draw.add_rect(
+            [pad_min[0] - outer_halo, pad_min[1] - outer_halo],
+            [pad_max[0] + outer_halo, pad_max[1] + outer_halo],
+            rgba(0.015, 0.014, 0.012, 0.24 * alpha),
+        )
         .filled(true)
-        .rounding(corner_px)
+        .rounding(corner_px + outer_halo * 0.85)
         .build();
+        draw.add_rect(
+            [pad_min[0] - inner_halo, pad_min[1] - inner_halo],
+            [pad_max[0] + inner_halo, pad_max[1] + inner_halo],
+            rgba(0.025, 0.023, 0.020, 0.50 * alpha),
+        )
+        .filled(true)
+        .rounding(corner_px + inner_halo * 0.85)
+        .build();
+        draw.add_rect(pad_min, pad_max, rgb_a(COL_OBSIDIAN, 0.85 * alpha))
+            .filled(true)
+            .rounding(corner_px)
+            .build();
+    }
 
     if zones.is_empty() {
         let empty_label = match (side, side == cfg.split_order.primary_pad()) {
@@ -1141,7 +1217,7 @@ fn draw_trackpad_overlay(
                 }
             }
             ZoneGeometry::Wedge { span_deg, .. } => {
-                draw_clipped_wedge(draw, center, half, span_deg, &z.samples, fill_col);
+                draw_clipped_wedge(draw, center, half, inner_r, span_deg, &z.samples, fill_col);
 
                 // Subtle school rim glow around the outer perimeter of each zone.
                 if let Some(school_col) = school_rim_color(z.spell, alpha * 0.42) {
@@ -1226,18 +1302,23 @@ fn draw_trackpad_overlay(
     let pad_casting = snap.active_cast.is_some_and(|(p, _)| p == side);
     let pad_charge_locked = pad_casting && snap.active_cast_charge_locked;
 
-    // Layer 5: Center deadzone medallion (covers wedge apexes cleanly for zero seam artifacts).
+    // Layer 5: Center deadzone medallion (fill and R/L emblem fade with `center_opacity` so
+    // Elden Ring's stock spell slot shows through cleanly at `0.0`, while keeping the gold
+    // deadzone border ring and Stage 2 charge progress arc clearly visible).
     if inner_r > 0.0 {
-        let centered_hover = sample.touched && hovered_zone.is_none();
-        let dead_fill = if centered_hover {
-            rgba(0.13, 0.115, 0.09, 0.94 * alpha)
-        } else {
-            rgb_a(COL_OBSIDIAN, 0.94 * alpha)
-        };
-        draw.add_circle(center, inner_r, dead_fill)
-            .filled(true)
-            .num_segments(40)
-            .build();
+        let center_alpha = alpha * cfg.overlay.center_opacity.clamp(0.0, 1.0);
+        if center_alpha > 0.005 {
+            let centered_hover = sample.touched && hovered_zone.is_none();
+            let dead_fill = if centered_hover {
+                rgba(0.13, 0.115, 0.09, 0.94 * center_alpha)
+            } else {
+                rgb_a(COL_OBSIDIAN, 0.94 * center_alpha)
+            };
+            draw.add_circle(center, inner_r, dead_fill)
+                .filled(true)
+                .num_segments(40)
+                .build();
+        }
         draw.add_circle(center, inner_r, rgb_a(COL_GOLD_MUTED, 0.72 * alpha))
             .thickness((1.3 * scale).max(1.0))
             .num_segments(40)
@@ -1264,21 +1345,28 @@ fn draw_trackpad_overlay(
             );
         }
 
-        if hovered_zone.is_some() {
-            draw_diamond(draw, center, 4.0 * scale, rgb_a(COL_GOLD_BRIGHT, 0.80 * alpha));
-        } else {
-            let emblem = match side {
-                PadSide::Right => "R",
-                PadSide::Left => "L",
-            };
-            draw_centered_text(
-                draw,
-                ui,
-                center,
-                emblem,
-                rgb_a(COL_GOLD_BRIGHT, 0.85 * alpha),
-                alpha,
-            );
+        if center_alpha > 0.005 {
+            if hovered_zone.is_some() {
+                draw_diamond(
+                    draw,
+                    center,
+                    4.0 * scale,
+                    rgb_a(COL_GOLD_BRIGHT, 0.80 * center_alpha),
+                );
+            } else {
+                let emblem = match side {
+                    PadSide::Right => "R",
+                    PadSide::Left => "L",
+                };
+                draw_centered_text(
+                    draw,
+                    ui,
+                    center,
+                    emblem,
+                    rgb_a(COL_GOLD_BRIGHT, 0.85 * center_alpha),
+                    center_alpha,
+                );
+            }
         }
     }
 
@@ -1873,18 +1961,30 @@ fn active_rim_style(
     }
 }
 
-/// Draws a single seamless convex polygon for a rounded-square sector (`span_deg <= 180`),
-/// avoiding the translucent anti-aliasing fringe seams caused by per-segment quad strips.
-/// Any center deadzone circle is drawn cleanly over the apex in Layer 5.
+/// Draws a seamless rounded-square sector (`span_deg <= 180`), keeping the circular center
+/// deadzone (`r < inner_r`) completely untouched when `inner_r > 0.5`.
 fn draw_clipped_wedge(
     draw: &DrawListMut<'_>,
     center: [f32; 2],
     half: f32,
+    inner_r: f32,
     span_deg: f32,
     samples: &[(f32, [f32; 2])],
     color: ImColor32,
 ) {
     if samples.len() < 2 {
+        return;
+    }
+    if inner_r > 0.5 {
+        let inner_pts: Vec<[f32; 2]> = samples
+            .iter()
+            .map(|&(a, _)| polar_point(center, inner_r, a))
+            .collect();
+        let outer_pts: Vec<[f32; 2]> = samples
+            .iter()
+            .map(|&(_, p_norm)| [center[0] + p_norm[0] * half, center[1] + p_norm[1] * half])
+            .collect();
+        draw_annular_strip(draw, &inner_pts, &outer_pts, false, color);
         return;
     }
     let mut pts = Vec::with_capacity(samples.len() + 1);
@@ -1895,6 +1995,74 @@ fn draw_clipped_wedge(
         pts.push([center[0] + p_norm[0] * half, center[1] + p_norm[1] * half]);
     }
     draw.add_polyline(pts, color).filled(true).build();
+}
+
+/// Draws a seamless shared-vertex quad strip connecting paired `inner_pts` and `outer_pts`
+/// directly on ImGui's background draw list. Sharing vertices across adjacent quads avoids
+/// internal anti-aliasing fringe seams even at translucent alpha and leaves the center hole
+/// completely unobstructed.
+fn draw_annular_strip(
+    _draw: &DrawListMut<'_>,
+    inner_pts: &[[f32; 2]],
+    outer_pts: &[[f32; 2]],
+    closed: bool,
+    color: ImColor32,
+) {
+    let n = inner_pts.len().min(outer_pts.len());
+    let col_u32 = color.to_bits();
+    if n < 2 || (col_u32 >> 24) == 0 {
+        return;
+    }
+    let quad_count = if closed { n } else { n - 1 };
+    let vtx_count = n * 2;
+    let idx_count = quad_count * 6;
+    unsafe {
+        let dl = hudhook::imgui::sys::igGetBackgroundDrawList();
+        if dl.is_null() {
+            return;
+        }
+        if ((*dl)._VtxCurrentIdx as usize) + vtx_count > hudhook::imgui::sys::ImDrawIdx::MAX as usize
+        {
+            return;
+        }
+        let mut uv = hudhook::imgui::sys::ImVec2 { x: 0.0, y: 0.0 };
+        hudhook::imgui::sys::igGetFontTexUvWhitePixel(&mut uv);
+        hudhook::imgui::sys::ImDrawList_PrimReserve(dl, idx_count as i32, vtx_count as i32);
+        let base_idx = (*dl)._VtxCurrentIdx;
+        for i in 0..n {
+            hudhook::imgui::sys::ImDrawList_PrimWriteVtx(
+                dl,
+                hudhook::imgui::sys::ImVec2 {
+                    x: inner_pts[i][0],
+                    y: inner_pts[i][1],
+                },
+                uv,
+                col_u32,
+            );
+            hudhook::imgui::sys::ImDrawList_PrimWriteVtx(
+                dl,
+                hudhook::imgui::sys::ImVec2 {
+                    x: outer_pts[i][0],
+                    y: outer_pts[i][1],
+                },
+                uv,
+                col_u32,
+            );
+        }
+        for i in 0..quad_count {
+            let next = (i + 1) % n;
+            let i0 = (base_idx + (i * 2) as u32) as hudhook::imgui::sys::ImDrawIdx;
+            let o0 = (base_idx + (i * 2 + 1) as u32) as hudhook::imgui::sys::ImDrawIdx;
+            let i1 = (base_idx + (next * 2) as u32) as hudhook::imgui::sys::ImDrawIdx;
+            let o1 = (base_idx + (next * 2 + 1) as u32) as hudhook::imgui::sys::ImDrawIdx;
+            hudhook::imgui::sys::ImDrawList_PrimWriteIdx(dl, i0);
+            hudhook::imgui::sys::ImDrawList_PrimWriteIdx(dl, o0);
+            hudhook::imgui::sys::ImDrawList_PrimWriteIdx(dl, o1);
+            hudhook::imgui::sys::ImDrawList_PrimWriteIdx(dl, i0);
+            hudhook::imgui::sys::ImDrawList_PrimWriteIdx(dl, o1);
+            hudhook::imgui::sys::ImDrawList_PrimWriteIdx(dl, i1);
+        }
+    }
 }
 
 fn draw_clipped_rim(

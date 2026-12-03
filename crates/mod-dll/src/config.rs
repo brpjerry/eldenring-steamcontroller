@@ -176,8 +176,11 @@ pub struct OverlayConfig {
     pub pad_corner_ratio: f32,
     /// Overall alpha multiplier (0.2..1.0).
     pub opacity: f32,
+    /// Center deadzone fill and `R`/`L` emblem alpha multiplier (`0.0..=1.0`, default `0.0`
+    /// so Elden Ring's native active spell slot shows cleanly through the deadzone center).
+    pub center_opacity: f32,
     /// Shared normalized screen anchor `(x, y)` in `0.0..1.0` used when `always_show == false`.
-    /// Defaults to the bottom-left HUD area near Elden Ring's native spell slot.
+    /// Defaults to the exact center of Elden Ring's stock bottom-left top spell slot.
     pub shared_anchor_x: f32,
     pub shared_anchor_y: f32,
     /// Normalized screen anchor `(x, y)` in `0.0..1.0` for the Right pad when `always_show == true`.
@@ -201,8 +204,9 @@ impl Default for OverlayConfig {
             wheel_radius_px: 155.0,
             pad_corner_ratio: DEFAULT_TRACKPAD_CORNER_RATIO,
             opacity: 0.92,
-            shared_anchor_x: 0.20,
-            shared_anchor_y: 0.74,
+            center_opacity: 0.0,
+            shared_anchor_x: 0.097,
+            shared_anchor_y: 0.791,
             right_anchor_x: 0.78,
             right_anchor_y: 0.62,
             left_anchor_x: 0.22,
@@ -270,8 +274,12 @@ mod tests {
         assert!(cfg.haptic_hover_ticks);
         assert!((cfg.haptic_strength - DEFAULT_HAPTIC_STRENGTH).abs() < 1e-6);
         assert_eq!(cfg.settings_toggle_vk, 0x21);
+        assert!((cfg.overlay.center_opacity - 0.0).abs() < 1e-6);
+        assert!((cfg.overlay.shared_anchor_x - 0.097).abs() < 1e-6);
+        assert!((cfg.overlay.shared_anchor_y - 0.791).abs() < 1e-6);
 
         cfg.primary_pad_max_spells = 4;
+        cfg.overlay.center_opacity = 0.45;
         cfg.trigger_mode = TriggerMode::HoverOnly;
         cfg.lock_slot1_default_spell = true;
         cfg.catalyst_heavy_casts_slot2 = true;
@@ -301,6 +309,7 @@ mod tests {
         assert!(!parsed.haptics_enabled);
         assert!(!parsed.haptic_hover_ticks);
         assert!((parsed.haptic_strength - 0.45).abs() < 1e-6);
+        assert!((parsed.overlay.center_opacity - 0.45).abs() < 1e-6);
         let parsed_state = parsed.to_state_config();
         assert_eq!(parsed_state.trigger_mode, TriggerMode::HoverOnly);
         assert!(parsed_state.hard_press_charge_enabled);
@@ -318,6 +327,7 @@ mod tests {
         assert_eq!(legacy.primary_pad_max_spells, DEFAULT_PRIMARY_PAD_MAX_SPELLS);
         assert!((legacy.center_deadzone - 0.24).abs() < 1e-6);
         assert_eq!(legacy.trigger_mode, TriggerMode::Click);
+        assert!((legacy.overlay.center_opacity - 0.0).abs() < 1e-6);
 
         // Out-of-range primary_pad_max_spells clamps safely in StateConfig.
         let mut clamped = ModConfig {
