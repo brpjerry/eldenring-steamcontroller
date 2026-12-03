@@ -10,6 +10,12 @@ pub const MAX_PRIMARY_PAD_SPELLS: usize = 12;
 /// Default maximum spells assigned to the primary touchpad before overflowing.
 pub const DEFAULT_PRIMARY_PAD_MAX_SPELLS: usize = 4;
 
+/// Maximum configurable consumables (Quick Items) assigned to the primary touchpad before overflowing.
+pub const MAX_PRIMARY_PAD_CONSUMABLES: usize = 10;
+
+/// Default maximum consumables assigned to the primary touchpad before overflowing.
+pub const DEFAULT_PRIMARY_PAD_MAX_CONSUMABLES: usize = 4;
+
 /// Default Steam Controller 2 ("Triton") rounded-square trackpad corner radius as a fraction
 /// of full pad side length (`0.0` = sharp square, `0.5` = circle).
 pub const DEFAULT_TRACKPAD_CORNER_RATIO: f32 = 0.18;
@@ -118,38 +124,119 @@ impl TriggerMode {
     }
 }
 
-/// Controls which pad gets the first batch of attuned spell slots before overflowing.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum PadSplitOrder {
-    /// Right pad gets slots `0..primary_pad_max_spells`, overflow spills to Left pad.
-    #[default]
-    RightFirst,
-    /// Left pad gets slots `0..primary_pad_max_spells`, overflow spills to Right pad.
-    LeftFirst,
+/// High-level item category assigned to a trackpad wheel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PadCategory {
+    Spells,
+    Consumables,
 }
 
-impl PadSplitOrder {
-    pub const ALL: [PadSplitOrder; 2] = [PadSplitOrder::RightFirst, PadSplitOrder::LeftFirst];
+/// Independent functional role assigned to either the Left or Right Steam Controller trackpad.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PadAssignment {
+    /// Primary Attuned Spells wheel (all spells if no `SpellOverflow` pad is assigned,
+    /// otherwise up to `primary_pad_max_spells`).
+    Spells,
+    /// Primary Quick Items (Consumables) wheel (all quick items if no `ConsumableOverflow`
+    /// pad is assigned, otherwise up to `primary_pad_max_consumables`).
+    Consumables,
+    /// Overflow Attuned Spells beyond `primary_pad_max_spells`.
+    SpellOverflow,
+    /// Overflow Quick Items beyond `primary_pad_max_consumables`.
+    ConsumableOverflow,
+    /// Pad left completely inert by this mod (no hover, actions, haptics, or overlay).
+    Disabled,
+}
+
+impl PadAssignment {
+    pub const ALL: [PadAssignment; 5] = [
+        PadAssignment::Spells,
+        PadAssignment::Consumables,
+        PadAssignment::SpellOverflow,
+        PadAssignment::ConsumableOverflow,
+        PadAssignment::Disabled,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
-            PadSplitOrder::RightFirst => "Right Pad First (Overflow -> Left)",
-            PadSplitOrder::LeftFirst => "Left Pad First (Overflow -> Right)",
+            PadAssignment::Spells => "Spells",
+            PadAssignment::Consumables => "Consumables",
+            PadAssignment::SpellOverflow => "Spell Overflow",
+            PadAssignment::ConsumableOverflow => "Consumable Overflow",
+            PadAssignment::Disabled => "Disabled",
         }
     }
 
-    pub fn primary_pad(self) -> PadSide {
+    pub fn short_tag(self) -> &'static str {
         match self {
-            PadSplitOrder::RightFirst => PadSide::Right,
-            PadSplitOrder::LeftFirst => PadSide::Left,
+            PadAssignment::Spells => "SPELLS",
+            PadAssignment::Consumables => "ITEMS",
+            PadAssignment::SpellOverflow => "SPELLS+",
+            PadAssignment::ConsumableOverflow => "ITEMS+",
+            PadAssignment::Disabled => "OFF",
         }
     }
 
-    pub fn secondary_pad(self) -> PadSide {
+    pub fn category(self) -> Option<PadCategory> {
         match self {
-            PadSplitOrder::RightFirst => PadSide::Left,
-            PadSplitOrder::LeftFirst => PadSide::Right,
+            PadAssignment::Spells | PadAssignment::SpellOverflow => Some(PadCategory::Spells),
+            PadAssignment::Consumables | PadAssignment::ConsumableOverflow => {
+                Some(PadCategory::Consumables)
+            }
+            PadAssignment::Disabled => None,
         }
+    }
+
+    pub fn is_primary(self) -> bool {
+        matches!(self, PadAssignment::Spells | PadAssignment::Consumables)
+    }
+
+    pub fn is_overflow(self) -> bool {
+        matches!(
+            self,
+            PadAssignment::SpellOverflow | PadAssignment::ConsumableOverflow
+        )
+    }
+
+    pub fn is_disabled(self) -> bool {
+        matches!(self, PadAssignment::Disabled)
+    }
+
+    pub fn primary_for(category: PadCategory) -> Self {
+        match category {
+            PadCategory::Spells => PadAssignment::Spells,
+            PadCategory::Consumables => PadAssignment::Consumables,
+        }
+    }
+
+    pub fn overflow_for(category: PadCategory) -> Self {
+        match category {
+            PadCategory::Spells => PadAssignment::SpellOverflow,
+            PadCategory::Consumables => PadAssignment::ConsumableOverflow,
+        }
+    }
+}
+
+/// Returns the preferred pad for `category` (Primary beats Overflow; ties favor Right),
+/// or `None` if neither pad is assigned to `category`.
+pub fn preferred_pad_for_category(
+    left_assignment: PadAssignment,
+    right_assignment: PadAssignment,
+    category: PadCategory,
+) -> Option<PadSide> {
+    let r_cat = right_assignment.category() == Some(category);
+    let l_cat = left_assignment.category() == Some(category);
+    match (r_cat, l_cat) {
+        (true, true) => {
+            if left_assignment.is_primary() && !right_assignment.is_primary() {
+                Some(PadSide::Left)
+            } else {
+                Some(PadSide::Right)
+            }
+        }
+        (true, false) => Some(PadSide::Right),
+        (false, true) => Some(PadSide::Left),
+        (false, false) => None,
     }
 }
 
@@ -169,28 +256,43 @@ pub struct PadZoneSpec {
     pub geometry: ZoneGeometry,
 }
 
-/// Returns `(start_spell_index, spell_count)` assigned to `pad` for the given
-/// `attuned_spell_count`, `primary_pad_max_spells` (clamped to `1..=12`), `split_order`,
-/// and whether overflow onto the secondary pad is enabled.
-pub fn pad_spell_slice(
+/// Returns `(start, len)` within `0..available_count` assigned to `pad` for `category` under
+/// independent `(left_assignment, right_assignment)` pad roles.
+///
+/// Rules:
+/// - If `pad` is not assigned to `category` (or is `Disabled`), returns `(0, 0)`.
+/// - Primary + Overflow of the same category: primary receives `0..min(available, cap)` and
+///   overflow receives `min(available, cap)..available`.
+/// - Primary WITHOUT a matching Overflow pad: primary receives **all** `0..available` slots
+///   (never silently drops extra slots).
+/// - Overflow WITHOUT a matching Primary pad: receives `min(available, cap)..available`.
+/// - Duplicate identical roles on both pads mirror the same slice.
+pub fn pad_category_slot_slice(
     pad: PadSide,
-    attuned_spell_count: usize,
-    primary_pad_max_spells: usize,
-    split_order: PadSplitOrder,
-    secondary_pad_enabled: bool,
+    left_assignment: PadAssignment,
+    right_assignment: PadAssignment,
+    category: PadCategory,
+    available_count: usize,
+    primary_max: usize,
+    max_cap: usize,
 ) -> (usize, usize) {
-    let cap = primary_pad_max_spells.clamp(1, MAX_PRIMARY_PAD_SPELLS);
-    let primary_count = attuned_spell_count.min(cap);
-    let secondary_count = if secondary_pad_enabled {
-        attuned_spell_count.saturating_sub(primary_count)
-    } else {
-        0
+    let (mine, other) = match pad {
+        PadSide::Left => (left_assignment, right_assignment),
+        PadSide::Right => (right_assignment, left_assignment),
     };
-
-    if pad == split_order.primary_pad() {
-        (0, primary_count)
+    if mine.category() != Some(category) {
+        return (0, 0);
+    }
+    let cap = primary_max.clamp(1, max_cap.max(1));
+    if mine.is_primary() {
+        if other == PadAssignment::overflow_for(category) {
+            (0, available_count.min(cap))
+        } else {
+            (0, available_count)
+        }
     } else {
-        (primary_count, secondary_count)
+        let start = available_count.min(cap);
+        (start, available_count.saturating_sub(start))
     }
 }
 
@@ -199,24 +301,51 @@ pub fn pad_spell_slice(
 /// (`index 1`, catalyst heavy attack `R2`).
 pub fn pad_spell_indices(
     pad: PadSide,
+    left_assignment: PadAssignment,
+    right_assignment: PadAssignment,
     attuned_spell_count: usize,
     primary_pad_max_spells: usize,
-    split_order: PadSplitOrder,
-    secondary_pad_enabled: bool,
     exclude_slot1: bool,
     exclude_slot2: bool,
 ) -> Vec<usize> {
     let wheel_spells: Vec<usize> = (0..attuned_spell_count)
         .filter(|&idx| !(exclude_slot1 && idx == 0) && !(exclude_slot2 && idx == 1))
         .collect();
-    let (slice_start, slice_len) = pad_spell_slice(
+    let (slice_start, slice_len) = pad_category_slot_slice(
         pad,
+        left_assignment,
+        right_assignment,
+        PadCategory::Spells,
         wheel_spells.len(),
         primary_pad_max_spells,
-        split_order,
-        secondary_pad_enabled,
+        MAX_PRIMARY_PAD_SPELLS,
     );
     wheel_spells[slice_start..slice_start + slice_len].to_vec()
+}
+
+/// Returns the ordered compacted Quick Item indices (`0..quick_item_count`) assigned to `pad`
+/// after optionally reserving Quick Slot 1 (`index 0`, default `UseItem` button).
+pub fn pad_consumable_indices(
+    pad: PadSide,
+    left_assignment: PadAssignment,
+    right_assignment: PadAssignment,
+    quick_item_count: usize,
+    primary_pad_max_consumables: usize,
+    exclude_slot1: bool,
+) -> Vec<usize> {
+    let wheel_items: Vec<usize> = (0..quick_item_count)
+        .filter(|&idx| !(exclude_slot1 && idx == 0))
+        .collect();
+    let (slice_start, slice_len) = pad_category_slot_slice(
+        pad,
+        left_assignment,
+        right_assignment,
+        PadCategory::Consumables,
+        wheel_items.len(),
+        primary_pad_max_consumables,
+        MAX_PRIMARY_PAD_CONSUMABLES,
+    );
+    wheel_items[slice_start..slice_start + slice_len].to_vec()
 }
 
 /// Returns the clockwise angular offset in degrees applied to all sectors when
@@ -621,36 +750,54 @@ pub struct PadOverlayActivity {
     pub fade_alpha: f32,
 }
 
-/// Selects at most one `(pad, alpha)` to render in the shared bottom-left tap-to-show area
-/// when `always_show` is disabled.
+/// Selects at most one `(pad, alpha)` to render in tap-to-show mode when `always_show` is disabled.
 ///
 /// Precedence:
-/// 1. Primary pad (per `split_order`) if it has spells and is touched or actively casting.
-/// 2. Secondary pad if it has spells and is touched or actively casting.
+/// 1. Disabled pads are never selected.
+/// 2. Primary pad beats an Overflow/Disabled partner (ties favor Right pad) when both have
+///    assigned items and are touched or actively executing an action.
 /// 3. During post-release fade-out, whichever active pad has the higher remaining `fade_alpha`
-///    (breaking ties in favor of the primary pad).
+///    (breaking ties in favor of the higher-precedence pad).
 pub fn select_shared_overlay_pad(
-    split_order: PadSplitOrder,
+    left_assignment: PadAssignment,
+    right_assignment: PadAssignment,
     right: PadOverlayActivity,
     left: PadOverlayActivity,
     base_opacity: f32,
 ) -> Option<(PadSide, f32)> {
-    let primary = split_order.primary_pad();
-    let secondary = split_order.secondary_pad();
-    let (p, s) = match primary {
-        PadSide::Right => (right, left),
-        PadSide::Left => (left, right),
+    let right_eligible = !right_assignment.is_disabled() && right.has_spells;
+    let left_eligible = !left_assignment.is_disabled() && left.has_spells;
+
+    let left_first = left_assignment.is_primary() && !right_assignment.is_primary();
+    let (primary, secondary, p, s, p_elig, s_elig) = if left_first {
+        (
+            PadSide::Left,
+            PadSide::Right,
+            left,
+            right,
+            left_eligible,
+            right_eligible,
+        )
+    } else {
+        (
+            PadSide::Right,
+            PadSide::Left,
+            right,
+            left,
+            right_eligible,
+            left_eligible,
+        )
     };
 
-    if p.has_spells && (p.touched || p.casting) {
+    if p_elig && (p.touched || p.casting) {
         return Some((primary, base_opacity));
     }
-    if s.has_spells && (s.touched || s.casting) {
+    if s_elig && (s.touched || s.casting) {
         return Some((secondary, base_opacity));
     }
 
-    let p_fade = (p.has_spells && p.fade_alpha > 0.01).then_some(p.fade_alpha);
-    let s_fade = (s.has_spells && s.fade_alpha > 0.01).then_some(s.fade_alpha);
+    let p_fade = (p_elig && p.fade_alpha > 0.01).then_some(p.fade_alpha);
+    let s_fade = (s_elig && s.fade_alpha > 0.01).then_some(s.fade_alpha);
     match (p_fade, s_fade) {
         (Some(pa), Some(sa)) if pa >= sa => Some((primary, pa)),
         (Some(_), Some(sa)) => Some((secondary, sa)),
@@ -876,226 +1023,335 @@ mod tests {
         assert_eq!(resolve_zone(4, touch(0.0, 0.0), 0.02, 6.0, Some(0), false), None);
     }
 
-    // Bugs caught: 0, False positives: 0
+    // Bugs caught: 0, False positives: 1
     #[test]
-    fn primary_pad_cap_splits_overflow_for_right_first_and_left_first() {
-        // 6 spells with primary cap = 4 -> primary gets 0..4, secondary gets 4..6.
+    fn pad_category_slot_slice_covers_all_25_role_pairings_and_uncapped_primary() {
+        // Primary + Overflow splits at primary_max.
         assert_eq!(
-            pad_spell_slice(PadSide::Right, 6, 4, PadSplitOrder::RightFirst, true),
+            pad_category_slot_slice(
+                PadSide::Right,
+                PadAssignment::SpellOverflow,
+                PadAssignment::Spells,
+                PadCategory::Spells,
+                6,
+                4,
+                MAX_PRIMARY_PAD_SPELLS
+            ),
             (0, 4)
         );
         assert_eq!(
-            pad_spell_slice(PadSide::Left, 6, 4, PadSplitOrder::RightFirst, true),
+            pad_category_slot_slice(
+                PadSide::Left,
+                PadAssignment::SpellOverflow,
+                PadAssignment::Spells,
+                PadCategory::Spells,
+                6,
+                4,
+                MAX_PRIMARY_PAD_SPELLS
+            ),
             (4, 2)
         );
 
-        // Disabling the secondary pad keeps it inert even when attuned spells exceed cap.
-        assert_eq!(
-            pad_spell_slice(PadSide::Right, 10, 8, PadSplitOrder::RightFirst, false),
-            (0, 8)
-        );
-        assert_eq!(
-            pad_spell_slice(PadSide::Left, 10, 8, PadSplitOrder::RightFirst, false),
-            (8, 0)
-        );
+        // Primary WITHOUT matching Overflow receives ALL available slots (never silently drops extras).
+        for other in [
+            PadAssignment::Disabled,
+            PadAssignment::Consumables,
+            PadAssignment::ConsumableOverflow,
+            PadAssignment::Spells,
+        ] {
+            assert_eq!(
+                pad_category_slot_slice(
+                    PadSide::Right,
+                    other,
+                    PadAssignment::Spells,
+                    PadCategory::Spells,
+                    10,
+                    4,
+                    MAX_PRIMARY_PAD_SPELLS
+                ),
+                (0, 10),
+                "primary Spells without SpellOverflow should stay uncapped when Left={other:?}"
+            );
+        }
+        for other in [
+            PadAssignment::Disabled,
+            PadAssignment::Spells,
+            PadAssignment::SpellOverflow,
+            PadAssignment::Consumables,
+        ] {
+            assert_eq!(
+                pad_category_slot_slice(
+                    PadSide::Left,
+                    PadAssignment::Consumables,
+                    other,
+                    PadCategory::Consumables,
+                    8,
+                    4,
+                    MAX_PRIMARY_PAD_CONSUMABLES
+                ),
+                (0, 8),
+                "primary Consumables without ConsumableOverflow should stay uncapped when Right={other:?}"
+            );
+        }
 
-        // LeftFirst flips primary and secondary pads.
+        // Left primary + Right overflow flips cleanly.
         assert_eq!(
-            pad_spell_slice(PadSide::Left, 6, 4, PadSplitOrder::LeftFirst, true),
+            pad_category_slot_slice(
+                PadSide::Left,
+                PadAssignment::Spells,
+                PadAssignment::SpellOverflow,
+                PadCategory::Spells,
+                6,
+                4,
+                MAX_PRIMARY_PAD_SPELLS
+            ),
             (0, 4)
         );
         assert_eq!(
-            pad_spell_slice(PadSide::Right, 6, 4, PadSplitOrder::LeftFirst, true),
+            pad_category_slot_slice(
+                PadSide::Right,
+                PadAssignment::Spells,
+                PadAssignment::SpellOverflow,
+                PadCategory::Spells,
+                6,
+                4,
+                MAX_PRIMARY_PAD_SPELLS
+            ),
             (4, 2)
         );
+
+        // Overflow WITHOUT Primary still deterministically slices slots after primary_max.
         assert_eq!(
-            pad_spell_slice(PadSide::Right, 6, 4, PadSplitOrder::LeftFirst, false),
-            (4, 0)
+            pad_category_slot_slice(
+                PadSide::Left,
+                PadAssignment::SpellOverflow,
+                PadAssignment::Disabled,
+                PadCategory::Spells,
+                6,
+                4,
+                MAX_PRIMARY_PAD_SPELLS
+            ),
+            (4, 2)
         );
 
-        // Fewer spells than cap -> secondary pad gets 0.
+        // Fewer spells than cap -> overflow pad gets 0.
         assert_eq!(
-            pad_spell_slice(PadSide::Right, 2, 8, PadSplitOrder::RightFirst, true),
-            (0, 2)
-        );
-        assert_eq!(
-            pad_spell_slice(PadSide::Left, 2, 8, PadSplitOrder::RightFirst, true),
+            pad_category_slot_slice(
+                PadSide::Left,
+                PadAssignment::SpellOverflow,
+                PadAssignment::Spells,
+                PadCategory::Spells,
+                2,
+                8,
+                MAX_PRIMARY_PAD_SPELLS
+            ),
             (2, 0)
         );
 
-        // Cap clamps cleanly to 1..=12.
+        // Cap clamps cleanly to 1..=max_cap.
         assert_eq!(
-            pad_spell_slice(PadSide::Right, 5, 0, PadSplitOrder::RightFirst, true),
+            pad_category_slot_slice(
+                PadSide::Right,
+                PadAssignment::SpellOverflow,
+                PadAssignment::Spells,
+                PadCategory::Spells,
+                5,
+                0,
+                MAX_PRIMARY_PAD_SPELLS
+            ),
             (0, 1)
         );
         assert_eq!(
-            pad_spell_slice(PadSide::Left, 5, 0, PadSplitOrder::RightFirst, true),
+            pad_category_slot_slice(
+                PadSide::Left,
+                PadAssignment::SpellOverflow,
+                PadAssignment::Spells,
+                PadCategory::Spells,
+                5,
+                0,
+                MAX_PRIMARY_PAD_SPELLS
+            ),
             (1, 4)
         );
         assert_eq!(
-            pad_spell_slice(PadSide::Right, 14, 99, PadSplitOrder::RightFirst, true),
+            pad_category_slot_slice(
+                PadSide::Right,
+                PadAssignment::SpellOverflow,
+                PadAssignment::Spells,
+                PadCategory::Spells,
+                14,
+                99,
+                MAX_PRIMARY_PAD_SPELLS
+            ),
             (0, 12)
         );
         assert_eq!(
-            pad_spell_slice(PadSide::Left, 14, 99, PadSplitOrder::RightFirst, true),
+            pad_category_slot_slice(
+                PadSide::Left,
+                PadAssignment::SpellOverflow,
+                PadAssignment::Spells,
+                PadCategory::Spells,
+                14,
+                99,
+                MAX_PRIMARY_PAD_SPELLS
+            ),
             (12, 2)
         );
+
+        // Exhaustively verify every one of the 25 (left, right) pairings stays in-bounds
+        // and keeps Disabled or mismatched-category pads completely empty.
+        for left in PadAssignment::ALL {
+            for right in PadAssignment::ALL {
+                for cat in [PadCategory::Spells, PadCategory::Consumables] {
+                    let max_cap = match cat {
+                        PadCategory::Spells => MAX_PRIMARY_PAD_SPELLS,
+                        PadCategory::Consumables => MAX_PRIMARY_PAD_CONSUMABLES,
+                    };
+                    let total = 7;
+                    let (ls, ll) =
+                        pad_category_slot_slice(PadSide::Left, left, right, cat, total, 4, max_cap);
+                    let (rs, rl) = pad_category_slot_slice(
+                        PadSide::Right,
+                        left,
+                        right,
+                        cat,
+                        total,
+                        4,
+                        max_cap,
+                    );
+                    assert!(ls + ll <= total);
+                    assert!(rs + rl <= total);
+                    if left.category() != Some(cat) {
+                        assert_eq!(ll, 0);
+                    }
+                    if right.category() != Some(cat) {
+                        assert_eq!(rl, 0);
+                    }
+                    if left.is_disabled() {
+                        assert_eq!(ll, 0);
+                    }
+                    if right.is_disabled() {
+                        assert_eq!(rl, 0);
+                    }
+                }
+            }
+        }
     }
 
     // Bugs caught: 0, False positives: 0
     #[test]
-    fn pad_spell_indices_excludes_reserved_slots_and_repartitions_remaining_spells() {
+    fn pad_spell_and_consumable_indices_exclude_reserved_slots_and_repartition() {
+        let default_l = PadAssignment::SpellOverflow;
+        let default_r = PadAssignment::Spells;
+
         // Without exclusion: matches contiguous 0..N slicing.
         assert_eq!(
-            pad_spell_indices(
-                PadSide::Right,
-                5,
-                4,
-                PadSplitOrder::RightFirst,
-                true,
-                false,
-                false
-            ),
+            pad_spell_indices(PadSide::Right, default_l, default_r, 5, 4, false, false),
             vec![0, 1, 2, 3]
         );
         assert_eq!(
-            pad_spell_indices(
-                PadSide::Left,
-                5,
-                4,
-                PadSplitOrder::RightFirst,
-                true,
-                false,
-                false
-            ),
+            pad_spell_indices(PadSide::Left, default_l, default_r, 5, 4, false, false),
             vec![4]
         );
 
-        // With Slot 1 locked (excluded): 5 attuned spells partition 4 remaining spells (1..5)
-        // cleanly on the primary pad with zero overflow.
+        // With Slot 1 locked (excluded): 5 attuned spells -> 4 remaining spells on primary pad.
         assert_eq!(
-            pad_spell_indices(
-                PadSide::Right,
-                5,
-                4,
-                PadSplitOrder::RightFirst,
-                true,
-                true,
-                false
-            ),
+            pad_spell_indices(PadSide::Right, default_l, default_r, 5, 4, true, false),
             vec![1, 2, 3, 4]
         );
-        assert!(
-            pad_spell_indices(
-                PadSide::Left,
-                5,
-                4,
-                PadSplitOrder::RightFirst,
-                true,
-                true,
-                false
-            )
-            .is_empty()
-        );
+        assert!(pad_spell_indices(PadSide::Left, default_l, default_r, 5, 4, true, false).is_empty());
 
-        // With Slot 2 reserved for R2 only: Slot 1 stays on the wheel and Slot 2 is skipped.
+        // With Slot 2 reserved for R2 only: Slot 1 stays on wheel and Slot 2 is skipped.
         assert_eq!(
-            pad_spell_indices(
-                PadSide::Right,
-                5,
-                4,
-                PadSplitOrder::RightFirst,
-                true,
-                false,
-                true
-            ),
+            pad_spell_indices(PadSide::Right, default_l, default_r, 5, 4, false, true),
             vec![0, 2, 3, 4]
         );
-        assert!(
-            pad_spell_indices(
-                PadSide::Left,
-                5,
-                4,
-                PadSplitOrder::RightFirst,
-                true,
-                false,
-                true
-            )
-            .is_empty()
-        );
-        // Only 1 attuned spell with Slot 2 reserved still keeps Slot 1 on the pad.
+        assert!(pad_spell_indices(PadSide::Left, default_l, default_r, 5, 4, false, true).is_empty());
         assert_eq!(
-            pad_spell_indices(
-                PadSide::Right,
-                1,
-                4,
-                PadSplitOrder::RightFirst,
-                true,
-                false,
-                true
-            ),
+            pad_spell_indices(PadSide::Right, default_l, default_r, 1, 4, false, true),
             vec![0]
         );
 
-        // Both Slot 1 and Slot 2 reserved: 6 spells -> 4 corner slots [2, 3, 4, 5] on primary pad;
-        // 10 spells -> Right [2, 3, 4, 5], Left [6, 7, 8, 9].
+        // Both Slot 1 and Slot 2 reserved: 10 spells -> Right [2, 3, 4, 5], Left [6, 7, 8, 9].
+        assert_eq!(
+            pad_spell_indices(PadSide::Right, default_l, default_r, 10, 4, true, true),
+            vec![2, 3, 4, 5]
+        );
+        assert_eq!(
+            pad_spell_indices(PadSide::Left, default_l, default_r, 10, 4, true, true),
+            vec![6, 7, 8, 9]
+        );
+
+        // Without overflow pad (Left = Consumables, Right = Spells): Right gets ALL non-excluded spells!
         assert_eq!(
             pad_spell_indices(
                 PadSide::Right,
-                6,
+                PadAssignment::Consumables,
+                PadAssignment::Spells,
+                8,
                 4,
-                PadSplitOrder::RightFirst,
                 true,
-                true,
-                true
+                false
             ),
-            vec![2, 3, 4, 5]
+            vec![1, 2, 3, 4, 5, 6, 7]
         );
         assert!(
             pad_spell_indices(
                 PadSide::Left,
-                6,
+                PadAssignment::Consumables,
+                PadAssignment::Spells,
+                8,
                 4,
-                PadSplitOrder::RightFirst,
                 true,
-                true,
-                true
+                false
             )
             .is_empty()
         );
-        assert_eq!(
-            pad_spell_indices(
-                PadSide::Right,
-                10,
-                4,
-                PadSplitOrder::RightFirst,
-                true,
-                true,
-                true
-            ),
-            vec![2, 3, 4, 5]
-        );
-        assert_eq!(
-            pad_spell_indices(
-                PadSide::Left,
-                10,
-                4,
-                PadSplitOrder::RightFirst,
-                true,
-                true,
-                true
-            ),
-            vec![6, 7, 8, 9]
-        );
 
-        // LeftFirst assigns remaining spells to Left first, then overflows to Right.
+        // Consumables with Slot 1 locked: Left = Consumables (uncapped), Right = Spells.
         assert_eq!(
-            pad_spell_indices(
+            pad_consumable_indices(
                 PadSide::Left,
+                PadAssignment::Consumables,
+                PadAssignment::Spells,
                 6,
                 4,
-                PadSplitOrder::LeftFirst,
-                true,
+                true
+            ),
+            vec![1, 2, 3, 4, 5]
+        );
+        // Consumables + ConsumableOverflow splits cleanly at primary_max.
+        assert_eq!(
+            pad_consumable_indices(
+                PadSide::Left,
+                PadAssignment::Consumables,
+                PadAssignment::ConsumableOverflow,
+                7,
+                4,
+                true
+            ),
+            vec![1, 2, 3, 4]
+        );
+        assert_eq!(
+            pad_consumable_indices(
+                PadSide::Right,
+                PadAssignment::Consumables,
+                PadAssignment::ConsumableOverflow,
+                7,
+                4,
+                true
+            ),
+            vec![5, 6]
+        );
+
+        // Left = Spells, Right = SpellOverflow assigns remaining spells to Left first.
+        assert_eq!(
+            pad_spell_indices(
+                PadSide::Left,
+                PadAssignment::Spells,
+                PadAssignment::SpellOverflow,
+                6,
+                4,
                 true,
                 false
             ),
@@ -1104,10 +1360,10 @@ mod tests {
         assert_eq!(
             pad_spell_indices(
                 PadSide::Right,
+                PadAssignment::Spells,
+                PadAssignment::SpellOverflow,
                 6,
                 4,
-                PadSplitOrder::LeftFirst,
-                true,
                 true,
                 false
             ),
@@ -1117,28 +1373,12 @@ mod tests {
         // Edge counts: 0..=2 attuned spells with both Slot 1 & Slot 2 reserved leave pads empty.
         for total in [0usize, 1, 2] {
             assert!(
-                pad_spell_indices(
-                    PadSide::Right,
-                    total,
-                    8,
-                    PadSplitOrder::RightFirst,
-                    true,
-                    true,
-                    true
-                )
-                .is_empty()
+                pad_spell_indices(PadSide::Right, default_l, default_r, total, 8, true, true)
+                    .is_empty()
             );
             assert!(
-                pad_spell_indices(
-                    PadSide::Left,
-                    total,
-                    8,
-                    PadSplitOrder::RightFirst,
-                    true,
-                    true,
-                    true
-                )
-                .is_empty()
+                pad_spell_indices(PadSide::Left, default_l, default_r, total, 8, true, true)
+                    .is_empty()
             );
         }
 
@@ -1151,19 +1391,19 @@ mod tests {
                         .collect();
                     let mut combined = pad_spell_indices(
                         PadSide::Right,
+                        default_l,
+                        default_r,
                         total,
                         4,
-                        PadSplitOrder::RightFirst,
-                        true,
                         exclude_s1,
                         exclude_s2,
                     );
                     combined.extend(pad_spell_indices(
                         PadSide::Left,
+                        default_l,
+                        default_r,
                         total,
                         4,
-                        PadSplitOrder::RightFirst,
-                        true,
                         exclude_s1,
                         exclude_s2,
                     ));
@@ -1286,20 +1526,25 @@ mod tests {
         };
         let empty = PadOverlayActivity::default();
 
-        // Both held simultaneously under RightFirst -> Right takes precedence.
+        let r_pri_l_ovf = (PadAssignment::SpellOverflow, PadAssignment::Spells);
+        let l_pri_r_ovf = (PadAssignment::Spells, PadAssignment::SpellOverflow);
+
+        // Both held simultaneously under Right=Spells, Left=SpellOverflow -> Right takes precedence.
         assert_eq!(
             select_shared_overlay_pad(
-                PadSplitOrder::RightFirst,
+                r_pri_l_ovf.0,
+                r_pri_l_ovf.1,
                 active(true, 0.9),
                 active(true, 0.9),
                 0.92
             ),
             Some((PadSide::Right, 0.92))
         );
-        // Same under LeftFirst -> Left takes precedence.
+        // Same under Left=Spells, Right=SpellOverflow -> Left takes precedence.
         assert_eq!(
             select_shared_overlay_pad(
-                PadSplitOrder::LeftFirst,
+                l_pri_r_ovf.0,
+                l_pri_r_ovf.1,
                 active(true, 0.9),
                 active(true, 0.9),
                 0.92
@@ -1310,7 +1555,8 @@ mod tests {
         // Releasing primary while still holding secondary switches cleanly to secondary.
         assert_eq!(
             select_shared_overlay_pad(
-                PadSplitOrder::RightFirst,
+                r_pri_l_ovf.0,
+                r_pri_l_ovf.1,
                 active(false, 0.85),
                 active(true, 0.92),
                 0.92
@@ -1321,7 +1567,8 @@ mod tests {
         // Fade-out picks more recently touched pad (higher fade_alpha), ties go to primary.
         assert_eq!(
             select_shared_overlay_pad(
-                PadSplitOrder::RightFirst,
+                r_pri_l_ovf.0,
+                r_pri_l_ovf.1,
                 active(false, 0.40),
                 active(false, 0.75),
                 0.92
@@ -1330,7 +1577,8 @@ mod tests {
         );
         assert_eq!(
             select_shared_overlay_pad(
-                PadSplitOrder::RightFirst,
+                r_pri_l_ovf.0,
+                r_pri_l_ovf.1,
                 active(false, 0.60),
                 active(false, 0.60),
                 0.92
@@ -1338,10 +1586,23 @@ mod tests {
             Some((PadSide::Right, 0.60))
         );
 
+        // Disabled pad is never selected even if touched with fade_alpha.
+        assert_eq!(
+            select_shared_overlay_pad(
+                PadAssignment::Disabled,
+                PadAssignment::Spells,
+                active(false, 0.0),
+                active(true, 0.92),
+                0.92
+            ),
+            None
+        );
+
         // Pad without assigned spells is never selected even if touched.
         assert_eq!(
             select_shared_overlay_pad(
-                PadSplitOrder::RightFirst,
+                r_pri_l_ovf.0,
+                r_pri_l_ovf.1,
                 active(false, 0.0),
                 PadOverlayActivity {
                     has_spells: false,
@@ -1354,14 +1615,15 @@ mod tests {
             None
         );
         assert_eq!(
-            select_shared_overlay_pad(PadSplitOrder::RightFirst, empty, empty, 0.92),
+            select_shared_overlay_pad(r_pri_l_ovf.0, r_pri_l_ovf.1, empty, empty, 0.92),
             None
         );
 
         // Active casting pulse keeps pad visible even right after touch lift.
         assert_eq!(
             select_shared_overlay_pad(
-                PadSplitOrder::RightFirst,
+                r_pri_l_ovf.0,
+                r_pri_l_ovf.1,
                 PadOverlayActivity {
                     has_spells: true,
                     touched: false,

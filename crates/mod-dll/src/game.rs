@@ -16,9 +16,9 @@ use eldenring::cs::{
 use eldenring::fd4::{FD4PadManager, FD4TaskData, InputType};
 use er_sc_core::{
     CastAction, CastButton, CastStateMachine, CatalystCapabilities, FrameHapticInput,
-    HeavySlot2Controller, HeavySlot2Input, PadSide, Slot1LockController, Slot1LockInput,
-    TouchpadState, WeaponStance, active_cast_buttons, compact_attuned_spells, resolve_cast_button,
-    resolve_heavy_slot2_cast_button, select_frame_haptic,
+    HeavySlot2Controller, HeavySlot2Input, PadCategory, PadSide, Slot1LockController,
+    Slot1LockInput, TouchpadState, WeaponStance, active_cast_buttons, compact_attuned_spells,
+    resolve_cast_button, resolve_heavy_slot2_cast_button, select_frame_haptic,
 };
 use fromsoftware_shared::{FromStatic, SharedTaskImpExt};
 use tracing::{debug, info};
@@ -471,12 +471,13 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         }
     }
 
+    let spells_assigned = cfg.has_category(PadCategory::Spells);
     let slot2_raw_slot = attuned_spells
         .get(1)
         .map(|s| s.raw_slot_index as i32)
         .unwrap_or(-1);
     let heavy_action = local.heavy_slot2.step(HeavySlot2Input {
-        enabled: cfg.catalyst_heavy_casts_slot2,
+        enabled: cfg.catalyst_heavy_casts_slot2 && spells_assigned,
         allow_update: allow_polling && !settings_open,
         attuned_spell_count: attuned_spells.len(),
         eligible: heavy_slot2_button.is_some(),
@@ -484,7 +485,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         physical_cast_held,
         touchpad_cast_active: cast_injected,
         external_slot_override: local.sm.hover_select_spell().is_some(),
-        lock_slot1_enabled: cfg.lock_slot1_default_spell,
+        lock_slot1_enabled: cfg.lock_slot1_default_spell && spells_assigned,
         current_raw_slot: equip_magic.selected_slot,
         slot2_raw_slot,
         min_pulse_frames: cfg.min_cast_pulse_frames,
@@ -541,7 +542,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
     }
 
     if let Some(compact_idx) = local.slot1_lock.step(Slot1LockInput {
-        lock_enabled: cfg.lock_slot1_default_spell,
+        lock_enabled: cfg.lock_slot1_default_spell && spells_assigned,
         trigger_mode: cfg.trigger_mode,
         attuned_spell_count: attuned_spells.len(),
         allow_update: allow_polling && !settings_open,
@@ -570,7 +571,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         intent: sm_intent,
         cast_succeeded: sm_cast_succeeded,
         cast_blocked: sm_cast_blocked,
-        primary_pad: Some(cfg.split_order.primary_pad()),
+        primary_pad: cfg.primary_spell_pad(),
         left_zone_crossed: local.sm.left.zone_crossed,
         right_zone_crossed: local.sm.right.zone_crossed,
         haptics_enabled: cfg.haptics_enabled,
