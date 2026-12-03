@@ -1064,14 +1064,14 @@ fn draw_trackpad_overlay(
 
         draw_annular_strip(
             draw,
-            &inner_halo_ring,
+            &inner_ring,
             &outer_halo_ring,
             true,
             rgba(0.015, 0.014, 0.012, 0.24 * alpha),
         );
         draw_annular_strip(
             draw,
-            &pad_ring,
+            &inner_ring,
             &inner_halo_ring,
             true,
             rgba(0.025, 0.023, 0.020, 0.50 * alpha),
@@ -1176,7 +1176,7 @@ fn draw_trackpad_overlay(
         })
         .collect();
 
-    // Layer 2: Seamless single-polygon wedge fills + restrained school/hover/active rims.
+    // Layer 2: Seamless wedge fills + restrained school/hover/active rims.
     for z in &prepared {
         let fill_col = slice_fill_color(z.spell, z.is_hovered, z.is_casting, pulse, alpha);
         match z.spec.geometry {
@@ -1520,7 +1520,7 @@ fn draw_trackpad_overlay(
         [0.0, 0.0]
     };
 
-    let disp_w = ui.io().display_size[0];
+    let [disp_w, disp_h] = ui.io().display_size;
     let banner_w = (title_w.max(sub_w) + 64.0 * scale).max(half * 1.9);
     let banner_h = if title_line.is_some() {
         title_h + sub_h + 16.0 * scale
@@ -1533,7 +1533,13 @@ fn draw_trackpad_overlay(
     } else {
         center[0]
     };
-    let banner_center = [banner_x, pad_max[1] + 12.0 * scale + banner_h * 0.5];
+    let raw_banner_y = pad_max[1] + 12.0 * scale + banner_h * 0.5;
+    let banner_y = if disp_h > banner_h + 12.0 * scale {
+        raw_banner_y.min(disp_h - banner_h * 0.5 - 6.0 * scale)
+    } else {
+        raw_banner_y
+    };
+    let banner_center = [banner_x, banner_y];
     draw_elden_ring_ribbon(draw, banner_center, banner_w, banner_h, scale, alpha);
 
     if let Some(ref title) = title_line {
@@ -2000,7 +2006,8 @@ fn draw_clipped_wedge(
 /// Draws a seamless shared-vertex quad strip connecting paired `inner_pts` and `outer_pts`
 /// directly on ImGui's background draw list. Sharing vertices across adjacent quads avoids
 /// internal anti-aliasing fringe seams even at translucent alpha and leaves the center hole
-/// completely unobstructed.
+/// completely unobstructed. `_draw` only proves the caller holds the background draw list;
+/// `imgui` does not expose its raw pointer.
 fn draw_annular_strip(
     _draw: &DrawListMut<'_>,
     inner_pts: &[[f32; 2]],

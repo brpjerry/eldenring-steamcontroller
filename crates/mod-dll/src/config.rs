@@ -180,7 +180,7 @@ pub struct OverlayConfig {
     /// so Elden Ring's native active spell slot shows cleanly through the deadzone center).
     pub center_opacity: f32,
     /// Shared normalized screen anchor `(x, y)` in `0.0..1.0` used when `always_show == false`.
-    /// Defaults to the exact center of Elden Ring's stock bottom-left top spell slot.
+    /// Defaults to the center of Elden Ring's stock 16:9 bottom-left top spell slot.
     pub shared_anchor_x: f32,
     pub shared_anchor_y: f32,
     /// Normalized screen anchor `(x, y)` in `0.0..1.0` for the Right pad when `always_show == true`.
