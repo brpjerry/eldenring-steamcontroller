@@ -1737,12 +1737,13 @@ fn draw_spell_content(
         }
 
         if has_caption {
-            // Nestle the compact slot/FP pill along the lower rim of the icon so North icons
-            // never encroach on the transparent center deadzone or collide with neighbors.
+            // Align the compact slot/FP pill flush with the icon's bottom edge so North icons
+            // never hang into the transparent center deadzone or collide with the bottom banner.
             draw_spell_sub_caption(
                 draw,
                 ui,
-                [icon_center[0], img_max[1] - 2.0 * scale],
+                [icon_center[0], img_max[1]],
+                true,
                 spell,
                 cfg,
                 scale,
@@ -1819,6 +1820,7 @@ fn draw_spell_label(
             draw,
             ui,
             [anchor[0], anchor[1] + 10.0 * scale],
+            false,
             spell,
             cfg,
             scale,
@@ -1827,10 +1829,12 @@ fn draw_spell_label(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_spell_sub_caption(
     draw: &DrawListMut<'_>,
     ui: &Ui,
     pos: [f32; 2],
+    align_bottom: bool,
     spell: &AttunedSpellInfo,
     cfg: &ModConfig,
     scale: f32,
@@ -1853,9 +1857,14 @@ fn draw_spell_sub_caption(
     let [tw, th] = ui.calc_text_size(&sub);
     let pad_x = 5.0 * scale;
     let pad_y = 1.5 * scale;
+    let center = if align_bottom {
+        [pos[0], pos[1] - th * 0.5 - pad_y]
+    } else {
+        pos
+    };
     draw.add_rect(
-        [pos[0] - tw * 0.5 - pad_x, pos[1] - th * 0.5 - pad_y],
-        [pos[0] + tw * 0.5 + pad_x, pos[1] + th * 0.5 + pad_y],
+        [center[0] - tw * 0.5 - pad_x, center[1] - th * 0.5 - pad_y],
+        [center[0] + tw * 0.5 + pad_x, center[1] + th * 0.5 + pad_y],
         rgb_a(COL_OBSIDIAN, 0.62 * alpha),
     )
     .filled(true)
@@ -1871,7 +1880,7 @@ fn draw_spell_sub_caption(
             SpellSchool::Other => rgb_a(COL_IVORY, 0.82 * alpha),
         }
     };
-    draw_centered_text(draw, ui, pos, &sub, sub_col, alpha);
+    draw_centered_text(draw, ui, center, &sub, sub_col, alpha);
 }
 
 fn slice_fill_color(

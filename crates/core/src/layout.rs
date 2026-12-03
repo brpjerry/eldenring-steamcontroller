@@ -465,78 +465,6 @@ pub fn rounded_square_sector_samples(
         .collect()
 }
 
-/// Computes the visual label/icon anchor `[x, y]` in normalized `[-1, 1] x [-1, 1]` trackpad
-/// coordinates from pre-sampled wedge boundary points, keeping labels clear of the inner deadzone.
-pub fn wedge_anchor_from_samples(
-    center_deg: f32,
-    samples: &[(f32, [f32; 2])],
-    center_deadzone: f32,
-    corner_ratio: f32,
-) -> [f32; 2] {
-    let deadzone = center_deadzone.clamp(0.0, 0.75);
-    let mut net_area = 0.0_f32;
-    let mut sum_x = 0.0_f32;
-    let mut sum_y = 0.0_f32;
-    for w in samples.windows(2) {
-        let (a0, o0) = w[0];
-        let (a1, o1) = w[1];
-        let area_out = 0.5 * (o0[0] * o1[1] - o0[1] * o1[0]).abs();
-        net_area += area_out;
-        sum_x += area_out * (o0[0] + o1[0]) / 3.0;
-        sum_y += area_out * (o0[1] + o1[1]) / 3.0;
-
-        if deadzone > 0.0 {
-            let r0 = a0.to_radians();
-            let r1 = a1.to_radians();
-            let i0 = [r0.sin() * deadzone, -r0.cos() * deadzone];
-            let i1 = [r1.sin() * deadzone, -r1.cos() * deadzone];
-            let area_in = 0.5 * (i0[0] * i1[1] - i0[1] * i1[0]).abs();
-            net_area -= area_in;
-            sum_x -= area_in * (i0[0] + i1[0]) / 3.0;
-            sum_y -= area_in * (i0[1] + i1[1]) / 3.0;
-        }
-    }
-
-    let center_rad = center_deg.to_radians();
-    let outer_center = ray_rounded_square_distance(center_deg, corner_ratio);
-    let min_r = deadzone + (outer_center - deadzone) * 0.50;
-
-    if net_area <= 1e-5 {
-        return [center_rad.sin() * min_r, -center_rad.cos() * min_r];
-    }
-
-    let cx = sum_x / net_area;
-    let cy = sum_y / net_area;
-    let r = (cx * cx + cy * cy).sqrt();
-    if r < min_r {
-        [center_rad.sin() * min_r, -center_rad.cos() * min_r]
-    } else {
-        [cx, cy]
-    }
-}
-
-/// Computes the visual label/icon anchor `[x, y]` in normalized `[-1, 1] x [-1, 1]` trackpad
-/// coordinates for `geometry`, using the area-weighted centroid of the clipped rounded-square
-/// sector while keeping labels clear of the inner deadzone and outer border.
-pub fn zone_anchor_normalized(
-    geometry: ZoneGeometry,
-    center_deadzone: f32,
-    corner_ratio: f32,
-) -> [f32; 2] {
-    match geometry {
-        ZoneGeometry::FullPad => [0.0, 0.0],
-        ZoneGeometry::Wedge {
-            center_deg,
-            span_deg,
-        } => {
-            let start_deg = center_deg - span_deg * 0.5;
-            let end_deg = center_deg + span_deg * 0.5;
-            let samples = rounded_square_sector_samples(start_deg, end_deg, corner_ratio);
-            wedge_anchor_from_samples(center_deg, &samples, center_deadzone, corner_ratio)
-        }
-    }
-}
-
 /// Minimum Euclidean distance from the origin `(0, 0)` to an axis-aligned square of half-side
 /// `half_side` centered at `(cx, cy)`.
 fn min_dist_origin_to_square(cx: f32, cy: f32, half_side: f32) -> f32 {
@@ -548,11 +476,11 @@ fn min_dist_origin_to_square(cx: f32, cy: f32, half_side: f32) -> f32 {
 /// Computes generous, legible spell icon centers and sizes for a pad overlay.
 ///
 /// Icons are allowed to overflow the outer bounds of the rounded-square trackpad graphic so they
-/// remain crisp and readable on compact overlays, while strictly obeying two geometric invariants:
-/// 1. Every icon's bounding square clears the center deadzone (`inner_r`) so Elden Ring's stock
-///    spell slot remains unobstructed when centered behind the deadzone.
-/// 2. No two spell icons can ever overlap each other, even at peak hover/cast pulse scale
-///    ([`MAX_ICON_HOVER_BOOST`]).
+/// remain crisp and readable on compact overlays, while strictly obeying two geometric invariants
+/// even at peak hover/cast pulse scale ([`MAX_ICON_HOVER_BOOST`]):
+/// 1. Every icon's peak-boosted bounding square clears the center deadzone (`inner_r`) so Elden
+///    Ring's stock spell slot remains unobstructed when centered behind the deadzone.
+/// 2. No two spell icons can ever overlap each other.
 pub fn compute_icon_layout(
     zones: &[PadZoneSpec],
     half: f32,
@@ -578,7 +506,7 @@ pub fn compute_icon_layout(
     }
 
     let desired_ratio = match n {
-        2 => 0.78,
+        2 => 0.66,
         3 => 0.74,
         4 => 0.70,
         5 => 0.62,
@@ -604,7 +532,7 @@ pub fn compute_icon_layout(
     let clamped_inner_r = inner_r.max(0.0);
 
     let place_for_side = |side: f32| -> Vec<[f32; 2]> {
-        let hs = side * 0.5;
+        let peak_hs = side * MAX_ICON_HOVER_BOOST * 0.5;
         zones
             .iter()
             .map(|spec| match spec.geometry {
@@ -617,16 +545,17 @@ pub fn compute_icon_layout(
                     let mut r = if clamped_inner_r > 0.0 {
                         clamped_inner_r + (outer_r - clamped_inner_r).max(0.0) * 0.58
                     } else {
-                        outer_r * 0.55
+                        outer_r * 0.67
                     };
                     if clamped_inner_r > 0.0 {
                         let target_clear = clamped_inner_r + dz_margin;
-                        if min_dist_origin_to_square(ux * r, uy * r, hs) < target_clear {
+                        if min_dist_origin_to_square(ux * r, uy * r, peak_hs) < target_clear {
                             let mut lo = r;
-                            let mut hi = target_clear + hs * std::f32::consts::SQRT_2 + 1.0;
+                            let mut hi = target_clear + peak_hs * std::f32::consts::SQRT_2 + 1.0;
                             for _ in 0..16 {
                                 let mid = 0.5 * (lo + hi);
-                                if min_dist_origin_to_square(ux * mid, uy * mid, hs) < target_clear
+                                if min_dist_origin_to_square(ux * mid, uy * mid, peak_hs)
+                                    < target_clear
                                 {
                                     lo = mid;
                                 } else {
@@ -636,7 +565,6 @@ pub fn compute_icon_layout(
                             r = hi;
                         }
                     }
-                    r = r.min(outer_r + hs * 0.55);
                     [ux * r, uy * r]
                 }
             })
@@ -1349,42 +1277,6 @@ mod tests {
 
     // Bugs caught: 0, False positives: 0
     #[test]
-    fn zone_anchors_stay_strictly_inside_their_own_hit_tested_zone() {
-        let ratio = DEFAULT_TRACKPAD_CORNER_RATIO;
-        for rotate in [false, true] {
-            for deadzone in [0.24_f32, DEFAULT_CENTER_DEADZONE, 0.50, 0.65] {
-                for n in 1..=12 {
-                    let zones = dynamic_zones(n, rotate);
-                    for spec in &zones {
-                        let anchor = zone_anchor_normalized(spec.geometry, deadzone, ratio);
-                        let resolved =
-                            resolve_zone(n, touch(anchor[0], anchor[1]), deadzone, 0.0, None, rotate);
-                        assert_eq!(
-                            resolved,
-                            Some(spec.zone_index),
-                            "rotate={rotate} deadzone={deadzone} n={n} zone={} anchor={anchor:?} resolved to {resolved:?}",
-                            spec.zone_index
-                        );
-                        // Anchor must also lie strictly inside the rounded square boundary.
-                        let clamped = clamp_to_rounded_square(anchor[0], anchor[1], ratio);
-                        assert!((clamped[0] - anchor[0]).abs() < 1e-4);
-                        assert!((clamped[1] - anchor[1]).abs() < 1e-4);
-                    }
-                }
-            }
-            // Extreme deadzone on n = 2 still keeps both anchors outside the deadzone.
-            for spec in dynamic_zones(2, rotate) {
-                let anchor = zone_anchor_normalized(spec.geometry, 0.70, ratio);
-                assert_eq!(
-                    resolve_zone(2, touch(anchor[0], anchor[1]), 0.70, 0.0, None, rotate),
-                    Some(spec.zone_index)
-                );
-            }
-        }
-    }
-
-    // Bugs caught: 0, False positives: 0
-    #[test]
     fn shared_overlay_prefers_primary_on_simultaneous_hold_and_handles_fade_ties() {
         let active = |touched: bool, fade_alpha: f32| PadOverlayActivity {
             has_spells: true,
@@ -1502,7 +1394,7 @@ mod tests {
 
     // Bugs caught: 0, False positives: 0
     #[test]
-    fn icon_layout_never_overlaps_across_sizes_rotations_and_zone_counts() {
+    fn icon_layout_never_overlaps_and_clears_deadzone_across_all_configs() {
         for &scale in &[1.0_f32, 2.0] {
             for &wheel_r in &[70.0_f32, 95.0, 110.0, 130.0, 155.0, 220.0] {
                 let half = wheel_r * scale;
@@ -1512,10 +1404,11 @@ mod tests {
                         for rotate in [false, true] {
                             for n in 1..=MAX_PRIMARY_PAD_SPELLS {
                                 let zones = dynamic_zones(n, rotate);
+                                let effective_inner_r = if n >= 2 { inner_r } else { 0.0 };
                                 let layout = compute_icon_layout(
                                     &zones,
                                     half,
-                                    if n >= 2 { inner_r } else { 0.0 },
+                                    effective_inner_r,
                                     corner_ratio,
                                     scale,
                                 );
@@ -1523,10 +1416,36 @@ mod tests {
                                 assert!(layout.base_side > 0.0);
                                 assert!(layout.max_boosted_side >= layout.base_side - 1e-4);
 
-                                for i in 0..n {
+                                let peak_half = layout.max_boosted_side * 0.5;
+                                for (i, offset) in layout.offsets.iter().enumerate() {
+                                    if effective_inner_r > 0.0 {
+                                        let clear =
+                                            min_dist_origin_to_square(offset[0], offset[1], peak_half);
+                                        assert!(
+                                            clear > effective_inner_r,
+                                            "peak icon intrudes deadzone for n={n} rot={rotate} r={wheel_r} dz={dz} cr={corner_ratio} scale={scale}: clear={clear} <= inner_r={effective_inner_r}"
+                                        );
+                                    }
+                                    if n >= 2 {
+                                        let norm_x = offset[0] / half;
+                                        let norm_y = offset[1] / half;
+                                        let resolved = resolve_zone(
+                                            n,
+                                            touch(norm_x, norm_y),
+                                            dz,
+                                            0.0,
+                                            None,
+                                            rotate,
+                                        );
+                                        assert_eq!(
+                                            resolved,
+                                            Some(i),
+                                            "icon center must resolve to its own zone (n={n} rot={rotate} dz={dz} i={i})"
+                                        );
+                                    }
                                     for j in (i + 1)..n {
-                                        let dx = (layout.offsets[i][0] - layout.offsets[j][0]).abs();
-                                        let dy = (layout.offsets[i][1] - layout.offsets[j][1]).abs();
+                                        let dx = (offset[0] - layout.offsets[j][0]).abs();
+                                        let dy = (offset[1] - layout.offsets[j][1]).abs();
                                         let cheb = dx.max(dy);
                                         assert!(
                                             cheb > layout.max_boosted_side,
@@ -1563,13 +1482,23 @@ mod tests {
                 "compact 4-zone icons should stay large & legible (got {}, rotate={rotate})",
                 layout.base_side
             );
+            let peak_half = layout.max_boosted_side * 0.5;
             for offset in &layout.offsets {
-                let clear = min_dist_origin_to_square(offset[0], offset[1], layout.base_side * 0.5);
+                let clear = min_dist_origin_to_square(offset[0], offset[1], peak_half);
                 assert!(
                     clear > inner_r,
-                    "icon must stay clear of transparent center deadzone (clear={clear} <= inner_r={inner_r}, rotate={rotate})"
+                    "peak-boosted icon must stay clear of transparent center deadzone (clear={clear} <= inner_r={inner_r}, rotate={rotate})"
                 );
             }
         }
+        // Zero deadzone keeps four-zone icons generous too (~64 px at r=110).
+        let zero_dz = compute_icon_layout(
+            &dynamic_zones(4, false),
+            half,
+            0.0,
+            DEFAULT_TRACKPAD_CORNER_RATIO,
+            scale,
+        );
+        assert!(zero_dz.base_side >= 62.0, "zero-dz 4-zone icon was {}", zero_dz.base_side);
     }
 }

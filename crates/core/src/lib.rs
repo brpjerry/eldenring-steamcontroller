@@ -15,8 +15,7 @@ pub use layout::{
     ZoneGeometry, clamp_to_rounded_square, compact_attuned_spells, compute_icon_layout,
     dynamic_zones, ease_out_fade_alpha, pad_spell_indices, pad_spell_slice,
     ray_rounded_square_distance, resolve_zone, rounded_square_boundary_point,
-    rounded_square_sector_samples, select_shared_overlay_pad, wedge_anchor_from_samples,
-    zone_anchor_normalized, zone_rotation_offset_deg,
+    rounded_square_sector_samples, select_shared_overlay_pad, zone_rotation_offset_deg,
 };
 pub use state::{
     CastAction, CastIntent, CastStateMachine, DEFAULT_CHARGE_PRESSURE_THRESHOLD,
