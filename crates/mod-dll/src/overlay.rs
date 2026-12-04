@@ -242,7 +242,6 @@ impl ImguiRenderLoop for SpellWheelOverlay {
                     .iter()
                     .filter_map(|s| s.icon_id)
                     .chain(hud.equipped_consumables.iter().filter_map(|i| i.icon_id))
-                    .chain(hud.recent_weapons.iter().filter_map(|w| w.icon_id))
                     .collect()
             })
             .unwrap_or_default();
@@ -1200,13 +1199,13 @@ impl SpellWheelOverlay {
                                 if ui.small_button(format!("Equip RH##wep_r_{}", wep.compact_index))
                                     && let Ok(mut m) = self.shared.manual_test_hardswap.lock()
                                 {
-                                    *m = Some((wep.compact_index, true));
+                                    *m = Some((wep.gaitem_handle, true));
                                 }
                                 ui.same_line();
                                 if ui.small_button(format!("Equip LH##wep_l_{}", wep.compact_index))
                                     && let Ok(mut m) = self.shared.manual_test_hardswap.lock()
                                 {
-                                    *m = Some((wep.compact_index, false));
+                                    *m = Some((wep.gaitem_handle, false));
                                 }
                             }
                         }

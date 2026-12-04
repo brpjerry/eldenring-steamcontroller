@@ -19,7 +19,8 @@ pub const ICON_MAX_DIM: u32 = 128;
 pub const MAX_GPU_UPLOADS_PER_FRAME: usize = 2;
 
 /// Cap on unique icons cached in CPU/GPU memory per session (comfortably covers attuned spells,
-/// equipped Quick Items, recent-acquisition Hardswaps weapons, and frequent Site of Grace swaps).
+/// equipped Quick Items including flask fill-state variants, recent-acquisition Hardswaps
+/// weapons, and frequent Site of Grace swaps).
 pub const MAX_CACHED_ICONS: usize = 160;
 
 /// Decoded spell icon ready for DX12 texture upload.

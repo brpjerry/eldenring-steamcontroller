@@ -37,7 +37,7 @@ mod entrypoint {
     use crate::config::ModConfig;
     use crate::game::register_game_task;
     use crate::hid::spawn_hid_reader;
-    use crate::items::spawn_goods_name_loader;
+    use crate::items::spawn_fmg_name_loader;
     use crate::overlay::SpellWheelOverlay;
     use crate::state::SharedState;
 
@@ -114,7 +114,7 @@ mod entrypoint {
             let settings_toggle_vk = config.settings_toggle_vk;
             let shared = SharedState::new(config_path, config);
             // Begin loading native GoodsName & WeaponName FMG tables asynchronously on startup.
-            spawn_goods_name_loader(shared.clone());
+            spawn_fmg_name_loader(shared.clone());
 
             // Wait for Elden Ring's core engine singletons and task scheduler.
             let cs_task = match wait_for_cs_task(Duration::from_secs(60)) {

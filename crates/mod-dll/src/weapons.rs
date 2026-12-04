@@ -71,7 +71,7 @@ pub fn weapon_affinity_prefix(param_id: u32) -> Option<&'static str> {
 /// 3. Fallback `"Weapon #<unupgraded>"`.
 ///
 /// Upgrade suffix ` +{level}` is appended when `upgrade_level > 0` unless an exact `param_id`
-/// override was provided.
+/// entry was matched in `[custom_weapon_names]` or the loaded native `WeaponName` FMG.
 pub fn lookup_weapon_name(
     param_id: u32,
     fmg_names: &BTreeMap<i32, String>,
@@ -131,15 +131,44 @@ pub fn lookup_weapon_name(
     format_with_upgrade(&format!("Weapon #{unupgraded}"), upgrade)
 }
 
+/// Expected MSVC x64 function prologue prefix at `EquipGameData::EquipGear` (`0x140249160`:
+/// `rex push rbx; push rbp; push rsi; push rdi`).
+pub const EQUIP_GEAR_PROLOGUE_PREFIX: [u8; 5] = [0x40, 0x53, 0x55, 0x56, 0x57];
+
+/// Explicit error categories returned by [`find_equip_gear_offset`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EquipGearScanError {
+    SectionTooSmall,
+    NotFound,
+    Ambiguous,
+    InvalidPrologue,
+}
+
+impl std::fmt::Display for EquipGearScanError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SectionTooSmall => {
+                write!(f, "executable section too small for EquipGear AOB scan")
+            }
+            Self::NotFound => write!(f, "EquipGear AOB pattern not found"),
+            Self::Ambiguous => write!(f, "EquipGear AOB pattern matched multiple locations"),
+            Self::InvalidPrologue => {
+                write!(f, "EquipGear AOB match is not at a valid 16-byte-aligned prologue")
+            }
+        }
+    }
+}
+
 /// Scans an executable `.text` byte slice for Elden Ring's unique `EquipGameData::EquipGear`
 /// AOB pattern (`?? 8b f1 ?? 8b d8 ?? 63 ea ?? 8b f9`, prologue at `match - 0x17`).
 ///
-/// Requires a strictly unique match (exactly 1 hit) and valid back-offset so an unexpected
-/// patch layout disables hardswaps gracefully instead of jumping to the wrong address.
-pub fn find_equip_gear_offset(text: &[u8]) -> Result<usize, String> {
+/// Requires a strictly unique match (exactly 1 hit) whose computed entry point is 16-byte
+/// aligned and begins with [`EQUIP_GEAR_PROLOGUE_PREFIX`] so an unexpected patch layout
+/// disables hardswaps gracefully instead of jumping into the middle of an instruction.
+pub fn find_equip_gear_offset(text: &[u8]) -> Result<usize, EquipGearScanError> {
     const PAT_LEN: usize = 12;
     if text.len() < EQUIP_GEAR_AOB_BACK_OFFSET + PAT_LEN {
-        return Err("executable section too small for EquipGear AOB scan".to_string());
+        return Err(EquipGearScanError::SectionTooSmall);
     }
 
     let mut found: Option<usize> = None;
@@ -155,16 +184,23 @@ pub fn find_equip_gear_offset(text: &[u8]) -> Result<usize, String> {
             && text[i + 11] == 0xF9
         {
             if found.is_some() {
-                return Err("EquipGear AOB pattern matched multiple locations".to_string());
+                return Err(EquipGearScanError::Ambiguous);
             }
             found = Some(i);
         }
     }
 
-    let match_pos = found.ok_or_else(|| "EquipGear AOB pattern not found".to_string())?;
-    match_pos
+    let match_pos = found.ok_or(EquipGearScanError::NotFound)?;
+    let func_off = match_pos
         .checked_sub(EQUIP_GEAR_AOB_BACK_OFFSET)
-        .ok_or_else(|| "EquipGear AOB match too close to section start".to_string())
+        .ok_or(EquipGearScanError::InvalidPrologue)?;
+    if !func_off.is_multiple_of(16)
+        || text.get(func_off..func_off + EQUIP_GEAR_PROLOGUE_PREFIX.len())
+            != Some(EQUIP_GEAR_PROLOGUE_PREFIX.as_slice())
+    {
+        return Err(EquipGearScanError::InvalidPrologue);
+    }
+    Ok(func_off)
 }
 
 #[cfg(windows)]
@@ -179,7 +215,17 @@ pub mod runtime {
     use tracing::{debug, info, warn};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 
-    use super::find_equip_gear_offset;
+    use super::{EquipGearScanError, find_equip_gear_offset};
+
+    /// All six hand armament slots (`LH1, RH1, LH2, RH2, LH3, RH3`) in `ChrAsm`.
+    pub const ARMAMENT_SLOTS: [ChrAsmSlot; 6] = [
+        ChrAsmSlot::WeaponLeft1,
+        ChrAsmSlot::WeaponRight1,
+        ChrAsmSlot::WeaponLeft2,
+        ChrAsmSlot::WeaponRight2,
+        ChrAsmSlot::WeaponLeft3,
+        ChrAsmSlot::WeaponRight3,
+    ];
 
     /// Native `eldenring.exe` signature for `EquipGameData::EquipGear` (verified via disassembly
     /// at RVA `0x249160` on App Ver 1.17.2):
@@ -264,8 +310,10 @@ pub mod runtime {
                     );
                     resolved_va = Some(va);
                 }
-                Err(msg) if msg.contains("multiple") => return Err(msg),
-                Err(_) => {}
+                Err(err @ (EquipGearScanError::Ambiguous | EquipGearScanError::InvalidPrologue)) => {
+                    return Err(err.to_string());
+                }
+                Err(EquipGearScanError::NotFound | EquipGearScanError::SectionTooSmall) => {}
             }
         }
 
@@ -359,14 +407,6 @@ pub mod runtime {
         }
 
         // Check if this exact weapon instance is already equipped in another armament slot (0..=5).
-        const ARMAMENT_SLOTS: [ChrAsmSlot; 6] = [
-            ChrAsmSlot::WeaponLeft1,
-            ChrAsmSlot::WeaponRight1,
-            ChrAsmSlot::WeaponLeft2,
-            ChrAsmSlot::WeaponRight2,
-            ChrAsmSlot::WeaponLeft3,
-            ChrAsmSlot::WeaponRight3,
-        ];
         let existing_other_slot = ARMAMENT_SLOTS.into_iter().find(|&s| {
             s != target_slot && equip_data.chr_asm.gaitem_handles[s] == target_handle
         });
@@ -488,6 +528,8 @@ mod tests {
         let sample: [u8; 12] = [
             0x41, 0x8B, 0xF1, 0x49, 0x8B, 0xD8, 0x48, 0x63, 0xEA, 0x48, 0x8B, 0xF9,
         ];
+        text[func_start..func_start + EQUIP_GEAR_PROLOGUE_PREFIX.len()]
+            .copy_from_slice(&EQUIP_GEAR_PROLOGUE_PREFIX);
         text[pat_off..pat_off + 12].copy_from_slice(&sample);
 
         assert_eq!(find_equip_gear_offset(&text), Ok(func_start));
@@ -495,14 +537,43 @@ mod tests {
         // Duplicate match must fail cleanly instead of guessing.
         let mut dup = text.clone();
         dup.extend_from_slice(&text);
-        assert!(find_equip_gear_offset(&dup).is_err());
+        assert_eq!(
+            find_equip_gear_offset(&dup),
+            Err(EquipGearScanError::Ambiguous)
+        );
 
-        // Missing pattern returns Err cleanly.
-        assert!(find_equip_gear_offset(&[0x90u8; 0x80]).is_err());
+        // Missing pattern returns NotFound cleanly.
+        assert_eq!(
+            find_equip_gear_offset(&[0x90u8; 0x80]),
+            Err(EquipGearScanError::NotFound)
+        );
 
-        // Match earlier than EQUIP_GEAR_AOB_BACK_OFFSET returns Err cleanly.
+        // Match earlier than EQUIP_GEAR_AOB_BACK_OFFSET returns InvalidPrologue cleanly.
         let mut too_early = vec![0x90u8; 0x40];
         too_early[4..16].copy_from_slice(&sample);
-        assert!(find_equip_gear_offset(&too_early).is_err());
+        assert_eq!(
+            find_equip_gear_offset(&too_early),
+            Err(EquipGearScanError::InvalidPrologue)
+        );
+
+        // Missing or changed prologue bytes (even at a 16-byte-aligned offset) are rejected.
+        let mut bad_prologue = text.clone();
+        bad_prologue[func_start] = 0xCC;
+        assert_eq!(
+            find_equip_gear_offset(&bad_prologue),
+            Err(EquipGearScanError::InvalidPrologue)
+        );
+
+        // Unaligned prologue offset (shifted by +2 bytes) is rejected.
+        let mut unaligned = vec![0x90u8; 0x80];
+        let shifted_start = 0x22usize;
+        unaligned[shifted_start..shifted_start + EQUIP_GEAR_PROLOGUE_PREFIX.len()]
+            .copy_from_slice(&EQUIP_GEAR_PROLOGUE_PREFIX);
+        let shifted_pat = shifted_start + EQUIP_GEAR_AOB_BACK_OFFSET;
+        unaligned[shifted_pat..shifted_pat + 12].copy_from_slice(&sample);
+        assert_eq!(
+            find_equip_gear_offset(&unaligned),
+            Err(EquipGearScanError::InvalidPrologue)
+        );
     }
 }

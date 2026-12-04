@@ -31,7 +31,7 @@ use crate::items::{EquippedConsumableInfo, classify_goods_state, lookup_item_nam
 use crate::spells::{AttunedSpellInfo, SpellSchool, lookup_spell_name};
 use crate::state::{DiagnosticsInfo, SharedState};
 use crate::weapons::runtime::{
-    EquipGearFn, HardswapOutcome, execute_hardswap, resolve_equip_gear_fn,
+    ARMAMENT_SLOTS, EquipGearFn, HardswapOutcome, execute_hardswap, resolve_equip_gear_fn,
 };
 use crate::weapons::{
     HardswapWeaponInfo, UNARMED_WEAPON_PARAM_ID, lookup_weapon_name, weapon_upgrade_level,
@@ -291,30 +291,43 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         (items, goods_names.len())
     };
 
+    let pending_manual_hs = shared
+        .manual_test_hardswap
+        .lock()
+        .ok()
+        .and_then(|mut m| m.take());
+
     let (mut recent_weapons, weapon_names_loaded) = {
         let weapon_guard = shared.weapon_names.try_read().ok();
         let empty_names = BTreeMap::new();
         let weapon_names = weapon_guard.as_deref().unwrap_or(&empty_names);
-        let weapons = extract_recent_weapons(
-            &player_data.equipment,
-            solo_param,
-            right_slot,
-            left_slot,
-            weapon_names,
-            &cfg.custom_weapon_names,
-        );
+        let weapons = if settings_open || pending_manual_hs.is_some() {
+            extract_recent_weapons(
+                &player_data.equipment,
+                solo_param,
+                right_slot,
+                left_slot,
+                weapon_names,
+                &cfg.custom_weapon_names,
+            )
+        } else {
+            Vec::new()
+        };
         (weapons, weapon_names.len())
     };
 
-    if let Ok(mut manual_hs) = shared.manual_test_hardswap.lock()
-        && let Some((compact_idx, is_right_hand)) = manual_hs.take()
-    {
+    if let Some((target_handle, is_right_hand)) = pending_manual_hs {
         let pad_polling = unsafe { FD4PadManager::instance() }
             .ok()
             .filter(|pm| !pm.is_back_ground_window)
             .and_then(|pm| pm.get_in_game_pad())
             .is_some_and(|pad| pad.allow_polling);
-        if pad_polling && let Some(wep) = recent_weapons.get(compact_idx).cloned() {
+        if pad_polling
+            && let Some(wep) = recent_weapons
+                .iter()
+                .find(|w| w.gaitem_handle == target_handle)
+                .cloned()
+        {
             let target_slot = if is_right_hand { right_slot } else { left_slot };
             let hand_label = if is_right_hand { "RH" } else { "LH" };
             match execute_hardswap(
@@ -364,6 +377,9 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
                     local.last_cast_summary = format!("Hardswap stale slot: {}", wep.name);
                 }
             }
+        } else {
+            local.last_cast_summary =
+                "Hardswap ignored (input blocked or weapon unavailable)".to_string();
         }
     }
 
@@ -1021,14 +1037,6 @@ fn extract_recent_weapons(
     }
 
     let selected = select_recent_weapons(&candidates, MAX_HARDSWAP_WEAPONS);
-    const ARMAMENT_SLOTS: [ChrAsmSlot; 6] = [
-        ChrAsmSlot::WeaponLeft1,
-        ChrAsmSlot::WeaponRight1,
-        ChrAsmSlot::WeaponLeft2,
-        ChrAsmSlot::WeaponRight2,
-        ChrAsmSlot::WeaponLeft3,
-        ChrAsmSlot::WeaponRight3,
-    ];
     let active_rh_handle = equipment.chr_asm.gaitem_handles[active_right_slot].0;
     let active_lh_handle = equipment.chr_asm.gaitem_handles[active_left_slot].0;
 

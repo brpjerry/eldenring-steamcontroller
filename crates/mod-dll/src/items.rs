@@ -162,7 +162,7 @@ pub mod runtime {
     /// Spawns a one-shot background worker thread to load native localized `GoodsName` and
     /// `WeaponName` FMG strings in a single pass over loose/me3 `msg/` overrides or
     /// `Data0.bhd`/`Data0.bdt` without ever blocking `GameFlowStep` or DX12 `Present`.
-    pub fn spawn_goods_name_loader(shared: Arc<SharedState>) {
+    pub fn spawn_fmg_name_loader(shared: Arc<SharedState>) {
         let spawn = std::thread::Builder::new()
             .name("er-sc-fmg".to_string())
             .spawn(move || {
@@ -214,18 +214,22 @@ pub mod runtime {
             if let Ok(raw) = fs::read(&path) {
                 match decompress_dcx_payload(&raw, oodle.as_ref()) {
                     Ok(bnd) => {
-                        let g = merge_fmg_from_bnd4(&bnd, "goodsname", &mut loose_goods)
-                            .unwrap_or(0);
-                        let w = merge_fmg_from_bnd4(&bnd, "weaponname", &mut loose_weapons)
-                            .unwrap_or(0);
-                        if g > 0 || w > 0 {
-                            loaded_loose[idx] = true;
-                            debug!(
-                                file = filename,
-                                goods = g,
-                                weapons = w,
-                                "Loaded loose FMG entries"
-                            );
+                        let g = merge_fmg_from_bnd4(&bnd, "goodsname", &mut loose_goods);
+                        let w = merge_fmg_from_bnd4(&bnd, "weaponname", &mut loose_weapons);
+                        match (g, w) {
+                            (Ok(g), Ok(w)) if g > 0 || w > 0 => {
+                                loaded_loose[idx] = true;
+                                debug!(
+                                    file = filename,
+                                    goods = g,
+                                    weapons = w,
+                                    "Loaded loose FMG entries"
+                                );
+                            }
+                            (Ok(_), Ok(_)) => {}
+                            (Err(e), _) | (_, Err(e)) => {
+                                warn!(path = %path.display(), "Failed parsing loose msgbnd: {e}");
+                            }
                         }
                     }
                     Err(e) => warn!(path = %path.display(), "Failed parsing loose msgbnd: {e}"),
@@ -322,7 +326,7 @@ pub mod runtime {
 }
 
 #[cfg(windows)]
-pub use runtime::spawn_goods_name_loader;
+pub use runtime::spawn_fmg_name_loader;
 
 #[cfg(test)]
 mod tests {
@@ -497,6 +501,12 @@ mod tests {
             Some("Flask of Cerulean Tears")
         );
         assert_eq!(merged.get(&2000).map(String::as_str), Some("Hefty Fire Pot"));
+
+        let mut weapons = BTreeMap::new();
+        let w_count = merge_fmg_from_bnd4(&bnd4, "weaponname", &mut weapons)
+            .expect("BND4 WeaponName FMG merge should succeed");
+        assert_eq!(w_count, 1);
+        assert_eq!(weapons.get(&1000).map(String::as_str), Some("Wrong Table"));
     }
 
     // Bugs caught: 0, False positives: 0

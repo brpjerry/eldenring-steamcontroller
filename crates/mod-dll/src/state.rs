@@ -174,8 +174,8 @@ pub struct SharedState {
     pub manual_test_cast: Mutex<Option<usize>>,
     /// Optional manual test Quick Item use triggered from the Page Up diagnostics panel (`compacted_item_idx`).
     pub manual_test_item: Mutex<Option<usize>>,
-    /// Optional manual test Hardswap triggered from Diagnostics (`(compact_weapon_idx, is_right_hand)`).
-    pub manual_test_hardswap: Mutex<Option<(usize, bool)>>,
+    /// Optional manual test Hardswap triggered from Diagnostics (`(gaitem_handle, is_right_hand)`).
+    pub manual_test_hardswap: Mutex<Option<(u32, bool)>>,
     /// One-shot flag set from Page Up settings to clear peak pressure calibration readouts.
     pub reset_peak_pressure: AtomicBool,
     haptic_tx: SyncSender<HapticMessage>,
