@@ -7,12 +7,15 @@
 //!   least-recently-requested eviction, bounds per-frame GPU texture uploads, negatively caches
 //!   missing icons, and re-uploads cached RGBA buffers when `hudhook` recreates the DX12
 //!   `TextureHeap` (swapchain resize / HDR toggle / device reset).
+//! - [`decode_dds_rgba`] / [`decode_png_rgba`] turn a `DDS` (BC1-BC7/RGBA) texture or a `PNG`
+//!   override into a [`DecodedIcon`], downscaled to icon display resolution.
 //! - On Windows, [`IconTextureManager`] spawns a single background worker thread that lazily
 //!   resolves Elden Ring's `00_solo` icon archive (checking loose overrides first, then loose
 //!   `menu/low/00_solo.tpfbhd`, then `Data0.bhd` / `Data0.bdt`) so `GameFlowStep` and DX12
 //!   `Present` never block on disk I/O or DDS decompression.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::Cursor;
 
 /// Target maximum pixel dimension for uploaded overlay spell icons (`128x128` RGBA8 = 64 KiB).
 pub const ICON_MAX_DIM: u32 = 128;
@@ -27,19 +30,20 @@ pub const MAX_GPU_UPLOADS_PER_FRAME: usize = 2;
 /// also bounds the textures created per `TextureHeap`.
 pub const MAX_CACHED_ICONS: usize = 160;
 
-/// Decoded icon ready for DX12 texture upload.
-#[derive(Debug, Clone)]
+const MAX_TEXTURE_DIM: u32 = 4096;
+
+/// Decoded tightly packed `RGBA8` (`width * height * 4`) icon image ready for DX12 texture upload.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodedIcon {
-    pub icon_id: u16,
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
 }
 
-/// Result sent from the background icon loader thread back to the render thread.
+/// Result sent from the background icon loader thread back to the render thread, by icon id.
 #[derive(Debug, Clone)]
 pub enum IconLoadOutcome {
-    Loaded(DecodedIcon),
+    Loaded(u16, DecodedIcon),
     Missing(u16),
 }
 
@@ -160,8 +164,7 @@ impl<T> IconCache<T> {
     /// in the current request set are queued for upload; others wait for a new request.
     pub fn ingest_outcome(&mut self, outcome: IconLoadOutcome) {
         match outcome {
-            IconLoadOutcome::Loaded(icon) => {
-                let id = icon.icon_id;
+            IconLoadOutcome::Loaded(id, icon) => {
                 self.missing.remove(&id);
                 let already_queued = self.pending_upload.contains(&id);
                 self.decoded.insert(id, icon);
@@ -183,7 +186,7 @@ impl<T> IconCache<T> {
     /// and its `replace_texture` lacks a DX12 resource barrier, so we use `load_texture` once).
     pub fn upload_pending<F, E>(&mut self, max_uploads: usize, mut upload: F) -> usize
     where
-        F: FnMut(&DecodedIcon) -> Result<T, E>,
+        F: FnMut(u16, &DecodedIcon) -> Result<T, E>,
     {
         let mut uploaded = 0usize;
         while uploaded < max_uploads {
@@ -196,7 +199,7 @@ impl<T> IconCache<T> {
             let Some(icon) = self.decoded.get(&id) else {
                 continue;
             };
-            match upload(icon) {
+            match upload(id, icon) {
                 Ok(handle) => {
                     self.gpu.insert(id, handle);
                     uploaded += 1;
@@ -235,13 +238,164 @@ impl<T> IconCache<T> {
     }
 }
 
+/// Decodes a DDS texture (`BC1`–`BC7`, `RGBA8`, `BGRA8`, etc.) to `RGBA8` and downscales to `max_dim`.
+pub fn decode_dds_rgba(dds_bytes: &[u8], max_dim: u32) -> Result<DecodedIcon, String> {
+    let mut decoder = dds::Decoder::new(Cursor::new(dds_bytes))
+        .map_err(|e| format!("DDS header parse failed: {e}"))?;
+    let size = decoder.main_size();
+    if size.width == 0
+        || size.height == 0
+        || size.width > MAX_TEXTURE_DIM
+        || size.height > MAX_TEXTURE_DIM
+    {
+        return Err(format!(
+            "DDS dimensions {}x{} out of bounds",
+            size.width, size.height
+        ));
+    }
+    let byte_len = (size.width as usize)
+        .checked_mul(size.height as usize)
+        .and_then(|p| p.checked_mul(4))
+        .ok_or_else(|| "DDS pixel buffer overflow".to_string())?;
+    let mut rgba = vec![0u8; byte_len];
+    let view = dds::ImageViewMut::new(&mut rgba, size, dds::ColorFormat::RGBA_U8)
+        .ok_or_else(|| "failed creating DDS image view".to_string())?;
+    decoder
+        .read_surface(view)
+        .map_err(|e| format!("DDS surface decode failed: {e}"))?;
+    Ok(downscale_rgba(rgba, size.width, size.height, max_dim))
+}
+
+/// Decodes a PNG override image into `RGBA8` and downscales to `max_dim`.
+pub fn decode_png_rgba(png_bytes: &[u8], max_dim: u32) -> Result<DecodedIcon, String> {
+    let mut decoder = png::Decoder::new(Cursor::new(png_bytes));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder
+        .read_info()
+        .map_err(|e| format!("PNG header decode failed: {e}"))?;
+    let info = reader.info();
+    if info.width == 0
+        || info.height == 0
+        || info.width > MAX_TEXTURE_DIM
+        || info.height > MAX_TEXTURE_DIM
+    {
+        return Err(format!(
+            "PNG dimensions {}x{} out of bounds",
+            info.width, info.height
+        ));
+    }
+    let mut raw = vec![0u8; reader.output_buffer_size()];
+    let out_info = reader
+        .next_frame(&mut raw)
+        .map_err(|e| format!("PNG frame decode failed: {e}"))?;
+    let pixels = &raw[..out_info.buffer_size()];
+
+    let rgba = match out_info.color_type {
+        png::ColorType::Rgba => pixels.to_vec(),
+        png::ColorType::Rgb => {
+            let mut out = Vec::with_capacity((out_info.width * out_info.height * 4) as usize);
+            for rgb in pixels.as_chunks::<3>().0 {
+                out.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+            }
+            out
+        }
+        png::ColorType::GrayscaleAlpha => {
+            let mut out = Vec::with_capacity((out_info.width * out_info.height * 4) as usize);
+            for ga in pixels.as_chunks::<2>().0 {
+                out.extend_from_slice(&[ga[0], ga[0], ga[0], ga[1]]);
+            }
+            out
+        }
+        png::ColorType::Grayscale => {
+            let mut out = Vec::with_capacity((out_info.width * out_info.height * 4) as usize);
+            for &g in pixels {
+                out.extend_from_slice(&[g, g, g, 255]);
+            }
+            out
+        }
+        other => return Err(format!("unsupported PNG color type {other:?}")),
+    };
+
+    Ok(downscale_rgba(rgba, out_info.width, out_info.height, max_dim))
+}
+
+/// Downscales an RGBA8 image so its longer side is `max_dim` (smaller images are returned as
+/// is) with an unweighted box filter: each output pixel is the plain mean of every source pixel
+/// its footprint touches, without weighting edge pixels by coverage. Color is averaged weighted
+/// by alpha (premultiplied space) to prevent dark edge fringes.
+pub fn downscale_rgba(src: Vec<u8>, src_w: u32, src_h: u32, max_dim: u32) -> DecodedIcon {
+    if max_dim == 0 || (src_w <= max_dim && src_h <= max_dim) {
+        return DecodedIcon {
+            width: src_w,
+            height: src_h,
+            rgba: src,
+        };
+    }
+
+    let (dst_w, dst_h) = if src_w >= src_h {
+        let h = ((src_h as u64 * max_dim as u64) / src_w as u64).max(1) as u32;
+        (max_dim, h)
+    } else {
+        let w = ((src_w as u64 * max_dim as u64) / src_h as u64).max(1) as u32;
+        (w, max_dim)
+    };
+
+    let mut dst = vec![0u8; (dst_w * dst_h * 4) as usize];
+    for dy in 0..dst_h {
+        let y0 = (dy as u64 * src_h as u64 / dst_h as u64) as u32;
+        let y1 = (((dy + 1) as u64 * src_h as u64).div_ceil(dst_h as u64) as u32)
+            .min(src_h)
+            .max(y0 + 1);
+        for dx in 0..dst_w {
+            let x0 = (dx as u64 * src_w as u64 / dst_w as u64) as u32;
+            let x1 = (((dx + 1) as u64 * src_w as u64).div_ceil(dst_w as u64) as u32)
+                .min(src_w)
+                .max(x0 + 1);
+
+            let mut sum_r: u64 = 0;
+            let mut sum_g: u64 = 0;
+            let mut sum_b: u64 = 0;
+            let mut sum_a: u64 = 0;
+            let mut count: u64 = 0;
+
+            for sy in y0..y1 {
+                let row = (sy * src_w) as usize;
+                for sx in x0..x1 {
+                    let i = (row + sx as usize) * 4;
+                    let a = src[i + 3] as u64;
+                    sum_r += src[i] as u64 * a;
+                    sum_g += src[i + 1] as u64 * a;
+                    sum_b += src[i + 2] as u64 * a;
+                    sum_a += a;
+                    count += 1;
+                }
+            }
+
+            let out_i = ((dy * dst_w + dx) * 4) as usize;
+            let avg_a = ((sum_a + count / 2) / count).min(255) as u8;
+            if let Some(r) = (sum_r + sum_a / 2).checked_div(sum_a) {
+                dst[out_i] = r.min(255) as u8;
+                dst[out_i + 1] = ((sum_g + sum_a / 2) / sum_a).min(255) as u8;
+                dst[out_i + 2] = ((sum_b + sum_a / 2) / sum_a).min(255) as u8;
+                dst[out_i + 3] = avg_a;
+            } else {
+                dst[out_i..out_i + 4].copy_from_slice(&[0, 0, 0, 0]);
+            }
+        }
+    }
+
+    DecodedIcon {
+        width: dst_w,
+        height: dst_h,
+        rgba: dst,
+    }
+}
+
 #[cfg(windows)]
 mod runtime {
     use std::collections::HashMap;
-    use std::ffi::{OsString, c_void};
     use std::fs::{self, File};
     use std::io::{Read, Seek, SeekFrom};
-    use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::path::{Path, PathBuf};
     use std::sync::Mutex;
     use std::sync::mpsc::{self, Receiver, Sender};
@@ -249,21 +403,15 @@ mod runtime {
     use hudhook::RenderContext;
     use hudhook::imgui::TextureId;
     use tracing::{debug, info, warn};
-    use windows::Win32::System::LibraryLoader::{
-        GetModuleFileNameW, GetModuleHandleA, GetProcAddress, LoadLibraryW,
-    };
-    use windows::core::{PCSTR, PCWSTR, s};
 
     use crate::bhd::{
-        Bhd5Archive, DcxPayload, MAX_DCX_UNCOMPRESSED_BYTES, SoloEntry, decode_dds_rgba,
-        decode_png_rgba,
-        decrypt_bhd5, decompress_dcx_deflate, extract_rsa_keys_from_reader, extract_tpf_dds,
-        parse_bhf4_knowledge_index, parse_dcx,
+        MAX_DCX_UNCOMPRESSED_BYTES, SoloEntry, extract_tpf_dds, parse_bhf4_knowledge_index,
     };
+    use crate::game_files::GameFiles;
 
     use super::{
         DecodedIcon, ICON_MAX_DIM, IconCache, IconCacheStats, IconLoadOutcome, MAX_CACHED_ICONS,
-        MAX_GPU_UPLOADS_PER_FRAME,
+        MAX_GPU_UPLOADS_PER_FRAME, decode_dds_rgba, decode_png_rgba,
     };
 
     /// Windows DX12 icon texture manager owned by [`crate::overlay::SpellWheelOverlay`].
@@ -321,12 +469,12 @@ mod runtime {
                     self.cache.ingest_outcome(outcome);
                 }
             }
-            self.cache.upload_pending(MAX_GPU_UPLOADS_PER_FRAME, |icon| {
+            self.cache.upload_pending(MAX_GPU_UPLOADS_PER_FRAME, |icon_id, icon| {
                 render_context
                     .load_texture(&icon.rgba, icon.width, icon.height)
                     .map_err(|e| {
                         warn!(
-                            icon_id = icon.icon_id,
+                            icon_id,
                             width = icon.width,
                             height = icon.height,
                             "DX12 load_texture failed: {e:?}"
@@ -344,125 +492,19 @@ mod runtime {
         }
     }
 
-    type OodleDecompressFn = unsafe extern "C" fn(
-        comp_buf: *const c_void,
-        comp_buf_size: isize,
-        raw_buf: *mut c_void,
-        raw_len: isize,
-        fuzz_safe: i32,
-        check_crc: i32,
-        verbosity: i32,
-        dec_buf_base: *mut c_void,
-        dec_buf_size: isize,
-        cb: *mut c_void,
-        cb_user: *mut c_void,
-        tlm_decoder: *mut c_void,
-        scratch_size: isize,
-        thread_phase: i32,
-    ) -> isize;
-
-    pub(crate) struct OodleDecompressor {
-        func: OodleDecompressFn,
-    }
-
-    impl OodleDecompressor {
-        pub(crate) fn load(game_dir: Option<&Path>) -> Option<Self> {
-            let loaded_names = [
-                s!("oo2core_6_win64.dll"),
-                s!("oo2core_8_win64.dll"),
-                s!("oo2core_9_win64.dll"),
-            ];
-            for name in loaded_names {
-                if let Ok(module) = unsafe { GetModuleHandleA(name) }
-                    && let Some(sym) =
-                        unsafe { GetProcAddress(module, PCSTR(c"OodleLZ_Decompress".as_ptr().cast())) }
-                {
-                    let func: OodleDecompressFn = unsafe { std::mem::transmute(sym) };
-                    return Some(Self { func });
-                }
-            }
-
-            if let Some(dir) = game_dir {
-                for filename in [
-                    "oo2core_6_win64.dll",
-                    "oo2core_8_win64.dll",
-                    "oo2core_9_win64.dll",
-                ] {
-                    let path = dir.join(filename);
-                    if !path.is_file() {
-                        continue;
-                    }
-                    let wide: Vec<u16> = path
-                        .as_os_str()
-                        .encode_wide()
-                        .chain(std::iter::once(0))
-                        .collect();
-                    if let Ok(module) = unsafe { LoadLibraryW(PCWSTR(wide.as_ptr())) }
-                        && let Some(sym) = unsafe {
-                            GetProcAddress(module, PCSTR(c"OodleLZ_Decompress".as_ptr().cast()))
-                        }
-                    {
-                        let func: OodleDecompressFn = unsafe { std::mem::transmute(sym) };
-                        return Some(Self { func });
-                    }
-                }
-            }
-
-            None
-        }
-
-        pub(crate) fn decompress(
-            &self,
-            compressed: &[u8],
-            uncompressed_size: usize,
-        ) -> Result<Vec<u8>, String> {
-            let mut out = vec![0u8; uncompressed_size];
-            let written = unsafe {
-                (self.func)(
-                    compressed.as_ptr().cast(),
-                    compressed.len() as isize,
-                    out.as_mut_ptr().cast(),
-                    uncompressed_size as isize,
-                    1, // OodleLZ_FuzzSafe_Yes
-                    0, // OodleLZ_CheckCRC_No
-                    0, // OodleLZ_Verbosity_None
-                    std::ptr::null_mut(),
-                    0,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    0,
-                    0, // OodleLZ_Decode_Unthreaded
-                )
-            };
-            if written <= 0 || (written as usize) > uncompressed_size {
-                return Err(format!(
-                    "OodleLZ_Decompress returned {written} (expected {uncompressed_size})"
-                ));
-            }
-            out.truncate(written as usize);
-            Ok(out)
-        }
-    }
-
     struct SoloArchiveSource {
+        files: &'static GameFiles,
         bdt_file: File,
         tpfbdt_base_offset: u64,
         index: HashMap<u16, SoloEntry>,
-        oodle: Option<OodleDecompressor>,
     }
 
     impl SoloArchiveSource {
-        fn open(game_dir: &Path) -> Result<Self, String> {
-            let oodle = OodleDecompressor::load(Some(game_dir));
-            if oodle.is_none() {
-                warn!("oo2core_*_win64.dll not found; KRAK-compressed spell icons unavailable");
-            }
-
+        fn open(files: &'static GameFiles) -> Result<Self, String> {
             // 1. Prefer loose or me3-redirected `menu/low/00_solo.tpfbhd` + `.tpfbdt` (or `hi`).
             for tier in ["low", "hi"] {
-                let bhd_path = game_dir.join("menu").join(tier).join("00_solo.tpfbhd");
-                let bdt_path = game_dir.join("menu").join(tier).join("00_solo.tpfbdt");
+                let bhd_path = files.dir.join("menu").join(tier).join("00_solo.tpfbhd");
+                let bdt_path = files.dir.join("menu").join(tier).join("00_solo.tpfbdt");
                 if let (Ok(bhf4_bytes), Ok(bdt_file)) = (fs::read(&bhd_path), File::open(&bdt_path))
                     && let Ok(index) = parse_bhf4_knowledge_index(&bhf4_bytes)
                     && !index.is_empty()
@@ -473,30 +515,16 @@ mod runtime {
                         "Opened loose/me3 00_solo icon archive"
                     );
                     return Ok(Self {
+                        files,
                         bdt_file,
                         tpfbdt_base_offset: 0,
                         index,
-                        oodle,
                     });
                 }
             }
 
             // 2. Fall back to Elden Ring's packed `Data0.bhd` + `Data0.bdt`.
-            let exe_path = resolve_exe_path()
-                .ok_or_else(|| "could not resolve eldenring.exe path".to_string())?;
-            let exe_file =
-                File::open(&exe_path).map_err(|e| format!("open eldenring.exe failed: {e}"))?;
-            let keys = extract_rsa_keys_from_reader(exe_file)?;
-            if keys.is_empty() {
-                return Err("no RSA public keys found in eldenring.exe".to_string());
-            }
-
-            let bhd_raw = fs::read(game_dir.join("Data0.bhd"))
-                .map_err(|e| format!("read Data0.bhd failed: {e}"))?;
-            let bhd_dec = decrypt_bhd5(&bhd_raw, &keys)?;
-            let archive = Bhd5Archive::parse(bhd_dec)?;
-            let mut bdt_file = File::open(game_dir.join("Data0.bdt"))
-                .map_err(|e| format!("open Data0.bdt failed: {e}"))?;
+            let (archive, mut bdt_file) = files.open_data0()?;
 
             // Try each tier in turn; a failure in `low` falls through to `hi`.
             let mut failures = Vec::new();
@@ -525,10 +553,10 @@ mod runtime {
                             "Indexed Elden Ring Data0 00_solo icons"
                         );
                         return Ok(Self {
+                            files,
                             bdt_file,
                             tpfbdt_base_offset: bdt_entry.file_offset,
                             index,
-                            oodle,
                         });
                     }
                     Ok(_) => failures.push(format!("{tier}: .tpfbhd lists no icons")),
@@ -564,37 +592,8 @@ mod runtime {
                 .read_exact(&mut raw)
                 .map_err(|e| format!("read icon {icon_id} failed: {e}"))?;
 
-            let tpf_owned: Vec<u8>;
-            let tpf_bytes: &[u8] = match parse_dcx(&raw)? {
-                DcxPayload::Raw(slice) => slice,
-                DcxPayload::Deflate {
-                    uncompressed_size,
-                    compressed,
-                } => {
-                    tpf_owned = decompress_dcx_deflate(compressed, uncompressed_size)?;
-                    &tpf_owned
-                }
-                DcxPayload::Kraken {
-                    uncompressed_size,
-                    compressed,
-                } => {
-                    let oodle = self
-                        .oodle
-                        .as_ref()
-                        .ok_or_else(|| "Oodle decompressor unavailable for KRAK icon".to_string())?;
-                    tpf_owned = oodle.decompress(compressed, uncompressed_size)?;
-                    &tpf_owned
-                }
-            };
-
-            let dds_bytes = extract_tpf_dds(tpf_bytes)?;
-            let decoded = decode_dds_rgba(dds_bytes, ICON_MAX_DIM)?;
-            Ok(Some(DecodedIcon {
-                icon_id,
-                width: decoded.width,
-                height: decoded.height,
-                rgba: decoded.rgba,
-            }))
+            let tpf_bytes = self.files.decompress_dcx(&raw)?;
+            decode_dds_rgba(extract_tpf_dds(&tpf_bytes)?, ICON_MAX_DIM).map(Some)
         }
     }
 
@@ -604,28 +603,24 @@ mod runtime {
         res_tx: Sender<IconLoadOutcome>,
     ) {
         let icons_dir = dll_dir.join("icons");
-        let game_dir = resolve_exe_path().and_then(|p| p.parent().map(PathBuf::from));
         let mut archive: Option<Option<SoloArchiveSource>> = None;
 
         while let Ok(icon_id) = req_rx.recv() {
             if let Some(icon) = try_load_loose_override(&icons_dir, icon_id) {
                 debug!(icon_id, w = icon.width, h = icon.height, "Loaded loose spell icon override");
-                let _ = res_tx.send(IconLoadOutcome::Loaded(icon));
+                let _ = res_tx.send(IconLoadOutcome::Loaded(icon_id, icon));
                 continue;
             }
 
-            let source = archive.get_or_insert_with(|| match game_dir.as_deref() {
-                Some(dir) => match SoloArchiveSource::open(dir) {
-                    Ok(src) => Some(src),
-                    Err(e) => {
-                        warn!("Native spell icon archive unavailable (using text fallback): {e}");
-                        None
-                    }
-                },
-                None => {
-                    warn!("Could not locate Elden Ring game directory for spell icons");
-                    None
-                }
+            // Opened on the first request that needs it; a failure is logged once and kept.
+            let source = archive.get_or_insert_with(|| {
+                GameFiles::get()
+                    .ok_or_else(|| "could not locate the Elden Ring game directory".to_string())
+                    .and_then(SoloArchiveSource::open)
+                    .map_err(|e| {
+                        warn!("Native spell icon archive unavailable (using text fallback): {e}")
+                    })
+                    .ok()
             });
 
             let outcome = match source {
@@ -637,7 +632,7 @@ mod runtime {
                             h = icon.height,
                             "Decoded native spell icon"
                         );
-                        IconLoadOutcome::Loaded(icon)
+                        IconLoadOutcome::Loaded(icon_id, icon)
                     }
                     Ok(None) => {
                         debug!(icon_id, "Spell icon_id not found in 00_solo archive");
@@ -657,70 +652,45 @@ mod runtime {
         }
     }
 
+    /// Tries `<id>.dds`, `<id>.png`, then the same two with the id zero-padded to five digits.
     fn try_load_loose_override(icons_dir: &Path, icon_id: u16) -> Option<DecodedIcon> {
         if !icons_dir.is_dir() {
             return None;
         }
-        let stems = [format!("{icon_id}"), format!("{icon_id:05}")];
-        for stem in &stems {
-            let dds_path = icons_dir.join(format!("{stem}.dds"));
-            if let Ok(bytes) = fs::read(&dds_path) {
-                match decode_dds_rgba(&bytes, ICON_MAX_DIM) {
-                    Ok(img) => {
-                        return Some(DecodedIcon {
-                            icon_id,
-                            width: img.width,
-                            height: img.height,
-                            rgba: img.rgba,
-                        });
+        type Decode = fn(&[u8], u32) -> Result<DecodedIcon, String>;
+        for stem in [format!("{icon_id}"), format!("{icon_id:05}")] {
+            for (ext, decode) in [("dds", decode_dds_rgba as Decode), ("png", decode_png_rgba)] {
+                let path = icons_dir.join(format!("{stem}.{ext}"));
+                if let Ok(bytes) = fs::read(&path) {
+                    match decode(&bytes, ICON_MAX_DIM) {
+                        Ok(icon) => return Some(icon),
+                        Err(e) => warn!(path = %path.display(), "Ignoring invalid loose icon: {e}"),
                     }
-                    Err(e) => warn!(path = %dds_path.display(), "Ignoring invalid loose DDS icon: {e}"),
-                }
-            }
-            let png_path = icons_dir.join(format!("{stem}.png"));
-            if let Ok(bytes) = fs::read(&png_path) {
-                match decode_png_rgba(&bytes, ICON_MAX_DIM) {
-                    Ok(img) => {
-                        return Some(DecodedIcon {
-                            icon_id,
-                            width: img.width,
-                            height: img.height,
-                            rgba: img.rgba,
-                        });
-                    }
-                    Err(e) => warn!(path = %png_path.display(), "Ignoring invalid loose PNG icon: {e}"),
                 }
             }
         }
         None
     }
-
-    pub(crate) fn resolve_exe_path() -> Option<PathBuf> {
-        let mut buf = vec![0u16; 32_768];
-        let len = unsafe { GetModuleFileNameW(None, &mut buf) } as usize;
-        if len == 0 || len >= buf.len() {
-            return None;
-        }
-        Some(PathBuf::from(OsString::from_wide(&buf[..len])))
-    }
 }
 
 #[cfg(windows)]
 pub use runtime::IconTextureManager;
-#[cfg(windows)]
-pub(crate) use runtime::{OodleDecompressor, resolve_exe_path};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bhd::{DcxPayload, decompress_dcx_deflate, extract_tpf_dds, parse_dcx};
+    use flate2::Compression;
+    use flate2::write::ZlibEncoder;
+    use std::io::Write;
 
-    fn sample_icon(id: u16) -> DecodedIcon {
-        DecodedIcon {
-            icon_id: id,
+    fn sample_icon(id: u16) -> IconLoadOutcome {
+        let icon = DecodedIcon {
             width: 4,
             height: 4,
             rgba: vec![255; 4 * 4 * 4],
-        }
+        };
+        IconLoadOutcome::Loaded(id, icon)
     }
 
     // Bugs caught: 0, False positives: 0
@@ -733,12 +703,12 @@ mod tests {
         assert_eq!(batch1, vec![6000, 6001, 6002]);
         assert!(cache.queue_needed(&[6000, 6001, 6002]).is_empty());
 
-        cache.ingest_outcome(IconLoadOutcome::Loaded(sample_icon(6000)));
-        cache.ingest_outcome(IconLoadOutcome::Loaded(sample_icon(6001)));
-        cache.ingest_outcome(IconLoadOutcome::Loaded(sample_icon(6002)));
+        cache.ingest_outcome(sample_icon(6000));
+        cache.ingest_outcome(sample_icon(6001));
+        cache.ingest_outcome(sample_icon(6002));
 
         let mut next_handle = 10u64;
-        let uploaded1 = cache.upload_pending(2, |_| -> Result<u64, ()> {
+        let uploaded1 = cache.upload_pending(2, |_, _| -> Result<u64, ()> {
             let h = next_handle;
             next_handle += 1;
             Ok(h)
@@ -749,7 +719,7 @@ mod tests {
         assert_eq!(cache.get(6002), None);
         assert_eq!(cache.stats().pending_upload, 1);
 
-        let uploaded2 = cache.upload_pending(2, |_| -> Result<u64, ()> {
+        let uploaded2 = cache.upload_pending(2, |_, _| -> Result<u64, ()> {
             let h = next_handle;
             next_handle += 1;
             Ok(h)
@@ -765,13 +735,13 @@ mod tests {
             cache.ingest_outcome(if missing {
                 IconLoadOutcome::Missing(id)
             } else {
-                IconLoadOutcome::Loaded(sample_icon(id))
+                sample_icon(id)
             });
         }
     }
 
     fn upload_all(cache: &mut IconCache<u64>, next_handle: &mut u64) {
-        cache.upload_pending(usize::MAX, |_| -> Result<u64, ()> {
+        cache.upload_pending(usize::MAX, |_, _| -> Result<u64, ()> {
             *next_handle += 1;
             Ok(*next_handle)
         });
@@ -782,12 +752,12 @@ mod tests {
     fn icon_cache_renderer_reset_invalidates_gpu_handles_and_requeues_decoded_icons() {
         let mut cache = IconCache::<u64>::new();
         let _ = cache.queue_needed(&[6010, 6020, 6099]);
-        cache.ingest_outcome(IconLoadOutcome::Loaded(sample_icon(6010)));
-        cache.ingest_outcome(IconLoadOutcome::Loaded(sample_icon(6020)));
+        cache.ingest_outcome(sample_icon(6010));
+        cache.ingest_outcome(sample_icon(6020));
         cache.ingest_outcome(IconLoadOutcome::Missing(6099));
 
         let mut next_handle = 1u64;
-        cache.upload_pending(4, |_| -> Result<u64, ()> {
+        cache.upload_pending(4, |_, _| -> Result<u64, ()> {
             let h = next_handle;
             next_handle += 1;
             Ok(h)
@@ -808,7 +778,7 @@ mod tests {
 
         // Re-uploading produces fresh GPU handles cleanly.
         let mut fresh_handle = 100u64;
-        let reuploaded = cache.upload_pending(4, |_| -> Result<u64, ()> {
+        let reuploaded = cache.upload_pending(4, |_, _| -> Result<u64, ()> {
             let h = fresh_handle;
             fresh_handle += 1;
             Ok(h)
@@ -823,9 +793,9 @@ mod tests {
     fn icon_cache_marks_failed_gpu_upload_missing_without_retry_loop() {
         let mut cache = IconCache::<u64>::new();
         let _ = cache.queue_needed(&[6123]);
-        cache.ingest_outcome(IconLoadOutcome::Loaded(sample_icon(6123)));
+        cache.ingest_outcome(sample_icon(6123));
 
-        let uploaded = cache.upload_pending(2, |_| -> Result<u64, ()> { Err(()) });
+        let uploaded = cache.upload_pending(2, |_, _| -> Result<u64, ()> { Err(()) });
         assert_eq!(uploaded, 0);
         assert_eq!(cache.get(6123), None);
         assert_eq!(cache.stats().pending_upload, 0);
@@ -869,9 +839,9 @@ mod tests {
         let mut handle = 0u64;
         // Icon 1 is decoded and queued, icon 2 is still in flight, when the wheels switch away.
         let _ = cache.queue_needed(&[1, 2]);
-        cache.ingest_outcome(IconLoadOutcome::Loaded(sample_icon(1)));
+        cache.ingest_outcome(sample_icon(1));
         assert!(cache.queue_needed(&[]).is_empty());
-        cache.ingest_outcome(IconLoadOutcome::Loaded(sample_icon(2)));
+        cache.ingest_outcome(sample_icon(2));
 
         upload_all(&mut cache, &mut handle);
         assert_eq!(cache.stats().gpu_loaded, 0);
@@ -927,7 +897,7 @@ mod tests {
 
         // Once settled and uploaded, GPU-backed entries stay until a renderer reset.
         for id in 0..MAX_CACHED_ICONS as u16 {
-            cache.ingest_outcome(IconLoadOutcome::Loaded(sample_icon(id)));
+            cache.ingest_outcome(sample_icon(id));
         }
         assert!(cache.queue_needed(&all[..MAX_CACHED_ICONS]).is_empty());
         upload_all(&mut cache, &mut handle);
@@ -937,5 +907,110 @@ mod tests {
         cache.on_renderer_reset();
         assert_eq!(cache.queue_needed(&[5000]), vec![5000]);
         assert_eq!(cache.stats().cpu_decoded, MAX_CACHED_ICONS - 1);
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn dcx_dflt_tpf_and_dds_pipeline_round_trips_with_downscale() {
+        // Synthesize a 4x4 RGBA8 DDS texture (2x2 quadrants of solid colors).
+        let mut pixels = Vec::with_capacity(4 * 4 * 4);
+        for y in 0..4 {
+            for x in 0..4 {
+                if x < 2 && y < 2 {
+                    pixels.extend_from_slice(&[200, 100, 50, 255]);
+                } else {
+                    pixels.extend_from_slice(&[0, 0, 0, 0]);
+                }
+            }
+        }
+        let mut dds_buf = Vec::new();
+        let format = dds::Format::R8G8B8A8_UNORM;
+        let header = dds::header::Header::new_image(4, 4, format);
+        let mut encoder =
+            dds::Encoder::new(&mut dds_buf, format, &header).expect("DDS encoder init");
+        let view = dds::ImageView::new(&pixels, dds::Size::new(4, 4), dds::ColorFormat::RGBA_U8)
+            .expect("valid view");
+        encoder.write_surface(view).expect("write DDS");
+        encoder.finish().expect("finish DDS");
+
+        // Wrap DDS in a minimal PC TPF container.
+        let data_offset = 48u32;
+        let mut tpf = vec![0u8; data_offset as usize];
+        tpf[0..4].copy_from_slice(b"TPF\0");
+        tpf[4..8].copy_from_slice(&(dds_buf.len() as u32).to_le_bytes());
+        tpf[8..12].copy_from_slice(&1u32.to_le_bytes());
+        tpf[12] = 0; // PC
+        tpf[16..20].copy_from_slice(&data_offset.to_le_bytes());
+        tpf[20..24].copy_from_slice(&(dds_buf.len() as u32).to_le_bytes());
+        tpf.extend_from_slice(&dds_buf);
+
+        // Wrap TPF in DCX DFLT.
+        let mut zenc = ZlibEncoder::new(Vec::new(), Compression::fast());
+        zenc.write_all(&tpf).expect("zlib write");
+        let compressed = zenc.finish().expect("zlib finish");
+
+        let mut dcx = vec![0u8; 76];
+        dcx[0..4].copy_from_slice(b"DCX\0");
+        dcx[8..12].copy_from_slice(&24u32.to_be_bytes());
+        dcx[12..16].copy_from_slice(&36u32.to_be_bytes());
+        dcx[16..20].copy_from_slice(&68u32.to_be_bytes());
+        dcx[24..28].copy_from_slice(b"DCS\0");
+        dcx[28..32].copy_from_slice(&(tpf.len() as u32).to_be_bytes());
+        dcx[32..36].copy_from_slice(&(compressed.len() as u32).to_be_bytes());
+        dcx[36..40].copy_from_slice(b"DCP\0");
+        dcx[40..44].copy_from_slice(b"DFLT");
+        dcx[68..72].copy_from_slice(b"DCA\0");
+        dcx[72..76].copy_from_slice(&8u32.to_be_bytes());
+        dcx.extend_from_slice(&compressed);
+
+        let payload = parse_dcx(&dcx).expect("DCX parse");
+        let uncompressed = match payload {
+            DcxPayload::Deflate {
+                uncompressed_size,
+                compressed,
+            } => decompress_dcx_deflate(compressed, uncompressed_size).expect("DFLT decompress"),
+            other => panic!("expected Deflate, got {other:?}"),
+        };
+        let extracted_dds = extract_tpf_dds(&uncompressed).expect("TPF extract");
+        let decoded = decode_dds_rgba(extracted_dds, 2).expect("DDS decode + downscale");
+        assert_eq!(decoded.width, 2);
+        assert_eq!(decoded.height, 2);
+        // Top-left 2x2 was opaque (200,100,50,255); other quadrants were transparent (0,0,0,0).
+        assert_eq!(&decoded.rgba[0..4], &[200, 100, 50, 255]);
+        assert_eq!(&decoded.rgba[4..8], &[0, 0, 0, 0]);
+        assert_eq!(&decoded.rgba[8..12], &[0, 0, 0, 0]);
+        assert_eq!(&decoded.rgba[12..16], &[0, 0, 0, 0]);
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn decode_png_rgba_converts_rgb_and_grayscale_alpha_with_downscale() {
+        let mut rgb_png = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut rgb_png, 2, 2);
+            enc.set_color(png::ColorType::Rgb);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut w = enc.write_header().expect("png header");
+            w.write_image_data(&[
+                10, 20, 30, 10, 20, 30,
+                10, 20, 30, 10, 20, 30,
+            ])
+            .expect("png data");
+        }
+        let dec = decode_png_rgba(&rgb_png, 1).expect("RGB PNG should decode");
+        assert_eq!((dec.width, dec.height), (1, 1));
+        assert_eq!(dec.rgba, vec![10, 20, 30, 255]);
+
+        let mut ga_png = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut ga_png, 1, 1);
+            enc.set_color(png::ColorType::GrayscaleAlpha);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut w = enc.write_header().expect("png header");
+            w.write_image_data(&[180, 128]).expect("png data");
+        }
+        let dec_ga = decode_png_rgba(&ga_png, 128).expect("GA PNG should decode");
+        assert_eq!((dec_ga.width, dec_ga.height), (1, 1));
+        assert_eq!(dec_ga.rgba, vec![180, 180, 180, 128]);
     }
 }

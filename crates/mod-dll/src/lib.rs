@@ -2,12 +2,15 @@ pub mod bhd;
 pub mod config;
 pub mod icons;
 pub mod items;
+pub mod names;
 pub mod spells;
 pub mod state;
 pub mod weapons;
 
 #[cfg(windows)]
 mod game;
+#[cfg(windows)]
+mod game_files;
 #[cfg(windows)]
 mod hid;
 #[cfg(windows)]
@@ -37,7 +40,7 @@ mod entrypoint {
     use crate::config::ModConfig;
     use crate::game::register_game_task;
     use crate::hid::spawn_hid_reader;
-    use crate::items::spawn_fmg_name_loader;
+    use crate::names::spawn_fmg_name_loader;
     use crate::overlay::SpellWheelOverlay;
     use crate::state::SharedState;
 
