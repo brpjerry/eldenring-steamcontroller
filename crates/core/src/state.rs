@@ -2700,6 +2700,35 @@ mod tests {
 
     // Bugs caught: 0, False positives: 0
     #[test]
+    fn stage2_fallback_start_on_a_non_chargeable_spell_holds_while_clicked_only_in_click_mode() {
+        // Click: clicked in the deadzone, slid to East, squeezed past Stage 2. The fallback cast
+        // does not latch, but it holds past the 2-frame pulse for as long as the pad stays clicked.
+        let cfg = StateConfig { pressure_click_threshold: 0.45, ..charge_cfg(0.85, 1000) };
+        let mut rig = Rig::new(cfg, 4).non_chargeable();
+        assert_eq!(rig.frame(right(click(CENTER).p(0.60))), CastAction::None);
+        assert_eq!(rig.frame(right(click(EAST).p(0.60))), CastAction::None);
+        assert_eq!(rig.frame(right(click(EAST).p(0.95))), Inject(press(Right, Spell(1))));
+        for _ in 0..4 {
+            assert_eq!(rig.frame(right(click(EAST).p(0.60))), Inject(hold(Right, Spell(1))));
+        }
+        assert_eq!(rig.frame(right(touch(EAST).p(0.10))), CastAction::None);
+
+        // TouchImmediate: zone entry casts its pulse, then a squeeze past Stage 2 in the same zone
+        // starts a fallback cast that is again just the pulse, though the squeeze is held.
+        let cfg =
+            StateConfig { trigger_mode: TriggerMode::TouchImmediate, ..charge_cfg(0.85, 1000) };
+        let mut rig = Rig::new(cfg, 4).non_chargeable();
+        let north = |pressure| right(touch(NORTH).p(pressure));
+        assert_eq!(rig.frame(north(0.40)), Inject(press(Right, Spell(0))));
+        assert_eq!(rig.frame(north(0.40)), Inject(hold(Right, Spell(0))));
+        assert_eq!(rig.frame(north(0.40)), CastAction::None);
+        assert_eq!(rig.frame(north(0.95)), Inject(press(Right, Spell(0))));
+        assert_eq!(rig.frame(north(0.95)), Inject(hold(Right, Spell(0))));
+        assert_eq!(rig.frame(north(0.95)), CastAction::None);
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
     fn stage2_hysteresis_holds_a_clickless_hard_press_through_pressure_wobble() {
         // Click mode with soft-press off: a hard press without the hardware click is "clicked"
         // only through Stage 2. Non-chargeable, so the cast lasts exactly while it stays pressed.
