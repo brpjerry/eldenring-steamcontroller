@@ -41,6 +41,9 @@ mod entrypoint {
     use crate::overlay::SpellWheelOverlay;
     use crate::state::SharedState;
 
+    /// The log is appended across sessions; past this size it is moved aside on startup.
+    const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
+
     /// # Safety
     /// Standard Windows DLL entrypoint called by the OS loader / `me3`.
     #[unsafe(no_mangle)]
@@ -67,6 +70,8 @@ mod entrypoint {
                 },
                 _ => (EnvFilter::new("info"), None),
             };
+            let log_rotate_result =
+                crate::rotate_oversized_log(&dll_dir.join("er-steamcontroller.log"), MAX_LOG_BYTES);
             let logger = tracing_subscriber::fmt()
                 .with_env_filter(env_filter)
                 .with_ansi(false);
@@ -82,6 +87,9 @@ mod entrypoint {
                     let _ = logger.try_init();
                     error!(dir = %dll_dir.display(), "Could not open mod log file: {e}");
                 }
+            }
+            if let Err(e) = log_rotate_result {
+                warn!(dir = %dll_dir.display(), "Could not rotate oversized mod log: {e}");
             }
             if let Some((raw, err)) = invalid_log_env {
                 warn!(
@@ -177,5 +185,54 @@ mod entrypoint {
         }
         let path = PathBuf::from(OsString::from_wide(&buf[..len]));
         path.parent().map(PathBuf::from)
+    }
+}
+
+/// Renames `log_path` to `<log_path>.old` (replacing any previous one) when it is larger than
+/// `max_bytes`, so the appender starts a fresh file. A missing log is not an error.
+#[cfg(any(windows, test))]
+fn rotate_oversized_log(log_path: &std::path::Path, max_bytes: u64) -> std::io::Result<()> {
+    match std::fs::metadata(log_path) {
+        Ok(meta) if meta.len() > max_bytes => {
+            let mut old_path = log_path.as_os_str().to_owned();
+            old_path.push(".old");
+            std::fs::rename(log_path, old_path)
+        }
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rotate_oversized_log;
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn oversized_log_moves_to_old_and_small_or_missing_log_is_kept() {
+        let dir = std::env::temp_dir().join(format!("er-sc-log-rotate-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("er-steamcontroller.log");
+        let old = dir.join("er-steamcontroller.log.old");
+
+        // Missing log: nothing to do.
+        let _ = std::fs::remove_file(&log);
+        rotate_oversized_log(&log, 8).unwrap();
+        assert!(!log.exists());
+
+        // At the limit: kept in place.
+        std::fs::write(&log, b"12345678").unwrap();
+        rotate_oversized_log(&log, 8).unwrap();
+        assert_eq!(std::fs::read(&log).unwrap(), b"12345678");
+
+        // Over the limit: replaces any previous `.old` file.
+        std::fs::write(&old, b"previous").unwrap();
+        std::fs::write(&log, b"123456789").unwrap();
+        rotate_oversized_log(&log, 8).unwrap();
+        assert!(!log.exists());
+        assert_eq!(std::fs::read(&old).unwrap(), b"123456789");
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

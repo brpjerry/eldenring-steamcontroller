@@ -3725,6 +3725,81 @@ mod tests {
         );
     }
 
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn slot1_lock_leaves_slot_alone_while_blocked_and_resumes_fresh() {
+        // `game.rs` clears `allow_update` while the controller is disconnected: the lock must not
+        // pin Slot 1, and on reconnect must not carry a stale post-cast grace window.
+        for trigger_mode in [TriggerMode::Click, TriggerMode::HoverOnly] {
+            let mut lock = Slot1LockController::new();
+            let base = Slot1LockInput {
+                lock_enabled: true,
+                trigger_mode,
+                attuned_spell_count: 5,
+                allow_update: true,
+                dt_ms: 16.0,
+                ..Default::default()
+            };
+            let blocked = Slot1LockInput {
+                allow_update: false,
+                ..base
+            };
+            assert_eq!(lock.step(base), Some(0));
+            assert_eq!(
+                lock.step(Slot1LockInput {
+                    cast_active: true,
+                    ..base
+                }),
+                None
+            );
+            for _ in 0..3 {
+                assert_eq!(lock.step(blocked), None);
+                assert_eq!(
+                    lock.step(Slot1LockInput {
+                        physical_cast_held: true,
+                        ..blocked
+                    }),
+                    None
+                );
+            }
+            assert_eq!(lock.step(base), Some(0));
+        }
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn heavy_slot2_r2_held_across_block_does_not_cast_until_pressed_again() {
+        // A disconnect (`allow_update` false in `game.rs`) while `R2` is held must not turn the
+        // still-held `R2` into a fresh Slot 2 cast on reconnect; only a new press casts.
+        let mut heavy = HeavySlot2Controller::new();
+        let base = HeavySlot2Input {
+            enabled: true,
+            allow_update: true,
+            attuned_spell_count: 5,
+            eligible: true,
+            current_raw_slot: 2,
+            slot2_raw_slot: 1,
+            min_pulse_frames: 2,
+            dt_ms: 16.0,
+            ..Default::default()
+        };
+        let held = HeavySlot2Input {
+            physical_strong_attack: true,
+            ..base
+        };
+        assert!(heavy.step(held).cast_started);
+        let blocked = HeavySlot2Input {
+            allow_update: false,
+            ..held
+        };
+        assert_eq!(heavy.step(blocked), HeavySlot2Action::default());
+        assert_eq!(heavy.step(blocked), HeavySlot2Action::default());
+        assert_eq!(heavy.step(held), HeavySlot2Action::default());
+        assert_eq!(heavy.step(base), HeavySlot2Action::default());
+        let pressed = heavy.step(held);
+        assert!(pressed.cast_started && pressed.cast_slot2);
+    }
+
     // Bugs caught: 0, False positives: 1
     #[test]
     fn consumables_activate_across_all_trigger_modes_without_stage2_charge_latch() {
