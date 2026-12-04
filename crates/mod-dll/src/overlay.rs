@@ -11,8 +11,8 @@ use std::time::Instant;
 use er_sc_core::{
     BackPaddle, CastHand, HapticEvent, HardswapHand, MAX_FULL_CHARGE_HOLD_MS, MAX_HARDSWAP_WEAPONS,
     MAX_PRESSURE, MAX_PRIMARY_PAD_CONSUMABLES, MAX_PRIMARY_PAD_SPELLS, MIN_FULL_CHARGE_HOLD_MS,
-    PadAssignment, PadCategory, PadIconLayout, PadOverlayActivity, PadSide, PadWheel, PadZoneSpec,
-    PerPad, StateConfig, TriggerMode, ZoneGeometry, clamp_to_rounded_square,
+    PadAssignment, PadCategory, PadIconLayout, PadOverlayActivity, PadSide, PadWheel, PerPad,
+    StateConfig, TriggerMode, ZoneGeometry, clamp_to_rounded_square,
     clamp_wheel_center_to_viewport, compute_banner_placement, compute_icon_layout, dynamic_zones,
     ease_out_fade_alpha, preferred_pad_for_category, rounded_square_boundary_point,
     rounded_square_sector_samples, select_shared_overlay_pad,
@@ -34,7 +34,7 @@ use crate::icons::IconTextureManager;
 use crate::spells::SpellSchool;
 use crate::state::{HudSnapshot, ManualTest, SharedState};
 use crate::wheel_view::{
-    BannerText, WheelSlot, WheelView, abbreviate_name, banner_text, empty_wheel_label,
+    BannerText, SlotView, WheelSlot, WheelView, abbreviate_name, banner_text, empty_wheel_label,
     preview_pad, role_badge, slot_caption,
 };
 
@@ -1246,72 +1246,163 @@ struct WheelCtx<'a> {
     pulse: f32,
 }
 
-/// One zone of the wheel being drawn: its slot state and where it is on screen.
-struct PreparedZone<'a> {
-    spec: PadZoneSpec,
-    slot: WheelSlot<'a>,
-    is_hovered: bool,
-    is_acting: bool,
-    is_selected_in_game: bool,
-    samples: Vec<(f32, [f32; 2])>,
-    anchor: [f32; 2],
+/// A wheel's static geometry: what follows from the slot count, the rotation flag, the corner
+/// ratio, the deadzone, the half-size and the UI scale, and from nothing else. Sample points
+/// are in unit space (`-1.0..=1.0` across the pad) and icon offsets in pixels from the wheel
+/// center; [`Wheel`] places them on screen.
+struct WheelGeometry {
+    /// Half the pad's side in pixels.
+    half: f32,
+    corner_ratio: f32,
+    /// Center deadzone radius in pixels; `0.0` for a single-slot wheel or a zero deadzone.
+    inner_r: f32,
+    zones: Vec<ZoneShape>,
+    icons: PadIconLayout,
+    /// The pad outline sampled as a closed ring, for the backing around the center hole;
+    /// empty when the backing has no hole.
+    ring: Vec<(f32, [f32; 2])>,
 }
 
-/// Draws `side`'s wheel centered on `center`, moved only as far as the viewport requires.
+/// One zone's outline.
+struct ZoneShape {
+    geometry: ZoneGeometry,
+    /// `(angle_deg, unit point)` samples along the zone's outer boundary; empty for `FullPad`.
+    samples: Vec<(f32, [f32; 2])>,
+}
+
+impl WheelGeometry {
+    fn new(wheel: &PadWheel, cfg: &ModConfig, half: f32, scale: f32) -> Self {
+        let zone_specs = dynamic_zones(wheel.slots.len(), wheel.rotate_half_step);
+        let corner_ratio = cfg.overlay.pad_corner_ratio.clamp(0.0, 0.5);
+
+        let has_wedges = zone_specs.len() >= 2;
+        let deadzone = cfg.state.center_deadzone;
+        let inner_norm = if has_wedges && deadzone > 0.0 {
+            deadzone
+        } else {
+            0.0
+        };
+        let inner_r = half * inner_norm;
+
+        let icons = compute_icon_layout(&zone_specs, half, inner_r, corner_ratio, scale);
+        let zones = zone_specs
+            .iter()
+            .map(|spec| ZoneShape {
+                geometry: spec.geometry,
+                samples: match spec.geometry {
+                    ZoneGeometry::FullPad => Vec::new(),
+                    ZoneGeometry::Wedge {
+                        center_deg,
+                        span_deg,
+                    } => {
+                        let start_deg = center_deg - span_deg * 0.5;
+                        let end_deg = center_deg + span_deg * 0.5;
+                        rounded_square_sector_samples(start_deg, end_deg, corner_ratio)
+                    }
+                },
+            })
+            .collect();
+
+        let mut ring = Vec::new();
+        if inner_r > 0.5 {
+            ring = rounded_square_sector_samples(0.0, 360.0, corner_ratio);
+            if ring.len() > 2 {
+                // Drop duplicate 360 deg endpoint (closed ring connects last -> first).
+                ring.pop();
+            }
+        }
+
+        Self {
+            half,
+            corner_ratio,
+            inner_r,
+            zones,
+            icons,
+            ring,
+        }
+    }
+
+    /// Corner radius of the pad outline in pixels.
+    fn corner_px(&self) -> f32 {
+        self.half * 2.0 * self.corner_ratio
+    }
+}
+
+/// One wheel being drawn: its slots' state and its geometry placed on screen.
+struct Wheel<'a> {
+    view: WheelView<'a>,
+    geom: WheelGeometry,
+    /// Screen position of the wheel center.
+    center: [f32; 2],
+}
+
+impl Wheel<'_> {
+    /// Screen position of the icon of zone `zone`.
+    fn icon_anchor(&self, zone: usize) -> [f32; 2] {
+        let offset = self.geom.icons.offsets.get(zone).copied().unwrap_or([0.0, 0.0]);
+        [self.center[0] + offset[0], self.center[1] + offset[1]]
+    }
+}
+
+/// Draws `side`'s wheel centered on `anchor`, moved only as far as the viewport requires.
+/// The layers are painted back to front.
 fn draw_wheel(
     c: &WheelCtx<'_>,
     side: PadSide,
     wheel: &PadWheel,
-    center: [f32; 2],
+    anchor: [f32; 2],
     show_top_pad_badge: bool,
 ) {
-    let &WheelCtx {
-        draw,
-        ui,
-        banner_font,
-        cfg,
-        snap,
-        disp: [disp_w, disp_h],
-        scale,
-        alpha,
-        pulse,
-        ..
-    } = c;
-    let half = cfg.overlay.wheel_radius_px * scale;
-    let category = wheel.category;
-    let zones = &dynamic_zones(wheel.slots.len(), wheel.rotate_half_step)[..];
-    let view = WheelView::new(cfg, snap, side, wheel);
-    let pad = &snap.pads[side].state;
-    let (sample, hovered_zone) = (pad.sample, pad.hovered_zone);
-    let corner_ratio = cfg.overlay.pad_corner_ratio.clamp(0.0, 0.5);
-    let corner_px = half * 2.0 * corner_ratio;
-
-    let has_wedges = zones.len() >= 2;
-    let deadzone = cfg.state.center_deadzone;
-    let inner_norm = if has_wedges && deadzone > 0.0 {
-        deadzone
-    } else {
-        0.0
+    let half = c.cfg.overlay.wheel_radius_px * c.scale;
+    let geom = WheelGeometry::new(wheel, c.cfg, half, c.scale);
+    let [disp_w, disp_h] = c.disp;
+    let center = clamp_wheel_center_to_viewport(anchor, half, &geom.icons, disp_w, disp_h, c.scale);
+    let w = Wheel {
+        // `geom.zones` is built from `wheel.slots`, so every slot of the view has its zone.
+        view: WheelView::new(c.cfg, c.snap, side, wheel),
+        geom,
+        center,
     };
-    let inner_r = half * inner_norm;
 
-    let icon_layout = compute_icon_layout(zones, half, inner_r, corner_ratio, scale);
-    let center = clamp_wheel_center_to_viewport(center, half, &icon_layout, disp_w, disp_h, scale);
+    draw_backing(c, &w);
+    if w.geom.zones.is_empty() {
+        let empty_label = empty_wheel_label(side, &c.cfg.state);
+        draw_centered_text(
+            c.draw,
+            c.ui,
+            center,
+            &empty_label,
+            rgb_a(COL_GOLD_MUTED, 0.72 * c.alpha),
+            c.alpha,
+        );
+    }
+    draw_zone_fills(c, &w);
+    draw_dividers(c, &w);
+    draw_frame(c, &w);
+    draw_medallion(c, &w);
+    for z in &w.view.slots {
+        draw_slot_content(c, &w, z);
+    }
+    draw_charge_arc(c, &w);
+    draw_banner(c, &w, show_top_pad_badge);
+    draw_thumb_cursor(c, &w);
+}
+
+/// Layer 1: feathered dark outer shadow and deep obsidian trackpad backing. Around a center
+/// hole (`inner_r > 0.5`) both are drawn strictly outside `inner_r`, so `center_opacity` at
+/// zero lets Elden Ring's stock spell slot shine through the deadzone unobstructed.
+fn draw_backing(c: &WheelCtx<'_>, w: &Wheel<'_>) {
+    let &WheelCtx {
+        draw, scale, alpha, ..
+    } = c;
+    let (center, half, inner_r) = (w.center, w.geom.half, w.geom.inner_r);
+    let corner_px = w.geom.corner_px();
     let pad_min = [center[0] - half, center[1] - half];
     let pad_max = [center[0] + half, center[1] + half];
-
-    // Layer 1: Feathered dark outer shadow + deep obsidian trackpad backing.
-    // When a center deadzone hole is active (`inner_r > 0.5`), draw the backing and outer halos
-    // strictly outside `inner_r` so configurable `center_opacity` lets Elden Ring's stock spell
-    // slot shine completely unobstructed through the center deadzone.
     let outer_halo = 10.0 * scale;
     let inner_halo = 5.0 * scale;
     if inner_r > 0.5 {
-        let mut ring_samples = rounded_square_sector_samples(0.0, 360.0, corner_ratio);
-        if ring_samples.len() > 2 {
-            // Drop duplicate 360 deg endpoint (closed ring connects last -> first).
-            ring_samples.pop();
-        }
+        let ring_samples = &w.geom.ring;
         let inner_halo_half = half + inner_halo;
         let outer_halo_half = half + outer_halo;
         let inner_halo_ratio =
@@ -1391,56 +1482,27 @@ fn draw_wheel(
             .rounding(corner_px)
             .build();
     }
+}
 
-    if zones.is_empty() {
-        let empty_label = empty_wheel_label(side, &cfg.state);
-        draw_centered_text(
-            draw,
-            ui,
-            center,
-            &empty_label,
-            rgb_a(COL_GOLD_MUTED, 0.72 * alpha),
-            alpha,
-        );
-    }
-
-    // Precompute zone metadata and clipped boundary samples so painter's order stays clean.
-    // `zones` is built from `wheel.slots`, so every slot of the view has its zone.
-    let prepared: Vec<PreparedZone<'_>> = view
-        .slots
-        .iter()
-        .filter_map(|z| {
-            let spec = *zones.get(z.zone)?;
-            let samples = match spec.geometry {
-                ZoneGeometry::FullPad => Vec::new(),
-                ZoneGeometry::Wedge {
-                    center_deg,
-                    span_deg,
-                } => {
-                    let start_deg = center_deg - span_deg * 0.5;
-                    let end_deg = center_deg + span_deg * 0.5;
-                    rounded_square_sector_samples(start_deg, end_deg, corner_ratio)
-                }
-            };
-            let offset = icon_layout.offsets.get(z.zone).copied().unwrap_or([0.0, 0.0]);
-            let anchor = [center[0] + offset[0], center[1] + offset[1]];
-
-            Some(PreparedZone {
-                spec,
-                slot: z.slot,
-                is_hovered: z.is_hovered,
-                is_acting: z.is_acting,
-                is_selected_in_game: z.is_selected_in_game,
-                samples,
-                anchor,
-            })
-        })
-        .collect();
-
-    // Layer 2: Seamless wedge fills + restrained school/category/hover/active rims.
-    for z in &prepared {
+/// Layer 2: seamless wedge fills and restrained school / category / hover / active rims.
+fn draw_zone_fills(c: &WheelCtx<'_>, w: &Wheel<'_>) {
+    let &WheelCtx {
+        draw,
+        scale,
+        alpha,
+        pulse,
+        ..
+    } = c;
+    let (center, half, inner_r) = (w.center, w.geom.half, w.geom.inner_r);
+    let corner_px = w.geom.corner_px();
+    let pad_min = [center[0] - half, center[1] - half];
+    let pad_max = [center[0] + half, center[1] + half];
+    for z in &w.view.slots {
+        let Some(zone) = w.geom.zones.get(z.zone) else {
+            continue;
+        };
         let fill_col = slice_fill_color(z.slot, z.is_hovered, z.is_acting, pulse, alpha);
-        match z.spec.geometry {
+        match zone.geometry {
             ZoneGeometry::FullPad => {
                 draw.add_rect(pad_min, pad_max, fill_col)
                     .filled(true)
@@ -1478,7 +1540,7 @@ fn draw_wheel(
                 }
             }
             ZoneGeometry::Wedge { span_deg, .. } => {
-                draw_clipped_wedge(draw, center, half, inner_r, span_deg, &z.samples, fill_col);
+                draw_clipped_wedge(draw, center, half, inner_r, span_deg, &zone.samples, fill_col);
 
                 // Subtle category/school rim glow around the outer perimeter of each zone.
                 if let Some(rim_col) = slot_rim_color(z.slot, alpha * 0.42) {
@@ -1486,7 +1548,7 @@ fn draw_wheel(
                         draw,
                         center,
                         half,
-                        &z.samples,
+                        &zone.samples,
                         2.5 * scale,
                         rim_col,
                         1.8 * scale,
@@ -1506,7 +1568,7 @@ fn draw_wheel(
                         draw,
                         center,
                         half,
-                        &z.samples,
+                        &zone.samples,
                         2.2 * scale,
                         rim_col,
                         thick,
@@ -1515,21 +1577,37 @@ fn draw_wheel(
             }
         }
     }
+}
 
-    // Layer 3: Subtle antique-gold radial divider hairlines drawn uniformly over all wedges.
-    if has_wedges {
+/// Layer 3: subtle antique-gold radial divider hairlines drawn uniformly over all wedges.
+fn draw_dividers(c: &WheelCtx<'_>, w: &Wheel<'_>) {
+    let &WheelCtx {
+        draw, scale, alpha, ..
+    } = c;
+    let (center, half, inner_r) = (w.center, w.geom.half, w.geom.inner_r);
+    if w.geom.zones.len() >= 2 {
         let div_col = rgb_a(COL_GOLD_MUTED, 0.34 * alpha);
         let div_thick = (1.0 * scale).max(1.0);
-        for z in &prepared {
-            if let Some(&(a0, p0_norm)) = z.samples.first() {
+        for z in &w.view.slots {
+            let first_sample = w.geom.zones.get(z.zone).and_then(|zone| zone.samples.first());
+            if let Some(&(a0, p0_norm)) = first_sample {
                 let p0 = polar_point(center, inner_r, a0);
                 let p1 = [center[0] + p0_norm[0] * half, center[1] + p0_norm[1] * half];
                 draw.add_line(p0, p1, div_col).thickness(div_thick).build();
             }
         }
     }
+}
 
-    // Layer 4: Recessed inner edge vignette + double antique-gold outer frame & cardinal accents.
+/// Layer 4: recessed inner edge vignette, double antique-gold outer frame and cardinal accents.
+fn draw_frame(c: &WheelCtx<'_>, w: &Wheel<'_>) {
+    let &WheelCtx {
+        draw, scale, alpha, ..
+    } = c;
+    let (center, half) = (w.center, w.geom.half);
+    let corner_px = w.geom.corner_px();
+    let pad_min = [center[0] - half, center[1] - half];
+    let pad_max = [center[0] + half, center[1] + half];
     draw.add_rect(pad_min, pad_max, rgb_a(COL_OBSIDIAN, 0.48 * alpha))
         .thickness(5.0 * scale)
         .rounding(corner_px)
@@ -1559,13 +1637,24 @@ fn draw_wheel(
     ] {
         draw_diamond(draw, pt, diamond_r, diamond_col);
     }
+}
 
-    let pad_acting = view.pad_acting;
-    let pad_charge_locked = view.charge_locked;
-
-    // Layer 5: Center deadzone medallion (fill and R/L emblem fade with `center_opacity` so
-    // Elden Ring's stock spell slot shows through cleanly at `0.0`, while keeping the gold
-    // deadzone border ring clearly visible).
+/// Layer 5: center deadzone medallion. Its fill and `R`/`L` emblem fade with `center_opacity`
+/// so Elden Ring's stock spell slot shows through cleanly at `0.0`; the gold deadzone border
+/// ring stays clearly visible.
+fn draw_medallion(c: &WheelCtx<'_>, w: &Wheel<'_>) {
+    let &WheelCtx {
+        draw,
+        ui,
+        cfg,
+        snap,
+        scale,
+        alpha,
+        ..
+    } = c;
+    let (center, inner_r, side) = (w.center, w.geom.inner_r, w.view.side);
+    let pad = &snap.pads[side].state;
+    let (sample, hovered_zone) = (pad.sample, pad.hovered_zone);
     if inner_r > 0.0 {
         let center_alpha = alpha * cfg.overlay.center_opacity.clamp(0.0, 1.0);
         if center_alpha > 0.005 {
@@ -1615,16 +1704,22 @@ fn draw_wheel(
             }
         }
     }
+}
 
-    // Layer 6: Native slot icons, active-slot diamond pip, and crisp compact captions.
-    let ([_, content_min_y], [_, content_max_y]) = icon_layout.content_bounds(center, half);
-    for z in &prepared {
-        draw_slot_content(c, &icon_layout, z);
-    }
-
-    // Stage 2 charge progress arc, drawn after the icons so a centered single-slot icon cannot
-    // hide it. It hugs the deadzone medallion, or rings a small fixed radius at the wheel center
-    // when there is no medallion (single-slot pad or `center_deadzone = 0`).
+/// Stage 2 charge progress arc, drawn after the icons so a centered single-slot icon cannot
+/// hide it. It hugs the deadzone medallion, or rings a small fixed radius at the wheel center
+/// when there is no medallion (single-slot pad or `center_deadzone = 0`).
+fn draw_charge_arc(c: &WheelCtx<'_>, w: &Wheel<'_>) {
+    let &WheelCtx {
+        draw,
+        snap,
+        scale,
+        alpha,
+        pulse,
+        ..
+    } = c;
+    let (center, inner_r) = (w.center, w.geom.inner_r);
+    let pad_charge_locked = w.view.charge_locked;
     if pad_charge_locked {
         let arc_r = if inner_r > 0.0 {
             inner_r + 1.5 * scale
@@ -1641,16 +1736,31 @@ fn draw_wheel(
             36,
         );
     }
+}
 
-    // Layer 7 & 8: Role-aware top ribbon + Elden Ring vignette banner with smart bottom-edge flip.
+/// Layers 7 and 8: role-aware top ribbon and Elden Ring vignette banner with smart
+/// bottom-edge flip.
+fn draw_banner(c: &WheelCtx<'_>, w: &Wheel<'_>, show_top_pad_badge: bool) {
+    let &WheelCtx {
+        draw,
+        ui,
+        banner_font,
+        cfg,
+        snap,
+        disp: [disp_w, disp_h],
+        scale,
+        alpha,
+        ..
+    } = c;
+    let (center, half, side) = (w.center, w.geom.half, w.view.side);
+    let ([_, content_min_y], [_, content_max_y]) = w.geom.icons.content_bounds(center, half);
     let role_badge = role_badge(side, &cfg.state);
-    let hovered_slot = view.hovered_slot();
     let BannerText {
         title: title_line,
         subtitle: sub_line,
         title_is_hovered,
         title_unusable,
-    } = banner_text(cfg, snap, &view);
+    } = banner_text(cfg, snap, &w.view);
 
     let [sub_w, sub_h] = ui.calc_text_size(&sub_line);
     let ([title_w, title_h], banner_title_line_h) = {
@@ -1739,8 +1849,26 @@ fn draw_wheel(
             alpha,
         );
     }
+}
 
-    // Layer 9: Tactile thumb cursor dot + golden active pulse & Stage 2 force-gauge ring (Spells only).
+/// Layer 9: tactile thumb cursor dot, golden active pulse and Stage 2 force-gauge ring
+/// (Spells only).
+fn draw_thumb_cursor(c: &WheelCtx<'_>, w: &Wheel<'_>) {
+    let &WheelCtx {
+        draw,
+        cfg,
+        snap,
+        scale,
+        alpha,
+        pulse,
+        ..
+    } = c;
+    let (center, half, corner_ratio) = (w.center, w.geom.half, w.geom.corner_ratio);
+    let (category, pad_acting, pad_charge_locked) =
+        (w.view.category, w.view.pad_acting, w.view.charge_locked);
+    let hovered_slot = w.view.hovered_slot();
+    let pad = &snap.pads[w.view.side].state;
+    let sample = pad.sample;
     if sample.touched {
         let [tx, ty] = clamp_to_rounded_square(sample.x, sample.y, corner_ratio);
         let dot = [center[0] + tx * half, center[1] + ty * half];
@@ -1828,7 +1956,7 @@ fn draw_wheel(
 
 /// Draws a slot's icon (with its halo, selected pip and caption), or its name while the icon
 /// is not available.
-fn draw_slot_content(c: &WheelCtx<'_>, icon_layout: &PadIconLayout, z: &PreparedZone<'_>) {
+fn draw_slot_content(c: &WheelCtx<'_>, w: &Wheel<'_>, z: &SlotView<'_>) {
     let &WheelCtx {
         draw,
         icons,
@@ -1837,15 +1965,15 @@ fn draw_slot_content(c: &WheelCtx<'_>, icon_layout: &PadIconLayout, z: &Prepared
         pulse,
         ..
     } = c;
-    let &PreparedZone {
+    let &SlotView {
+        zone,
         slot,
         is_hovered,
         is_acting,
         is_selected_in_game,
-        anchor,
-        ..
     } = z;
-    let (base_side, max_boosted_side) = (icon_layout.base_side, icon_layout.max_boosted_side);
+    let anchor = w.icon_anchor(zone);
+    let (base_side, max_boosted_side) = (w.geom.icons.base_side, w.geom.icons.max_boosted_side);
     if let Some(tex_id) = icons.texture_for(slot.icon_id()) {
         let usable = slot.can_use();
         let hover_boost = if is_acting {
