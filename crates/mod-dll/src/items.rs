@@ -3,6 +3,8 @@
 
 use std::collections::BTreeMap;
 
+use crate::names::resolve_name;
+
 /// Snapshot of a single equipped Quick Item belt slot, safely transferred from the
 /// game thread to the DX12 ImGui overlay thread.
 #[derive(Debug, Clone)]
@@ -39,6 +41,12 @@ pub struct GoodsUsageState {
     pub can_use: bool,
 }
 
+/// True when `current_fp` covers an FP cost (`consume_mp` for items, `mp` for spells); a zero or
+/// negative cost is always affordable.
+pub fn has_enough_fp(fp_cost: i16, current_fp: u32) -> bool {
+    fp_cost <= 0 || current_fp >= fp_cost as u32
+}
+
 /// Classifies an equipped Quick Item's effective quantity, consumable/reusable type, and usability.
 ///
 /// Elden Ring encodes empty flasks (Crimson, Cerulean, Wondrous Physick) as distinct `Goods` rows
@@ -60,7 +68,7 @@ pub fn classify_goods_state(
     let is_flask = is_supple_item || is_full_supple_item || supple_type > 0;
     let is_consumable = is_consume || is_flask || max_num > 1;
     let effective_quantity = if is_empty_flask { 0 } else { raw_quantity };
-    let has_enough_fp = fp_cost <= 0 || current_fp >= fp_cost as u32;
+    let has_enough_fp = has_enough_fp(fp_cost, current_fp);
     let can_use = (!is_consumable || effective_quantity > 0) && has_enough_fp;
 
     GoodsUsageState {
@@ -78,15 +86,10 @@ pub fn lookup_item_name(
     fmg_names: &BTreeMap<i32, String>,
     custom_names: &BTreeMap<i32, String>,
 ) -> String {
-    if let Ok(id) = i32::try_from(param_id) {
-        if let Some(custom) = custom_names.get(&id) {
-            return custom.clone();
-        }
-        if let Some(native) = fmg_names.get(&id) {
-            return native.clone();
-        }
-    }
-    format!("Item #{param_id}")
+    resolve_name(&[param_id], custom_names, fmg_names).map_or_else(
+        || format!("Item #{param_id}"),
+        |(name, ..)| name.to_string(),
+    )
 }
 
 #[cfg(test)]
@@ -141,6 +144,16 @@ mod tests {
 
     // Bugs caught: 0, False positives: 0
     #[test]
+    fn has_enough_fp_treats_non_positive_costs_as_free_and_exact_fp_as_enough() {
+        assert!(has_enough_fp(-1, 0));
+        assert!(has_enough_fp(0, 0));
+        assert!(has_enough_fp(6, 6));
+        assert!(!has_enough_fp(6, 5));
+        assert!(has_enough_fp(i16::MAX, i16::MAX as u32));
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
     fn lookup_item_name_prefers_custom_over_fmg_over_fallback() {
         let mut fmg = BTreeMap::new();
         fmg.insert(1014, "Flask of Crimson Tears +12".to_string());
@@ -155,5 +168,10 @@ mod tests {
             "Flask of Wondrous Physick"
         );
         assert_eq!(lookup_item_name(99999, &fmg, &custom), "Item #99999");
+        // Ids above `i32::MAX` cannot be map keys and fall back without panicking.
+        assert_eq!(
+            lookup_item_name(u32::MAX, &fmg, &custom),
+            format!("Item #{}", u32::MAX)
+        );
     }
 }

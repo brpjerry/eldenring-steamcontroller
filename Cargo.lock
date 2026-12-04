@@ -269,6 +269,7 @@ dependencies = [
  "fromsoftware-shared",
  "hudhook",
  "num-bigint",
+ "pelite",
  "png",
  "serde",
  "toml",
