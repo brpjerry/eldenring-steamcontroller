@@ -38,8 +38,15 @@ pub const MAX_CENTER_DEADZONE: f32 = 0.75;
 /// deadzone, preventing boundary jitter from flickering between `None` and `Some(zone)`.
 const DEADZONE_RADIAL_HYSTERESIS: f32 = 0.03;
 
-/// Maximum hover/cast pulse scale factor applied to a spell icon (`1.06 + 0.03 * 1.0`).
+/// Maximum hover/cast pulse scale factor applied to a spell icon ([`acting_icon_boost`] at its
+/// peak); [`compute_icon_layout`] reserves room for it.
 pub const MAX_ICON_HOVER_BOOST: f32 = 1.09;
+
+/// Icon scale for an acting (casting / using) slot as `pulse` swings `0.0..=1.0`: from `1.06` up
+/// to [`MAX_ICON_HOVER_BOOST`].
+pub fn acting_icon_boost(pulse: f32) -> f32 {
+    MAX_ICON_HOVER_BOOST - 0.03 * (1.0 - pulse.clamp(0.0, 1.0))
+}
 
 /// Pure per-pad spell icon placement and size budget computed for a pad's zones.
 #[derive(Debug, Clone, PartialEq)]
@@ -269,20 +276,21 @@ impl PadAssignment {
         matches!(self, PadAssignment::Disabled)
     }
 
-    pub fn primary_for(category: PadCategory) -> Self {
-        match category {
-            PadCategory::Spells => PadAssignment::Spells,
-            PadCategory::Consumables => PadAssignment::Consumables,
-            PadCategory::Hardswaps => PadAssignment::Hardswaps,
-        }
-    }
-
     pub fn overflow_for(category: PadCategory) -> Self {
         match category {
             PadCategory::Spells => PadAssignment::SpellOverflow,
             PadCategory::Consumables => PadAssignment::ConsumableOverflow,
             PadCategory::Hardswaps => PadAssignment::HardswapOverflow,
         }
+    }
+}
+
+/// Pad that wins ties between the two pads: Left only when it is primary and Right is not.
+pub fn priority_pad(left_assignment: PadAssignment, right_assignment: PadAssignment) -> PadSide {
+    if left_assignment.is_primary() && !right_assignment.is_primary() {
+        PadSide::Left
+    } else {
+        PadSide::Right
     }
 }
 
@@ -296,13 +304,7 @@ pub fn preferred_pad_for_category(
     let r_cat = right_assignment.category() == Some(category);
     let l_cat = left_assignment.category() == Some(category);
     match (r_cat, l_cat) {
-        (true, true) => {
-            if left_assignment.is_primary() && !right_assignment.is_primary() {
-                Some(PadSide::Left)
-            } else {
-                Some(PadSide::Right)
-            }
-        }
+        (true, true) => Some(priority_pad(left_assignment, right_assignment)),
         (true, false) => Some(PadSide::Right),
         (false, true) => Some(PadSide::Left),
         (false, false) => None,
@@ -320,8 +322,6 @@ pub enum ZoneGeometry {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PadZoneSpec {
-    pub zone_index: usize,
-    pub short_dir: &'static str,
     pub geometry: ZoneGeometry,
 }
 
@@ -458,8 +458,6 @@ pub fn dynamic_zones(spell_count: usize, rotate_half_step: bool) -> Vec<PadZoneS
     match spell_count {
         0 => Vec::new(),
         1 => vec![PadZoneSpec {
-            zone_index: 0,
-            short_dir: "ALL",
             geometry: ZoneGeometry::FullPad,
         }],
         n => {
@@ -467,8 +465,6 @@ pub fn dynamic_zones(spell_count: usize, rotate_half_step: bool) -> Vec<PadZoneS
             let offset = zone_rotation_offset_deg(n, rotate_half_step);
             (0..n)
                 .map(|i| PadZoneSpec {
-                    zone_index: i,
-                    short_dir: short_dir_label(n, i, rotate_half_step),
                     geometry: ZoneGeometry::Wedge {
                         center_deg: (i as f32 * step + offset).rem_euclid(360.0),
                         span_deg: step,
@@ -476,45 +472,6 @@ pub fn dynamic_zones(spell_count: usize, rotate_half_step: bool) -> Vec<PadZoneS
                 })
                 .collect()
         }
-    }
-}
-
-fn short_dir_label(total: usize, index: usize, rotate_half_step: bool) -> &'static str {
-    if rotate_half_step {
-        return match total {
-            2 => match index {
-                0 => "RIGHT",
-                1 => "LEFT",
-                _ => "",
-            },
-            4 => match index {
-                0 => "NE",
-                1 => "SE",
-                2 => "SW",
-                3 => "NW",
-                _ => "",
-            },
-            _ => "",
-        };
-    }
-    match total {
-        2 => match index {
-            0 => "TOP",
-            1 => "BOT",
-            _ => "",
-        },
-        4 => match index {
-            0 => "N",
-            1 => "E",
-            2 => "S",
-            3 => "W",
-            _ => "",
-        },
-        8 => {
-            const DIRS: [&str; 8] = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"];
-            DIRS.get(index).copied().unwrap_or("")
-        }
-        _ => "",
     }
 }
 
@@ -589,9 +546,15 @@ fn shortest_angular_distance_deg(a: f32, b: f32) -> f32 {
 ///
 /// `corner_ratio` is the corner radius as a fraction of full side length (`0.0..=0.5`).
 pub fn ray_rounded_square_distance(angle_deg: f32, corner_ratio: f32) -> f32 {
-    let rad = angle_deg.to_radians();
-    let ax = rad.sin().abs();
-    let ay = (-rad.cos()).abs();
+    let (sin, cos) = angle_deg.to_radians().sin_cos();
+    ray_distance_along(sin, cos, corner_ratio)
+}
+
+/// [`ray_rounded_square_distance`] along the unit direction `(dx, dy)`; only the magnitudes of
+/// the components matter, since the rounded square is symmetric about both axes.
+fn ray_distance_along(dx: f32, dy: f32, corner_ratio: f32) -> f32 {
+    let ax = dx.abs();
+    let ay = dy.abs();
     let t_box = 1.0 / ax.max(ay);
 
     let c = (corner_ratio.clamp(0.0, 0.5)) * 2.0;
@@ -612,9 +575,9 @@ pub fn ray_rounded_square_distance(angle_deg: f32, corner_ratio: f32) -> f32 {
 /// Returns the normalized point `[x, y]` in `[-1, 1] x [-1, 1]` where the ray at `angle_deg`
 /// intersects the rounded-square trackpad perimeter.
 pub fn rounded_square_boundary_point(angle_deg: f32, corner_ratio: f32) -> [f32; 2] {
-    let rad = angle_deg.to_radians();
-    let dist = ray_rounded_square_distance(angle_deg, corner_ratio);
-    [rad.sin() * dist, -rad.cos() * dist]
+    let (sin, cos) = angle_deg.to_radians().sin_cos();
+    let dist = ray_distance_along(sin, cos, corner_ratio);
+    [sin * dist, -cos * dist]
 }
 
 /// Clamps a raw normalized touchpad sample `(x, y)` cleanly inside the rounded-square trackpad
@@ -630,7 +593,7 @@ pub fn clamp_to_rounded_square(x: f32, y: f32, corner_ratio: f32) -> [f32; 2] {
     if cx.abs() > k && cy.abs() > k {
         // Project radially so the on-screen cursor angle always matches `resolve_zone`.
         let r = (cx * cx + cy * cy).sqrt();
-        let d = ray_rounded_square_distance(cx.atan2(-cy).to_degrees(), corner_ratio);
+        let d = ray_distance_along(cx / r, cy / r, corner_ratio);
         if r > d {
             return [cx * (d / r), cy * (d / r)];
         }
@@ -639,45 +602,36 @@ pub fn clamp_to_rounded_square(x: f32, y: f32, corner_ratio: f32) -> [f32; 2] {
 }
 
 /// Samples ordered angles `(angle_deg, [x, y])` along the rounded-square perimeter for a sector
-/// spanning `[start_deg, end_deg]`, preserving exact endpoints and any diagonal corners inside.
+/// spanning `[start_deg, end_deg]` (`start_deg <= end_deg`), preserving exact endpoints and any
+/// diagonal corners inside.
 pub fn rounded_square_sector_samples(
     start_deg: f32,
     end_deg: f32,
     corner_ratio: f32,
 ) -> Vec<(f32, [f32; 2])> {
-    let span = (end_deg - start_deg).abs();
+    let span = end_deg - start_deg;
     let steps = (span / 4.0).ceil().clamp(6.0, 64.0) as usize;
     let mut angles = Vec::with_capacity(steps + 5);
     for i in 0..=steps {
         let t = i as f32 / steps as f32;
-        angles.push(start_deg + (end_deg - start_deg) * t);
+        angles.push(start_deg + span * t);
     }
 
     // Include exact 45-degree diagonal corners inside `(start_deg, end_deg)` so sharp/low-radius
     // corners never clip off vertices.
-    let lo = start_deg.min(end_deg);
-    let hi = start_deg.max(end_deg);
-    let k_start = ((lo - 45.0) / 90.0).floor() as i32;
-    let k_end = ((hi - 45.0) / 90.0).ceil() as i32;
+    let k_start = ((start_deg - 45.0) / 90.0).floor() as i32;
+    let k_end = ((end_deg - 45.0) / 90.0).ceil() as i32;
     for k in k_start..=k_end {
         let corner = 45.0 + 90.0 * k as f32;
-        if corner > lo + 0.05 && corner < hi - 0.05 {
+        if corner > start_deg + 0.05 && corner < end_deg - 0.05 {
             angles.push(corner);
         }
     }
 
     angles.sort_by(|a, b| a.total_cmp(b));
-    let mut deduped: Vec<f32> = Vec::with_capacity(angles.len());
-    for a in angles {
-        if deduped.last().is_none_or(|&prev| (a - prev).abs() > 0.02) {
-            deduped.push(a);
-        }
-    }
-    if end_deg < start_deg {
-        deduped.reverse();
-    }
+    angles.dedup_by(|a, prev| (*a - *prev).abs() <= 0.02);
 
-    deduped
+    angles
         .into_iter()
         .map(|a| (a, rounded_square_boundary_point(a, corner_ratio)))
         .collect()
@@ -699,6 +653,13 @@ fn min_dist_origin_to_square(cx: f32, cy: f32, half_side: f32) -> f32 {
 /// 1. Every icon's peak-boosted bounding square clears the center deadzone (`inner_r`) so Elden
 ///    Ring's stock spell slot remains unobstructed when centered behind the deadzone.
 /// 2. No two spell icons can ever overlap each other.
+///
+/// The per-zone-count minimum side is a target, not a guarantee. When neighbors sit too close
+/// for the target size, the shrink loop lowers the side and re-places every icon for the smaller
+/// side, which moves icons inward (they need less push to clear the deadzone), tightens their
+/// spacing and shrinks them again. After three passes the side can end below both the minimum
+/// and what the first placement allowed (4 zones at size 70: 51.3 px against a 64 px minimum,
+/// where the first placement allowed 57.2). Changing that changes tuned visuals; see ticket 38.
 pub fn compute_icon_layout(
     zones: &[PadZoneSpec],
     half: f32,
@@ -723,91 +684,46 @@ pub fn compute_icon_layout(
         };
     }
 
-    let desired_ratio = match n {
-        2 => 0.66,
-        3 => 0.74,
-        4 => 0.70,
-        5 => 0.62,
-        6 => 0.56,
-        7 => 0.50,
-        8 => 0.46,
-        _ => 0.38,
+    // (Desired side as a fraction of `half`, minimum side at `scale = 1`) per zone count.
+    let (desired_ratio, min_desired) = match n {
+        2 => (0.66, 72.0),
+        3 => (0.74, 68.0),
+        4 => (0.70, 64.0),
+        5 => (0.62, 56.0),
+        6 => (0.56, 50.0),
+        7 => (0.50, 44.0),
+        8 => (0.46, 40.0),
+        _ => (0.38, 32.0),
     };
-    let min_desired = match n {
-        2 => 72.0,
-        3 => 68.0,
-        4 => 64.0,
-        5 => 56.0,
-        6 => 50.0,
-        7 => 44.0,
-        8 => 40.0,
-        _ => 32.0,
-    } * scale;
-    let target_side = (half * desired_ratio).max(min_desired).min(150.0 * scale);
+    let target_side = (half * desired_ratio)
+        .max(min_desired * scale)
+        .min(150.0 * scale);
 
     let dz_margin = 3.5 * scale;
     let pair_gap = 4.0 * scale;
-    let clamped_inner_r = inner_r.max(0.0);
+    let inner_r = inner_r.max(0.0);
 
     let place_for_side = |side: f32| -> Vec<[f32; 2]> {
-        let peak_hs = side * MAX_ICON_HOVER_BOOST * 0.5;
+        let peak_half = side * MAX_ICON_HOVER_BOOST * 0.5;
         zones
             .iter()
             .map(|spec| match spec.geometry {
                 ZoneGeometry::FullPad => [0.0, 0.0],
                 ZoneGeometry::Wedge { center_deg, .. } => {
-                    let rad = center_deg.to_radians();
-                    let ux = rad.sin();
-                    let uy = -rad.cos();
-                    let outer_r = half * ray_rounded_square_distance(center_deg, corner_ratio);
-                    let mut r = if clamped_inner_r > 0.0 {
-                        clamped_inner_r + (outer_r - clamped_inner_r).max(0.0) * 0.58
-                    } else {
-                        outer_r * 0.67
-                    };
-                    if clamped_inner_r > 0.0 {
-                        let target_clear = clamped_inner_r + dz_margin;
-                        if min_dist_origin_to_square(ux * r, uy * r, peak_hs) < target_clear {
-                            let mut lo = r;
-                            let mut hi = target_clear + peak_hs * std::f32::consts::SQRT_2 + 1.0;
-                            for _ in 0..16 {
-                                let mid = 0.5 * (lo + hi);
-                                if min_dist_origin_to_square(ux * mid, uy * mid, peak_hs)
-                                    < target_clear
-                                {
-                                    lo = mid;
-                                } else {
-                                    hi = mid;
-                                }
-                            }
-                            r = hi;
-                        }
-                    }
+                    let (ux, cos) = center_deg.to_radians().sin_cos();
+                    let uy = -cos;
+                    let outer_r = half * ray_distance_along(ux, uy, corner_ratio);
+                    let r = icon_radius([ux, uy], outer_r, inner_r, dz_margin, peak_half);
                     [ux * r, uy * r]
                 }
             })
             .collect()
     };
 
-    let min_pairwise_chebyshev = |pts: &[[f32; 2]]| -> f32 {
-        let mut best = f32::INFINITY;
-        for i in 0..pts.len() {
-            for j in (i + 1)..pts.len() {
-                let cheb = (pts[i][0] - pts[j][0])
-                    .abs()
-                    .max((pts[i][1] - pts[j][1]).abs());
-                best = best.min(cheb);
-            }
-        }
-        best
-    };
-
     let mut side = target_side;
     for _ in 0..3 {
-        let offsets = place_for_side(side);
-        let min_cheb = min_pairwise_chebyshev(&offsets);
-        let max_allowed_boosted = (min_cheb - pair_gap).max(min_cheb * 0.90).max(1.0);
-        let max_base = max_allowed_boosted / MAX_ICON_HOVER_BOOST;
+        let min_cheb = min_pairwise_chebyshev(&place_for_side(side));
+        let max_base = max_boosted_for_spacing(min_cheb, pair_gap) / MAX_ICON_HOVER_BOOST;
         if side <= max_base + 0.05 {
             break;
         }
@@ -815,10 +731,7 @@ pub fn compute_icon_layout(
     }
 
     let offsets = place_for_side(side);
-    let min_cheb = min_pairwise_chebyshev(&offsets);
-    let max_boosted_side = (min_cheb - pair_gap)
-        .max(min_cheb * 0.90)
-        .max(1.0)
+    let max_boosted_side = max_boosted_for_spacing(min_pairwise_chebyshev(&offsets), pair_gap)
         .min(target_side * MAX_ICON_HOVER_BOOST);
     let base_side = side.min(max_boosted_side / MAX_ICON_HOVER_BOOST);
 
@@ -827,6 +740,51 @@ pub fn compute_icon_layout(
         base_side,
         max_boosted_side,
     }
+}
+
+/// Distance from the pad center at which to place an icon along the unit direction `dir`: 58% of
+/// the way from `inner_r` to the pad edge `outer_r` (67% of `outer_r` without a deadzone), pushed
+/// outward until the icon's peak-boosted square (half-side `peak_half`) clears
+/// `inner_r + dz_margin`.
+fn icon_radius(dir: [f32; 2], outer_r: f32, inner_r: f32, dz_margin: f32, peak_half: f32) -> f32 {
+    if inner_r <= 0.0 {
+        return outer_r * 0.67;
+    }
+    let r = inner_r + (outer_r - inner_r).max(0.0) * 0.58;
+    let target_clear = inner_r + dz_margin;
+    let clears = |r: f32| min_dist_origin_to_square(dir[0] * r, dir[1] * r, peak_half) >= target_clear;
+    if clears(r) {
+        return r;
+    }
+    // Bisect for the smallest clearing radius between `r` and one that clears by construction.
+    let mut lo = r;
+    let mut hi = target_clear + peak_half * std::f32::consts::SQRT_2 + 1.0;
+    for _ in 0..16 {
+        let mid = 0.5 * (lo + hi);
+        if clears(mid) {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    hi
+}
+
+/// Smallest Chebyshev (max of |dx|, |dy|) distance between any two icon centers in `pts`.
+fn min_pairwise_chebyshev(pts: &[[f32; 2]]) -> f32 {
+    let mut best = f32::INFINITY;
+    for (i, a) in pts.iter().enumerate() {
+        for b in &pts[i + 1..] {
+            best = best.min((a[0] - b[0]).abs().max((a[1] - b[1]).abs()));
+        }
+    }
+    best
+}
+
+/// Largest peak-boosted icon side for icon centers `min_cheb` apart (Chebyshev): keeps a
+/// `pair_gap` between neighbors, or 10% of `min_cheb` when that is the smaller gap.
+fn max_boosted_for_spacing(min_cheb: f32, pair_gap: f32) -> f32 {
+    (min_cheb - pair_gap).max(min_cheb * 0.90).max(1.0)
 }
 
 /// Input activity for one touchpad when deciding which pad occupies the tap-to-show overlay.
@@ -863,7 +821,7 @@ pub fn select_shared_overlay_pad(
     let right_eligible = !right_assignment.is_disabled() && right.has_items;
     let left_eligible = !left_assignment.is_disabled() && left.has_items;
 
-    let left_first = left_assignment.is_primary() && !right_assignment.is_primary();
+    let left_first = priority_pad(left_assignment, right_assignment) == PadSide::Left;
     let (primary, secondary, p, s, p_elig, s_elig) = if left_first {
         (
             PadSide::Left,
@@ -1050,56 +1008,6 @@ pub fn ease_out_fade_alpha(elapsed_ms: f32, fade_out_ms: f32, base_opacity: f32)
     (remaining * remaining * base).clamp(0.0, 1.0)
 }
 
-/// A single non-empty attuned spell entry compacted from `EquipMagicData.entries[14]`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SpellSlotRef {
-    pub compact_index: usize,
-    pub raw_slot_index: usize,
-    pub param_id: i32,
-}
-
-/// Compacts raw `EquipMagicData.entries` (skipping `-1` empty and multi-slot continuation
-/// holes) so every touchpad zone maps to a real attuned spell with its true `raw_slot_index`.
-pub fn compact_attuned_spells(raw_param_ids: &[i32]) -> Vec<SpellSlotRef> {
-    let mut out = Vec::new();
-    for (raw_idx, &param_id) in raw_param_ids.iter().enumerate() {
-        if param_id > 0 {
-            out.push(SpellSlotRef {
-                compact_index: out.len(),
-                raw_slot_index: raw_idx,
-                param_id,
-            });
-        }
-    }
-    out
-}
-
-/// A single non-empty equipped Quick Item entry compacted from `ChrAsmEquipEntries.quick_tems[10]`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct QuickItemSlotRef {
-    pub compact_index: usize,
-    pub raw_slot_index: usize,
-    pub param_id: u32,
-}
-
-/// Compacts raw Quick Item slots (skipping `None` / empty belt slots while preserving
-/// equipped items even at `0` quantity so trackpad muscle memory never shifts mid-combat).
-pub fn compact_equipped_items(raw_param_ids: &[Option<u32>]) -> Vec<QuickItemSlotRef> {
-    let mut out = Vec::new();
-    for (raw_idx, &maybe_id) in raw_param_ids.iter().enumerate() {
-        if let Some(param_id) = maybe_id
-            && param_id > 0
-        {
-            out.push(QuickItemSlotRef {
-                compact_index: out.len(),
-                raw_slot_index: raw_idx,
-                param_id,
-            });
-        }
-    }
-    out
-}
-
 /// An equippable weapon entry in Elden Ring's inventory eligible for Hardswaps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WeaponInventoryCandidate {
@@ -1120,33 +1028,20 @@ impl WeaponInventoryCandidate {
     }
 }
 
-/// Selects up to `max_weapons` (clamped to `0..=MAX_HARDSWAP_WEAPONS`) weapons sorted by
-/// `sort_id` **descending** (matching Elden Ring's "Order of Acquisition (Descending)" sort),
-/// breaking ties deterministically by `inventory_slot` then `gaitem_handle`.
-///
-/// Only entries whose upper category nibble is `0` (`ItemCategory::Weapon`) and whose param ID
-/// is non-zero are retained.
+/// Sorts `candidates` by `sort_id` **descending** (matching Elden Ring's "Order of Acquisition
+/// (Descending)" sort), breaking ties deterministically by `inventory_slot` then `gaitem_handle`,
+/// and keeps the first [`MAX_HARDSWAP_WEAPONS`]. Callers pass only hand-equippable weapons.
 pub fn select_recent_weapons(
-    candidates: &[WeaponInventoryCandidate],
-    max_weapons: usize,
+    mut candidates: Vec<WeaponInventoryCandidate>,
 ) -> Vec<WeaponInventoryCandidate> {
-    let cap = max_weapons.min(MAX_HARDSWAP_WEAPONS);
-    if cap == 0 {
-        return Vec::new();
-    }
-    let mut filtered: Vec<WeaponInventoryCandidate> = candidates
-        .iter()
-        .copied()
-        .filter(|c| (c.item_id >> 28) == 0 && (c.item_id & 0x0FFF_FFFF) != 0)
-        .collect();
-    filtered.sort_by(|a, b| {
+    candidates.sort_unstable_by(|a, b| {
         b.sort_id
             .cmp(&a.sort_id)
             .then_with(|| a.inventory_slot.cmp(&b.inventory_slot))
             .then_with(|| a.gaitem_handle.cmp(&b.gaitem_handle))
     });
-    filtered.truncate(cap);
-    filtered
+    candidates.truncate(MAX_HARDSWAP_WEAPONS);
+    candidates
 }
 
 #[cfg(test)]
@@ -1246,7 +1141,7 @@ mod tests {
 
     // Bugs caught: 0, False positives: 0
     #[test]
-    fn half_sector_rotation_aligns_zones_labels_and_wraparound_hysteresis() {
+    fn half_sector_rotation_aligns_zones_and_wraparound_hysteresis() {
         assert_eq!(zone_rotation_offset_deg(0, true), 0.0);
         assert_eq!(zone_rotation_offset_deg(1, true), 0.0);
         assert_eq!(zone_rotation_offset_deg(2, true), 90.0);
@@ -1256,18 +1151,23 @@ mod tests {
         assert_eq!(zone_rotation_offset_deg(4, false), 0.0);
 
         // 2 spells rotated (+90 deg): Right half = zone 0, Left half = zone 1.
-        let two_rot = dynamic_zones(2, true);
-        assert_eq!(two_rot[0].short_dir, "RIGHT");
-        assert_eq!(two_rot[1].short_dir, "LEFT");
+        let centers = |n: usize| -> Vec<f32> {
+            dynamic_zones(n, true)
+                .iter()
+                .map(|z| match z.geometry {
+                    ZoneGeometry::Wedge { center_deg, .. } => center_deg,
+                    ZoneGeometry::FullPad => f32::NAN,
+                })
+                .collect()
+        };
+        assert_eq!(centers(2), vec![90.0, 270.0]);
         assert_eq!(resolve_zone(2, touch(0.8, 0.0), 0.2, 5.0, None, true), Some(0));
         assert_eq!(resolve_zone(2, touch(0.2, -0.8), 0.2, 5.0, None, true), Some(0));
         assert_eq!(resolve_zone(2, touch(-0.8, 0.0), 0.2, 5.0, None, true), Some(1));
         assert_eq!(resolve_zone(2, touch(-0.2, 0.8), 0.2, 5.0, None, true), Some(1));
 
         // 4 spells rotated (+45 deg): NE, SE, SW, NW corner quadrants with cardinal dividers.
-        let four_rot = dynamic_zones(4, true);
-        let dirs: Vec<&str> = four_rot.iter().map(|z| z.short_dir).collect();
-        assert_eq!(dirs, vec!["NE", "SE", "SW", "NW"]);
+        assert_eq!(centers(4), vec![45.0, 135.0, 225.0, 315.0]);
         assert_eq!(resolve_zone(4, touch(0.6, -0.6), 0.2, 5.0, None, true), Some(0));
         assert_eq!(resolve_zone(4, touch(0.6, 0.6), 0.2, 5.0, None, true), Some(1));
         assert_eq!(resolve_zone(4, touch(-0.6, 0.6), 0.2, 5.0, None, true), Some(2));
@@ -1290,14 +1190,11 @@ mod tests {
         for n in [3usize, 5, 8] {
             let zones = dynamic_zones(n, true);
             assert_eq!(zones.len(), n);
-            for spec in &zones {
+            for (i, spec) in zones.iter().enumerate() {
                 if let ZoneGeometry::Wedge { center_deg, .. } = spec.geometry {
                     let rad = center_deg.to_radians();
                     let s = touch(rad.sin() * 0.8, -rad.cos() * 0.8);
-                    assert_eq!(
-                        resolve_zone(n, s, 0.2, 5.0, None, true),
-                        Some(spec.zone_index)
-                    );
+                    assert_eq!(resolve_zone(n, s, 0.2, 5.0, None, true), Some(i));
                 }
             }
         }
@@ -1331,191 +1228,58 @@ mod tests {
     // Bugs caught: 0, False positives: 1
     #[test]
     fn pad_category_slot_slice_covers_all_role_pairings_and_uncapped_primary() {
-        // Primary + Overflow splits at primary_max.
-        assert_eq!(
-            pad_category_slot_slice(
-                PadSide::Right,
-                PadAssignment::SpellOverflow,
-                PadAssignment::Spells,
-                PadCategory::Spells,
-                6,
-                4,
-            ),
-            (0, 4)
-        );
-        assert_eq!(
-            pad_category_slot_slice(
-                PadSide::Left,
-                PadAssignment::SpellOverflow,
-                PadAssignment::Spells,
-                PadCategory::Spells,
-                6,
-                4,
-            ),
-            (4, 2)
-        );
-
-        // Primary WITHOUT matching Overflow receives ALL available slots (never silently drops extras).
-        for other in [
-            PadAssignment::Disabled,
-            PadAssignment::Consumables,
-            PadAssignment::ConsumableOverflow,
-            PadAssignment::Spells,
-        ] {
-            assert_eq!(
-                pad_category_slot_slice(
-                    PadSide::Right,
-                    other,
-                    PadAssignment::Spells,
-                    PadCategory::Spells,
-                    10,
-                    4,
-                ),
-                (0, 10),
-                "primary Spells without SpellOverflow should stay uncapped when Left={other:?}"
-            );
-        }
-        for other in [
-            PadAssignment::Disabled,
-            PadAssignment::Spells,
-            PadAssignment::SpellOverflow,
-            PadAssignment::Consumables,
-        ] {
-            assert_eq!(
-                pad_category_slot_slice(
-                    PadSide::Left,
-                    PadAssignment::Consumables,
-                    other,
-                    PadCategory::Consumables,
-                    8,
-                    4,
-                ),
-                (0, 8),
-                "primary Consumables without ConsumableOverflow should stay uncapped when Right={other:?}"
-            );
-        }
-
-        // Left primary + Right overflow flips cleanly.
-        assert_eq!(
-            pad_category_slot_slice(
-                PadSide::Left,
-                PadAssignment::Spells,
-                PadAssignment::SpellOverflow,
-                PadCategory::Spells,
-                6,
-                4,
-            ),
-            (0, 4)
-        );
-        assert_eq!(
-            pad_category_slot_slice(
-                PadSide::Right,
-                PadAssignment::Spells,
-                PadAssignment::SpellOverflow,
-                PadCategory::Spells,
-                6,
-                4,
-            ),
-            (4, 2)
-        );
-
-        // Overflow WITHOUT Primary still deterministically slices slots after primary_max.
-        assert_eq!(
-            pad_category_slot_slice(
-                PadSide::Left,
-                PadAssignment::SpellOverflow,
-                PadAssignment::Disabled,
-                PadCategory::Spells,
-                6,
-                4,
-            ),
-            (4, 2)
-        );
-
-        // Fewer spells than cap -> overflow pad gets 0.
-        assert_eq!(
-            pad_category_slot_slice(
-                PadSide::Left,
-                PadAssignment::SpellOverflow,
-                PadAssignment::Spells,
-                PadCategory::Spells,
-                2,
-                8,
-            ),
-            (2, 0)
-        );
-
-        // Exhaustively verify every one of the 49 (left, right) pairings across all 3 categories:
+        // Every (left, right) pairing across all 3 categories, with fewer, equal and more items
+        // than the primary cap:
         // - Primary + Overflow of the same category partitions 0..total with zero gap or overlap.
         // - Primary without matching Overflow gets the full 0..total slice.
         // - Identical roles mirror the exact same slice.
         // - Disabled or mismatched-category pads stay empty.
         for left in PadAssignment::ALL {
             for right in PadAssignment::ALL {
-                for cat in [
-                    PadCategory::Spells,
-                    PadCategory::Consumables,
-                    PadCategory::Hardswaps,
+                for (cat, pri, ovf) in [
+                    (
+                        PadCategory::Spells,
+                        PadAssignment::Spells,
+                        PadAssignment::SpellOverflow,
+                    ),
+                    (
+                        PadCategory::Consumables,
+                        PadAssignment::Consumables,
+                        PadAssignment::ConsumableOverflow,
+                    ),
+                    (
+                        PadCategory::Hardswaps,
+                        PadAssignment::Hardswaps,
+                        PadAssignment::HardswapOverflow,
+                    ),
                 ] {
-                    let total = 7;
-                    let cap = 4;
-                    let (ls, ll) = pad_category_slot_slice(
-                        PadSide::Left,
-                        left,
-                        right,
-                        cat,
-                        total,
-                        cap,
-                    );
-                    let (rs, rl) = pad_category_slot_slice(
-                        PadSide::Right,
-                        left,
-                        right,
-                        cat,
-                        total,
-                        cap,
-                    );
-                    assert!(ls + ll <= total);
-                    assert!(rs + rl <= total);
-
-                    let pri = PadAssignment::primary_for(cat);
-                    let ovf = PadAssignment::overflow_for(cat);
-                    match (left == pri, left == ovf, right == pri, right == ovf) {
-                        (true, _, _, true) => {
-                            assert_eq!((ls, ll), (0, cap));
-                            assert_eq!((rs, rl), (cap, total - cap));
-                        }
-                        (_, true, true, _) => {
-                            assert_eq!((rs, rl), (0, cap));
-                            assert_eq!((ls, ll), (cap, total - cap));
-                        }
-                        (true, _, true, _) => {
-                            assert_eq!((ls, ll), (0, total));
-                            assert_eq!((rs, rl), (0, total));
-                        }
-                        (_, true, _, true) => {
-                            assert_eq!((ls, ll), (cap, total - cap));
-                            assert_eq!((rs, rl), (cap, total - cap));
-                        }
-                        (true, _, false, false) => {
-                            assert_eq!((ls, ll), (0, total));
-                            assert_eq!((rs, rl), (0, 0));
-                        }
-                        (false, false, true, _) => {
-                            assert_eq!((ls, ll), (0, 0));
-                            assert_eq!((rs, rl), (0, total));
-                        }
-                        (_, true, false, false) => {
-                            assert_eq!((ls, ll), (cap, total - cap));
-                            assert_eq!((rs, rl), (0, 0));
-                        }
-                        (false, false, _, true) => {
-                            assert_eq!((ls, ll), (0, 0));
-                            assert_eq!((rs, rl), (cap, total - cap));
-                        }
-                        (false, false, false, false) => {
-                            assert_eq!((ls, ll), (0, 0));
-                            assert_eq!((rs, rl), (0, 0));
+                    for total in [0, 2, 4, 7, 14] {
+                        for cap in [1, 4, 12] {
+                            let slice =
+                                |pad| pad_category_slot_slice(pad, left, right, cat, total, cap);
+                            let (l, r) = (slice(PadSide::Left), slice(PadSide::Right));
+                            let split = total.min(cap);
+                            let all = (0, total);
+                            let head = (0, split);
+                            let tail = (split, total - split);
+                            let none = (0, 0);
+                            let roles = (left == pri, left == ovf, right == pri, right == ovf);
+                            let expected = match roles {
+                                (true, _, _, true) => (head, tail),
+                                (_, true, true, _) => (tail, head),
+                                (true, _, true, _) => (all, all),
+                                (_, true, _, true) => (tail, tail),
+                                (true, _, false, false) => (all, none),
+                                (false, false, true, _) => (none, all),
+                                (_, true, false, false) => (tail, none),
+                                (false, false, _, true) => (none, tail),
+                                (false, false, false, false) => (none, none),
+                            };
+                            assert_eq!(
+                                (l, r),
+                                expected,
+                                "left={left:?} right={right:?} cat={cat:?} total={total} cap={cap}"
+                            );
                         }
                     }
                 }
@@ -1755,94 +1519,6 @@ mod tests {
 
     // Bugs caught: 0, False positives: 0
     #[test]
-    fn compact_attuned_spells_skips_multislot_continuation_holes() {
-        let raw = [4000, 4361, -1, 4200, -1, -1, 6700, -1, -1, -1, -1, -1, -1, -1];
-        let compacted = compact_attuned_spells(&raw);
-        assert_eq!(compacted.len(), 4);
-        assert_eq!(
-            compacted[0],
-            SpellSlotRef {
-                compact_index: 0,
-                raw_slot_index: 0,
-                param_id: 4000
-            }
-        );
-        assert_eq!(
-            compacted[1],
-            SpellSlotRef {
-                compact_index: 1,
-                raw_slot_index: 1,
-                param_id: 4361
-            }
-        );
-        assert_eq!(
-            compacted[2],
-            SpellSlotRef {
-                compact_index: 2,
-                raw_slot_index: 3,
-                param_id: 4200
-            }
-        );
-        assert_eq!(
-            compacted[3],
-            SpellSlotRef {
-                compact_index: 3,
-                raw_slot_index: 6,
-                param_id: 6700
-            }
-        );
-    }
-
-    // Bugs caught: 0, False positives: 0
-    #[test]
-    fn compact_equipped_items_skips_gaps_and_preserves_belt_order() {
-        let raw = [
-            Some(1014),
-            None,
-            Some(1064),
-            Some(250),
-            Some(0),
-            None,
-            Some(1700),
-            None,
-            None,
-            Some(130),
-        ];
-        let compacted = compact_equipped_items(&raw);
-        assert_eq!(
-            compacted,
-            vec![
-                QuickItemSlotRef {
-                    compact_index: 0,
-                    raw_slot_index: 0,
-                    param_id: 1014,
-                },
-                QuickItemSlotRef {
-                    compact_index: 1,
-                    raw_slot_index: 2,
-                    param_id: 1064,
-                },
-                QuickItemSlotRef {
-                    compact_index: 2,
-                    raw_slot_index: 3,
-                    param_id: 250,
-                },
-                QuickItemSlotRef {
-                    compact_index: 3,
-                    raw_slot_index: 6,
-                    param_id: 1700,
-                },
-                QuickItemSlotRef {
-                    compact_index: 4,
-                    raw_slot_index: 9,
-                    param_id: 130,
-                },
-            ]
-        );
-    }
-
-    // Bugs caught: 0, False positives: 0
-    #[test]
     fn rounded_square_ray_intersection_matches_edges_corners_and_limits() {
         // Cardinal axes always hit flat edges at distance 1.0 regardless of corner ratio.
         for deg in [0.0_f32, 90.0, 180.0, 270.0] {
@@ -1906,13 +1582,16 @@ mod tests {
     // Bugs caught: 0, False positives: 0
     #[test]
     fn shared_overlay_prefers_primary_on_simultaneous_hold_and_handles_fade_ties() {
-        let active = |touched: bool, fade_alpha: f32| PadOverlayActivity {
-            has_items: true,
-            touched,
-            acting: false,
-            fade_alpha,
-            last_touch_seq: 0,
+        let pad = |touched: bool, acting: bool, fade_alpha: f32, last_touch_seq: u64| {
+            PadOverlayActivity {
+                has_items: true,
+                touched,
+                acting,
+                fade_alpha,
+                last_touch_seq,
+            }
         };
+        let active = |touched: bool, fade_alpha: f32| pad(touched, false, fade_alpha, 0);
         let empty = PadOverlayActivity::default();
 
         let r_pri_l_ovf = (PadAssignment::SpellOverflow, PadAssignment::Spells);
@@ -1994,10 +1673,7 @@ mod tests {
                 PadAssignment::SpellOverflow,
                 PadOverlayActivity {
                     has_items: false,
-                    touched: true,
-                    acting: false,
-                    fade_alpha: 0.92,
-                    last_touch_seq: 1,
+                    ..pad(true, false, 0.92, 1)
                 },
                 active(true, 0.92),
                 0.92
@@ -2012,10 +1688,7 @@ mod tests {
                 r_pri_l_ovf.1,
                 PadOverlayActivity {
                     has_items: false,
-                    touched: true,
-                    acting: false,
-                    fade_alpha: 0.92,
-                    last_touch_seq: 1,
+                    ..pad(true, false, 0.92, 1)
                 },
                 active(false, 0.0),
                 0.92
@@ -2032,20 +1705,8 @@ mod tests {
             select_shared_overlay_pad(
                 PadAssignment::Consumables,
                 PadAssignment::Spells,
-                PadOverlayActivity {
-                    has_items: true,
-                    touched: false,
-                    acting: true,
-                    fade_alpha: 0.0,
-                    last_touch_seq: 1,
-                },
-                PadOverlayActivity {
-                    has_items: true,
-                    touched: true,
-                    acting: false,
-                    fade_alpha: 0.92,
-                    last_touch_seq: 5,
-                },
+                pad(false, true, 0.0, 1),
+                pad(true, false, 0.92, 5),
                 0.92
             ),
             Some((PadSide::Left, 0.92))
@@ -2057,20 +1718,8 @@ mod tests {
             select_shared_overlay_pad(
                 PadAssignment::Consumables,
                 PadAssignment::Spells,
-                PadOverlayActivity {
-                    has_items: true,
-                    touched: true,
-                    acting: false,
-                    fade_alpha: 0.92,
-                    last_touch_seq: 4,
-                },
-                PadOverlayActivity {
-                    has_items: true,
-                    touched: true,
-                    acting: false,
-                    fade_alpha: 0.92,
-                    last_touch_seq: 2,
-                },
+                pad(true, false, 0.92, 4),
+                pad(true, false, 0.92, 2),
                 0.92
             ),
             Some((PadSide::Left, 0.92))
@@ -2079,20 +1728,8 @@ mod tests {
             select_shared_overlay_pad(
                 PadAssignment::Consumables,
                 PadAssignment::Spells,
-                PadOverlayActivity {
-                    has_items: true,
-                    touched: true,
-                    acting: false,
-                    fade_alpha: 0.92,
-                    last_touch_seq: 3,
-                },
-                PadOverlayActivity {
-                    has_items: true,
-                    touched: true,
-                    acting: false,
-                    fade_alpha: 0.92,
-                    last_touch_seq: 3,
-                },
+                pad(true, false, 0.92, 3),
+                pad(true, false, 0.92, 3),
                 0.92
             ),
             Some((PadSide::Right, 0.92))
@@ -2102,20 +1739,8 @@ mod tests {
             select_shared_overlay_pad(
                 PadAssignment::ConsumableOverflow,
                 PadAssignment::Consumables,
-                PadOverlayActivity {
-                    has_items: true,
-                    touched: true,
-                    acting: false,
-                    fade_alpha: 0.92,
-                    last_touch_seq: 10,
-                },
-                PadOverlayActivity {
-                    has_items: true,
-                    touched: true,
-                    acting: false,
-                    fade_alpha: 0.92,
-                    last_touch_seq: 1,
-                },
+                pad(true, false, 0.92, 10),
+                pad(true, false, 0.92, 1),
                 0.92
             ),
             Some((PadSide::Right, 0.92))
@@ -2126,20 +1751,8 @@ mod tests {
             select_shared_overlay_pad(
                 PadAssignment::Consumables,
                 PadAssignment::SpellOverflow,
-                PadOverlayActivity {
-                    has_items: true,
-                    touched: true,
-                    acting: false,
-                    fade_alpha: 0.92,
-                    last_touch_seq: 2,
-                },
-                PadOverlayActivity {
-                    has_items: true,
-                    touched: true,
-                    acting: false,
-                    fade_alpha: 0.92,
-                    last_touch_seq: 9,
-                },
+                pad(true, false, 0.92, 2),
+                pad(true, false, 0.92, 9),
                 0.92
             ),
             Some((PadSide::Right, 0.92))
@@ -2148,20 +1761,8 @@ mod tests {
             select_shared_overlay_pad(
                 PadAssignment::Consumables,
                 PadAssignment::SpellOverflow,
-                PadOverlayActivity {
-                    has_items: true,
-                    touched: true,
-                    acting: false,
-                    fade_alpha: 0.92,
-                    last_touch_seq: 4,
-                },
-                PadOverlayActivity {
-                    has_items: true,
-                    touched: true,
-                    acting: false,
-                    fade_alpha: 0.92,
-                    last_touch_seq: 4,
-                },
+                pad(true, false, 0.92, 4),
+                pad(true, false, 0.92, 4),
                 0.92
             ),
             Some((PadSide::Left, 0.92))
@@ -2230,8 +1831,9 @@ mod tests {
         }
 
         // Default Right Armament slot (0.146, 0.841) stays unshifted at default size, while the
-        // Left Armament slot (0.047, 0.841) is clamped right just enough to keep the left edge
-        // inside the viewport without shifting Y.
+        // Left Armament slot (0.047, 0.841) is clamped right just enough to keep the West icon
+        // inside the viewport without shifting Y (README quotes these numbers, including the
+        // smaller sizes below: x ~= 106 px at size 85, unshifted at 70).
         let layout4 = compute_icon_layout(
             &dynamic_zones(4, false),
             half,
@@ -2251,13 +1853,34 @@ mod tests {
         let clamped_lh =
             clamp_wheel_center_to_viewport(left_wep_anchor, half, &layout4, disp_w, disp_h, scale);
         assert!(
-            clamped_lh[0] > left_wep_anchor[0] && clamped_lh[0] - half >= 4.0 - 1e-3,
-            "Left Armament default anchor should clamp right to stay on-screen: got {clamped_lh:?}"
+            (clamped_lh[0] - 132.0).abs() < 1.0,
+            "Left Armament at size 110 should clamp to x ~= 132 px (0.069): got {clamped_lh:?}"
         );
         assert!(
             (clamped_lh[1] - left_wep_anchor[1]).abs() < 1e-4,
             "Left Armament default Y should stay unshifted: got {clamped_lh:?}"
         );
+        for (small_half, expected_x) in [(85.0_f32, 106.0_f32), (70.0, left_wep_anchor[0])] {
+            let layout4_small = compute_icon_layout(
+                &dynamic_zones(4, false),
+                small_half,
+                small_half * DEFAULT_CENTER_DEADZONE,
+                DEFAULT_TRACKPAD_CORNER_RATIO,
+                scale,
+            );
+            let clamped_lh_small = clamp_wheel_center_to_viewport(
+                left_wep_anchor,
+                small_half,
+                &layout4_small,
+                disp_w,
+                disp_h,
+                scale,
+            );
+            assert!(
+                (clamped_lh_small[0] - expected_x).abs() < 1.0,
+                "Left Armament at size {small_half} should clamp to x ~= {expected_x} px: got {clamped_lh_small:?}"
+            );
+        }
 
         // Degenerate tiny viewport centers gracefully without panicking or inverting clamp bounds.
         let tiny = clamp_wheel_center_to_viewport(item_anchor, half, &layout4, 120.0, 120.0, scale);
@@ -2349,7 +1972,7 @@ mod tests {
 
     // Bugs caught: 0, False positives: 0
     #[test]
-    fn select_recent_weapons_sorts_descending_filters_non_weapons_and_caps_at_10() {
+    fn select_recent_weapons_sorts_descending_breaks_ties_and_caps_at_10() {
         let mk = |slot: u32, handle: u32, item_id: u32, sort_id: u32| WeaponInventoryCandidate {
             inventory_slot: slot,
             gaitem_handle: handle,
@@ -2359,41 +1982,29 @@ mod tests {
         let mut pool = vec![
             mk(500, 0x8000_0001, 3_000_025, 100), // Claymore +25 (older)
             mk(501, 0x8000_0002, 3_000_025, 250), // Duplicate Claymore +25 (newer, distinct handle)
-            mk(502, 0x8000_0003, 0x1000_0000 | 10_000, 999),    // Protector (filtered out!)
-            mk(503, 0x8000_0004, 0x4000_0000 | 1_014, 998),     // Goods (filtered out!)
-            mk(504, 0x8000_0005, 0x0000_0000, 997),             // Zero weapon param_id (filtered out!)
-            mk(510, 0x8000_0010, 3_050_000, 200),               // Tie sort_id=200, slot 510
-            mk(505, 0x8000_0011, 3_060_000, 200),               // Tie sort_id=200, slot 505 (wins tie)
+            mk(510, 0x8000_0010, 3_050_000, 200), // Tie sort_id=200, slot 510
+            mk(505, 0x8000_0011, 3_060_000, 200), // Tie sort_id=200, slot 505 (wins tie)
         ];
-        // Add 9 more valid weapons so total valid weapons > 10.
-        for i in 0..9u32 {
-            pool.push(mk(600 + i, 0x8000_0100 + i, 1_000_000 + i * 100, 300 + i));
-        }
 
-        assert!(select_recent_weapons(&pool, 0).is_empty());
-
-        // Capped at 10 even if caller asks for 20.
-        let top10 = select_recent_weapons(&pool, 20);
-        assert_eq!(top10.len(), MAX_HARDSWAP_WEAPONS);
-        // Most recent (sort_id 308 down to 300 = 9 items), then sort_id 250 (duplicate Claymore).
-        assert_eq!(top10[0].sort_id, 308);
-        assert_eq!(top10[8].sort_id, 300);
-        assert_eq!(top10[9].gaitem_handle, 0x8000_0002);
-        assert_eq!(top10[9].sort_id, 250);
-
-        // Smaller cap returns exact prefix; verify tiebreak ordering on a smaller pool.
-        let tie_pool = vec![
-            mk(510, 0x8000_0010, 3_050_000, 200),
-            mk(505, 0x8000_0011, 3_060_000, 200),
-            mk(500, 0x8000_0001, 3_000_025, 100),
-            mk(501, 0x8000_0002, 3_000_025, 250),
-        ];
-        let top4 = select_recent_weapons(&tie_pool, 4);
-        let handles: Vec<u32> = top4.iter().map(|c| c.gaitem_handle).collect();
+        // Fewer than 10 weapons: all kept, newest first, ties broken by inventory slot.
+        let handles: Vec<u32> = select_recent_weapons(pool.clone())
+            .iter()
+            .map(|c| c.gaitem_handle)
+            .collect();
         assert_eq!(
             handles,
             vec![0x8000_0002, 0x8000_0011, 0x8000_0010, 0x8000_0001]
         );
+
+        // 9 newer weapons push the total past 10; only the 10 most recent remain.
+        for i in 0..9u32 {
+            pool.push(mk(600 + i, 0x8000_0100 + i, 1_000_000 + i * 100, 300 + i));
+        }
+        let top10 = select_recent_weapons(pool);
+        assert_eq!(top10.len(), MAX_HARDSWAP_WEAPONS);
+        assert_eq!(top10[0].sort_id, 308);
+        assert_eq!(top10[8].sort_id, 300);
+        assert_eq!(top10[9].gaitem_handle, 0x8000_0002);
     }
 
     // Bugs caught: 0, False positives: 0
@@ -2521,6 +2132,177 @@ mod tests {
             scale,
         );
         assert!(zero_dz.base_side >= 62.0, "zero-dz 4-zone icon was {}", zero_dz.base_side);
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn icon_layout_stays_finite_for_coinciding_zone_centers() {
+        let full = PadZoneSpec {
+            geometry: ZoneGeometry::FullPad,
+        };
+        let layout = compute_icon_layout(&[full, full], 110.0, 44.0, 0.18, 1.0);
+        assert!(layout.offsets.iter().flatten().all(|v| v.is_finite()));
+        assert!(layout.base_side.is_finite() && layout.max_boosted_side.is_finite());
+        assert!(layout.max_boosted_side <= 1.0 + 1e-6);
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn acting_icon_boost_never_exceeds_the_layout_reserve() {
+        assert!((acting_icon_boost(0.0) - 1.06).abs() < 1e-6);
+        assert_eq!(acting_icon_boost(1.0), MAX_ICON_HOVER_BOOST);
+        for i in 0..=20 {
+            assert!(acting_icon_boost(i as f32 / 10.0 - 0.5) <= MAX_ICON_HOVER_BOOST);
+        }
+    }
+
+    /// One line per (size, rotate, zone count) at the default deadzone and corner ratio:
+    /// base side, peak boosted side, and mean icon distance from the pad center.
+    fn icon_layout_table() -> String {
+        let mut out = String::new();
+        for size in [70.0_f32, 85.0, 110.0, 160.0] {
+            for rotate in [false, true] {
+                for n in 1..=14 {
+                    let inner_r = if n >= 2 { size * DEFAULT_CENTER_DEADZONE } else { 0.0 };
+                    let layout = compute_icon_layout(
+                        &dynamic_zones(n, rotate),
+                        size,
+                        inner_r,
+                        DEFAULT_TRACKPAD_CORNER_RATIO,
+                        1.0,
+                    );
+                    let mean_r = layout.offsets.iter().map(|o| o[0].hypot(o[1])).sum::<f32>()
+                        / n as f32;
+                    out.push_str(&format!(
+                        "{size} {} {n:2}: {:.2} {:.2} {:.2}\n",
+                        if rotate { "rot" } else { "std" },
+                        layout.base_side,
+                        layout.max_boosted_side,
+                        mean_r
+                    ));
+                }
+            }
+        }
+        out
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn icon_layout_golden_table() {
+        let golden = "\
+            70 std  1: 75.60 82.40 0.00\n\
+            70 std  2: 72.00 78.48 70.74\n\
+            70 std  3: 68.00 74.12 75.56\n\
+            70 std  4: 51.31 55.92 59.92\n\
+            70 std  5: 50.81 55.38 64.78\n\
+            70 std  6: 49.30 53.73 63.91\n\
+            70 std  7: 32.46 35.38 56.77\n\
+            70 std  8: 37.28 40.63 57.74\n\
+            70 std  9: 26.41 28.79 56.76\n\
+            70 std 10: 27.18 29.63 56.85\n\
+            70 std 11: 22.35 24.36 56.77\n\
+            70 std 12: 17.72 19.32 56.55\n\
+            70 std 13: 19.30 21.04 56.77\n\
+            70 std 14: 19.62 21.39 56.77\n\
+            70 rot  1: 75.60 82.40 0.00\n\
+            70 rot  2: 72.00 78.48 70.74\n\
+            70 rot  3: 68.00 74.12 75.56\n\
+            70 rot  4: 64.00 69.76 80.83\n\
+            70 rot  5: 50.81 55.38 64.78\n\
+            70 rot  6: 49.30 53.73 63.91\n\
+            70 rot  7: 32.46 35.38 56.77\n\
+            70 rot  8: 24.89 27.13 55.71\n\
+            70 rot  9: 26.41 28.79 56.76\n\
+            70 rot 10: 27.18 29.63 56.85\n\
+            70 rot 11: 22.35 24.36 56.77\n\
+            70 rot 12: 22.99 25.06 56.90\n\
+            70 rot 13: 19.30 21.04 56.77\n\
+            70 rot 14: 19.62 21.39 56.77\n\
+            85 std  1: 91.80 100.06 0.00\n\
+            85 std  2: 72.00 78.48 76.74\n\
+            85 std  3: 68.00 74.12 81.91\n\
+            85 std  4: 61.63 67.17 71.17\n\
+            85 std  5: 56.00 61.04 74.02\n\
+            85 std  6: 50.00 54.50 70.50\n\
+            85 std  7: 40.12 43.74 68.94\n\
+            85 std  8: 40.00 43.60 70.11\n\
+            85 std  9: 32.07 34.96 68.92\n\
+            85 std 10: 32.30 35.21 69.03\n\
+            85 std 11: 27.14 29.58 68.94\n\
+            85 std 12: 21.52 23.46 68.66\n\
+            85 std 13: 23.44 25.54 68.94\n\
+            85 std 14: 23.83 25.97 68.94\n\
+            85 rot  1: 91.80 100.06 0.00\n\
+            85 rot  2: 72.00 78.48 76.74\n\
+            85 rot  3: 68.00 74.12 81.91\n\
+            85 rot  4: 64.00 69.76 86.83\n\
+            85 rot  5: 56.00 61.04 74.02\n\
+            85 rot  6: 50.00 54.50 70.50\n\
+            85 rot  7: 40.12 43.74 68.94\n\
+            85 rot  8: 30.23 32.95 67.64\n\
+            85 rot  9: 32.07 34.96 68.92\n\
+            85 rot 10: 32.30 35.21 69.03\n\
+            85 rot 11: 27.14 29.58 68.94\n\
+            85 rot 12: 27.92 30.43 69.10\n\
+            85 rot 13: 23.44 25.54 68.94\n\
+            85 rot 14: 23.83 25.97 68.94\n\
+            110 std  1: 118.80 129.49 0.00\n\
+            110 std  2: 72.60 79.13 87.07\n\
+            110 std  3: 81.40 88.73 100.78\n\
+            110 std  4: 77.00 83.93 89.47\n\
+            110 std  5: 68.20 74.34 92.02\n\
+            110 std  6: 61.60 67.14 88.86\n\
+            110 std  7: 53.01 57.78 89.22\n\
+            110 std  8: 50.60 55.15 90.74\n\
+            110 std  9: 41.80 45.56 89.19\n\
+            110 std 10: 41.80 45.56 89.33\n\
+            110 std 11: 35.35 38.53 89.21\n\
+            110 std 12: 27.85 30.36 88.86\n\
+            110 std 13: 30.33 33.06 89.22\n\
+            110 std 14: 30.84 33.61 89.22\n\
+            110 rot  1: 118.80 129.49 0.00\n\
+            110 rot  2: 72.60 79.13 87.07\n\
+            110 rot  3: 81.40 88.73 100.78\n\
+            110 rot  4: 77.00 83.93 106.85\n\
+            110 rot  5: 68.20 74.34 92.02\n\
+            110 rot  6: 61.60 67.14 88.86\n\
+            110 rot  7: 53.01 57.78 89.22\n\
+            110 rot  8: 39.79 43.37 87.54\n\
+            110 rot  9: 41.80 45.56 89.19\n\
+            110 rot 10: 41.80 45.56 89.33\n\
+            110 rot 11: 35.35 38.53 89.21\n\
+            110 rot 12: 36.47 39.76 89.42\n\
+            110 rot 13: 30.33 33.06 89.22\n\
+            110 rot 14: 30.84 33.61 89.22\n\
+            160 std  1: 160.00 174.40 0.00\n\
+            160 std  2: 105.60 115.10 125.05\n\
+            160 std  3: 118.40 129.06 144.93\n\
+            160 std  4: 112.00 122.08 128.54\n\
+            160 std  5: 99.20 108.13 132.22\n\
+            160 std  6: 89.60 97.66 129.25\n\
+            160 std  7: 78.77 85.86 129.77\n\
+            160 std  8: 73.60 80.22 131.98\n\
+            160 std  9: 60.80 66.27 129.73\n\
+            160 std 10: 60.80 66.27 129.94\n\
+            160 std 11: 53.09 57.87 129.76\n\
+            160 std 12: 41.34 45.06 129.25\n\
+            160 std 13: 45.35 49.43 129.77\n\
+            160 std 14: 46.17 50.32 129.77\n\
+            160 rot  1: 160.00 174.40 0.00\n\
+            160 rot  2: 105.60 115.10 125.05\n\
+            160 rot  3: 118.40 129.06 144.93\n\
+            160 rot  4: 112.00 122.08 153.82\n\
+            160 rot  5: 99.20 108.13 132.22\n\
+            160 rot  6: 89.60 97.66 129.25\n\
+            160 rot  7: 78.77 85.86 129.77\n\
+            160 rot  8: 59.55 64.91 127.33\n\
+            160 rot  9: 60.80 66.27 129.73\n\
+            160 rot 10: 60.80 66.27 129.94\n\
+            160 rot 11: 53.09 57.87 129.76\n\
+            160 rot 12: 54.72 59.65 130.06\n\
+            160 rot 13: 45.35 49.43 129.77\n\
+            160 rot 14: 46.17 50.32 129.77\n";
+        assert_eq!(icon_layout_table(), golden);
     }
 
     // Bugs caught: 0, False positives: 0

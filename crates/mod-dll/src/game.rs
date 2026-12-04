@@ -17,11 +17,10 @@ use eldenring::cs::{
 use eldenring::fd4::{FD4PadManager, FD4TaskData, InputType};
 use er_sc_core::{
     CastAction, CastButton, CastStateMachine, CatalystCapabilities, FrameHapticInput,
-    HeavySlot2Controller, HeavySlot2Input, MAX_HARDSWAP_WEAPONS, PadActionTarget, PadCategory,
+    HeavySlot2Controller, HeavySlot2Input, PadActionTarget, PadCategory,
     PadSide, Slot1LockController, Slot1LockInput, SprintDodgeAction, SprintDodgeController,
     SprintDodgeInput, SprintState, TouchpadState, WeaponInventoryCandidate, WeaponStance, active_cast_buttons,
-    compact_attuned_spells, compact_equipped_items, resolve_cast_button,
-    resolve_heavy_slot2_cast_button, select_frame_haptic, select_recent_weapons,
+    resolve_cast_button, resolve_heavy_slot2_cast_button, select_frame_haptic, select_recent_weapons,
 };
 use fromsoftware_shared::{FromStatic, SharedTaskImpExt};
 use tracing::{debug, info, warn};
@@ -422,16 +421,18 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
 
     let raw_ids: [i32; 14] =
         std::array::from_fn(|i| player_data.equipment.equip_magic_data.entries[i].param_id);
-    let compacted = compact_attuned_spells(&raw_ids);
-
-    let attuned_spells: Vec<AttunedSpellInfo> = compacted
-        .iter()
-        .map(|slot_ref| {
-            let param = solo_param.and_then(|sp| sp.get::<Magic>(slot_ref.param_id as u32));
+    // Skip `-1` empty and multi-slot continuation holes so every zone maps to a real spell.
+    let attuned_spells: Vec<AttunedSpellInfo> = raw_ids
+        .into_iter()
+        .enumerate()
+        .filter(|&(_, param_id)| param_id > 0)
+        .enumerate()
+        .map(|(compact_index, (raw_slot_index, param_id))| {
+            let param = solo_param.and_then(|sp| sp.get::<Magic>(param_id as u32));
             // Elden Ring stores active spell menu icon IDs (`06000..`) on the matching
             // `EquipParamGoods` row (same row ID as `Magic`); `Magic::icon_id` holds legacy data.
             let icon_id = solo_param
-                .and_then(|sp| sp.get::<EquipParamGoods>(slot_ref.param_id as u32))
+                .and_then(|sp| sp.get::<EquipParamGoods>(param_id as u32))
                 .map(|g| g.icon_id())
                 .filter(|&id| id != u16::MAX)
                 .or_else(|| {
@@ -446,12 +447,12 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
             let school = param
                 .map(|p| SpellSchool::from_ez_state_behavior_type(p.ez_state_behavior_type()))
                 .unwrap_or(SpellSchool::Other);
-            let name = lookup_spell_name(slot_ref.param_id, &cfg.custom_spell_names);
+            let name = lookup_spell_name(param_id, &cfg.custom_spell_names);
 
             AttunedSpellInfo {
-                compact_index: slot_ref.compact_index,
-                raw_slot_index: slot_ref.raw_slot_index,
-                param_id: slot_ref.param_id,
+                compact_index,
+                raw_slot_index,
+                param_id,
                 icon_id,
                 name,
                 school,
@@ -1129,16 +1130,20 @@ fn extract_equipped_consumables(
             .filter(|id| id.category() == ItemCategory::Goods)
             .map(|id| id.param_id())
     });
-    let compacted = compact_equipped_items(&raw_quick_ids);
     let items_data = &equipment.equip_inventory_data.items_data;
 
-    compacted
+    // Skip empty belt slots but keep equipped items at `0` quantity, so trackpad muscle memory
+    // never shifts mid-combat.
+    raw_quick_ids
         .into_iter()
-        .map(|slot_ref| {
-            let quick_slot = &equipment.equip_item_data.quick_slots[slot_ref.raw_slot_index];
+        .enumerate()
+        .filter_map(|(raw_slot_index, id)| Some((raw_slot_index, id.filter(|&id| id > 0)?)))
+        .enumerate()
+        .map(|(compact_index, (raw_slot_index, param_id))| {
+            let quick_slot = &equipment.equip_item_data.quick_slots[raw_slot_index];
             let matches_goods = |entry: &eldenring::cs::EquipInventoryDataListEntry| {
                 entry.item_id.category() == ItemCategory::Goods
-                    && entry.item_id.param_id() == slot_ref.param_id
+                    && entry.item_id.param_id() == param_id
             };
             // Prefer O(1) direct inventory slot lookup; fall back to bounded slice scans rather
             // than `InventoryItemsData::get_entry` (whose hash-chain walker has no cycle guard).
@@ -1159,7 +1164,7 @@ fn extract_equipped_consumables(
                 })
                 .unwrap_or(0);
 
-            let param = solo_param.and_then(|sp| sp.get::<EquipParamGoods>(slot_ref.param_id));
+            let param = solo_param.and_then(|sp| sp.get::<EquipParamGoods>(param_id));
             let icon_id = param.map(|p| p.icon_id()).filter(|&id| id != u16::MAX);
             let fp_cost = param.map(|p| p.consume_mp()).unwrap_or(0);
             let usage = match param {
@@ -1175,12 +1180,12 @@ fn extract_equipped_consumables(
                 ),
                 None => classify_goods_state(true, false, false, 0, 99, raw_quantity, 0, current_fp),
             };
-            let name = lookup_item_name(slot_ref.param_id, fmg_names, custom_names);
+            let name = lookup_item_name(param_id, fmg_names, custom_names);
 
             EquippedConsumableInfo {
-                compact_index: slot_ref.compact_index,
-                raw_slot_index: slot_ref.raw_slot_index,
-                param_id: slot_ref.param_id,
+                compact_index,
+                raw_slot_index,
+                param_id,
                 icon_id,
                 name,
                 quantity: usage.effective_quantity,
@@ -1214,7 +1219,7 @@ fn extract_recent_weapons(
         }
         let param_id = entry.item_id.param_id();
         let unupgraded_id = (param_id / 100) * 100;
-        if unupgraded_id == UNARMED_WEAPON_PARAM_ID {
+        if param_id == 0 || unupgraded_id == UNARMED_WEAPON_PARAM_ID {
             continue;
         }
 
@@ -1244,7 +1249,7 @@ fn extract_recent_weapons(
         });
     }
 
-    let selected = select_recent_weapons(&candidates, MAX_HARDSWAP_WEAPONS);
+    let selected = select_recent_weapons(candidates);
     let active_rh_handle = equipment.chr_asm.gaitem_handles[active_right_slot].0;
     let active_lh_handle = equipment.chr_asm.gaitem_handles[active_left_slot].0;
 

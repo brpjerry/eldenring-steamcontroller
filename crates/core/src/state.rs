@@ -7,7 +7,7 @@ use crate::layout::{
     DEFAULT_PRIMARY_PAD_MAX_SPELLS, HardswapHand, MAX_CENTER_DEADZONE, MAX_HARDSWAP_WEAPONS,
     MAX_PRIMARY_PAD_CONSUMABLES, MAX_PRIMARY_PAD_SPELLS, PadAssignment, PadCategory, PadSide,
     TriggerMode, pad_consumable_indices, pad_hardswap_indices, pad_spell_indices,
-    preferred_pad_for_category, resolve_zone,
+    preferred_pad_for_category, priority_pad, resolve_zone,
 };
 use crate::triton::{BackPaddles, HapticEvent};
 
@@ -71,7 +71,7 @@ impl PadSample {
     ) -> Self {
         let x = (raw_x as f32 / 32768.0).clamp(-1.0, 1.0);
         let y = (-(raw_y as f32) / 32768.0).clamp(-1.0, 1.0);
-        let pressure = (raw_pressure as f32 / 32768.0).clamp(0.0, 2.0);
+        let pressure = (raw_pressure as f32 / 32768.0).clamp(0.0, MAX_PRESSURE);
         Self {
             touched,
             clicked,
@@ -90,8 +90,6 @@ impl PadSample {
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct TouchpadState {
     pub connected: bool,
-    pub left_grip_touched: bool,
-    pub right_grip_touched: bool,
     pub back_paddles: BackPaddles,
     /// Raw 32-bit button bitmask from the last HID state packet (for Live Diagnostics; low word
     /// `buttons_lo` on legacy Steam Deck reports where L4/R4 live in `buttons_hi`).
@@ -211,11 +209,7 @@ impl StateConfig {
 
     /// Pad that wins same-frame trigger and hover-tick ties: a lone primary Left pad, else Right.
     pub fn priority_pad(&self) -> PadSide {
-        if self.left_pad_assignment.is_primary() && !self.right_pad_assignment.is_primary() {
-            PadSide::Left
-        } else {
-            PadSide::Right
-        }
+        priority_pad(self.left_pad_assignment, self.right_pad_assignment)
     }
 
     pub fn primary_spell_pad(&self) -> Option<PadSide> {
