@@ -196,12 +196,8 @@ impl ImguiRenderLoop for SpellWheelOverlay {
         ctx: &mut Context,
         render_context: &'a mut dyn RenderContext,
     ) {
-        let toggle_vk = self
-            .shared
-            .config
-            .lock()
-            .map(|c| c.settings_toggle_vk)
-            .unwrap_or(0x21);
+        let cfg = self.shared.config.lock().ok().map(|c| c.clone());
+        let toggle_vk = cfg.as_ref().map_or(0x21, |c| c.settings_toggle_vk);
         self.poll_settings_hotkey(toggle_vk);
 
         let settings_open = self.shared.settings_open.load(Ordering::Acquire);
@@ -240,32 +236,34 @@ impl ImguiRenderLoop for SpellWheelOverlay {
         if cur_h > 100.0 && self.font_init_height > 100.0 {
             ctx.io_mut().font_global_scale = (cur_h / self.font_init_height).clamp(0.5, 2.0);
         }
-        let hardswap_icon_cap = self
-            .shared
-            .config
-            .lock()
-            .ok()
-            .filter(|c| c.has_category(PadCategory::Hardswaps))
-            .map(|c| c.hardswap_max_weapons.clamp(1, MAX_HARDSWAP_WEAPONS))
-            .unwrap_or(0);
-        let icon_ids: Vec<u16> = self
-            .shared
-            .hud
-            .lock()
-            .map(|hud| {
-                hud.attuned_spells
-                    .iter()
-                    .filter_map(|s| s.icon_id)
-                    .chain(hud.equipped_consumables.iter().filter_map(|i| i.icon_id))
-                    .chain(
-                        hud.recent_weapons
-                            .iter()
-                            .take(hardswap_icon_cap)
-                            .filter_map(|w| w.icon_id),
-                    )
-                    .collect()
-            })
-            .unwrap_or_default();
+        // Request only icons a wheel can draw, using the same slot selection as
+        // `render_pad_wheels` (settings previews draw those same wheels).
+        let Some(cfg) = cfg else {
+            return;
+        };
+        if !cfg.overlay.enabled {
+            return;
+        }
+        let mut icon_ids = Vec::new();
+        if let Ok(snap) = self.shared.hud.lock() {
+            let reserve_slot2 = slot2_reserved_for_heavy(&cfg, &snap);
+            for side in [PadSide::Right, PadSide::Left] {
+                let Some(category) = cfg.pad_assignment(side).category() else {
+                    continue;
+                };
+                for idx in pad_slot_indices(side, category, &cfg, &snap, reserve_slot2) {
+                    icon_ids.extend(match category {
+                        PadCategory::Spells => snap.attuned_spells.get(idx).and_then(|s| s.icon_id),
+                        PadCategory::Consumables => {
+                            snap.equipped_consumables.get(idx).and_then(|c| c.icon_id)
+                        }
+                        PadCategory::Hardswaps => {
+                            snap.recent_weapons.get(idx).and_then(|w| w.icon_id)
+                        }
+                    });
+                }
+            }
+        }
         self.icons.sync(&icon_ids, render_context);
     }
 
