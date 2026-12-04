@@ -235,7 +235,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
     let (Some(player_ins), Some(game_data_man)) = (main_player, game_data_man) else {
         let _ = local
             .sm
-            .step_with_timing(&input, &cfg.state, 0, false, dt_ms, |_| false);
+            .step_all_categories(&input, &cfg.state, 0, 0, 0, false, dt_ms, |_| false);
         local.slot1_lock.reset();
         local.quick_slot1_lock.reset();
         local.heavy_slot2.reset();
