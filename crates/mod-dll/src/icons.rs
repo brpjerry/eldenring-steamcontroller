@@ -1,10 +1,12 @@
-//! Asynchronous spell icon loading and DX12 ImGui texture cache.
+//! Asynchronous wheel icon loading (spells, Quick Items, Hardswaps weapons) and DX12 ImGui
+//! texture cache.
 //!
 //! Architecture:
 //! - [`IconCache<T>`] is a pure, platform-independent state machine tested on Linux and Windows.
-//!   It deduplicates icon requests, bounds per-frame GPU texture uploads, negatively caches
-//!   missing icons, and cleanly re-queues cached RGBA buffers when `hudhook` recreates the
-//!   DX12 `TextureHeap` (swapchain resize / HDR toggle / device reset).
+//!   It deduplicates icon requests, caps live entries at [`MAX_CACHED_ICONS`] with
+//!   least-recently-requested eviction, bounds per-frame GPU texture uploads, negatively caches
+//!   missing icons, and re-uploads cached RGBA buffers when `hudhook` recreates the DX12
+//!   `TextureHeap` (swapchain resize / HDR toggle / device reset).
 //! - On Windows, [`IconTextureManager`] spawns a single background worker thread that lazily
 //!   resolves Elden Ring's `00_solo` icon archive (checking loose overrides first, then loose
 //!   `menu/low/00_solo.tpfbhd`, then `Data0.bhd` / `Data0.bdt`) so `GameFlowStep` and DX12
@@ -18,12 +20,14 @@ pub const ICON_MAX_DIM: u32 = 128;
 /// Maximum GPU texture uploads performed per DX12 `before_render` frame to prevent frame hitches.
 pub const MAX_GPU_UPLOADS_PER_FRAME: usize = 2;
 
-/// Cap on unique icons cached in CPU/GPU memory per session (comfortably covers attuned spells,
-/// equipped Quick Items including flask fill-state variants, recent-acquisition Hardswaps
-/// weapons, and frequent Site of Grace swaps).
+/// Cap on live icon cache entries (in flight, decoded, or known missing). When a new icon is
+/// needed at the cap, a settled entry outside the current request set is evicted, least
+/// recently requested first. Entries holding a GPU texture are not evicted until the next
+/// renderer reset, because `hudhook` can neither free textures nor safely replace them, so this
+/// also bounds the textures created per `TextureHeap`.
 pub const MAX_CACHED_ICONS: usize = 160;
 
-/// Decoded spell icon ready for DX12 texture upload.
+/// Decoded icon ready for DX12 texture upload.
 #[derive(Debug, Clone)]
 pub struct DecodedIcon {
     pub icon_id: u16,
@@ -50,11 +54,17 @@ pub struct IconCacheStats {
 
 /// Generic icon texture cache state machine (`T` = `hudhook::imgui::TextureId` on Windows).
 pub struct IconCache<T> {
-    requested: HashSet<u16>,
+    /// Live entries, mapped to the [`Self::queue_needed`] call that last requested them.
+    last_requested: HashMap<u16, u64>,
+    /// Number of [`Self::queue_needed`] calls so far; the current request set is every entry
+    /// whose `last_requested` equals this.
+    request_generation: u64,
     decoded: HashMap<u16, DecodedIcon>,
     missing: HashSet<u16>,
     gpu: HashMap<u16, T>,
     pending_upload: VecDeque<u16>,
+    cap_blocked: bool,
+    cap_block_reported: bool,
 }
 
 impl<T> Default for IconCache<T> {
@@ -66,31 +76,84 @@ impl<T> Default for IconCache<T> {
 impl<T> IconCache<T> {
     pub fn new() -> Self {
         Self {
-            requested: HashSet::new(),
+            last_requested: HashMap::new(),
+            request_generation: 0,
             decoded: HashMap::new(),
             missing: HashSet::new(),
             gpu: HashMap::new(),
             pending_upload: VecDeque::new(),
+            cap_blocked: false,
+            cap_block_reported: false,
         }
     }
 
-    /// Returns any newly requested `icon_id`s that are not already tracked.
+    /// Marks `icon_ids` as the current request set and returns the ids that must be fetched
+    /// from disk. Decoded icons without a GPU texture (after a renderer reset) are queued for
+    /// upload again. At [`MAX_CACHED_ICONS`], new ids evict older entries or, if nothing can be
+    /// evicted, are not loaded this call.
     pub fn queue_needed(&mut self, icon_ids: &[u16]) -> Vec<u16> {
-        let mut to_fetch = Vec::new();
+        self.request_generation += 1;
+        let generation = self.request_generation;
+        let mut new_ids = Vec::new();
         for &id in icon_ids {
-            if self.requested.contains(&id) {
-                continue;
+            if let Some(last) = self.last_requested.get_mut(&id) {
+                *last = generation;
+                if self.decoded.contains_key(&id)
+                    && !self.gpu.contains_key(&id)
+                    && !self.pending_upload.contains(&id)
+                {
+                    self.pending_upload.push_back(id);
+                }
+            } else if !new_ids.contains(&id) {
+                new_ids.push(id);
             }
-            if self.requested.len() >= MAX_CACHED_ICONS {
+        }
+
+        let mut to_fetch = Vec::new();
+        for id in new_ids {
+            if self.last_requested.len() >= MAX_CACHED_ICONS && !self.evict_one() {
+                self.cap_blocked = true;
                 break;
             }
-            self.requested.insert(id);
+            self.last_requested.insert(id, generation);
             to_fetch.push(id);
         }
         to_fetch
     }
 
+    /// Evicts the least recently requested entry that is outside the current request set,
+    /// settled (decoded or missing, not in flight), and holds no GPU texture.
+    fn evict_one(&mut self) -> bool {
+        let victim = self
+            .last_requested
+            .iter()
+            .filter(|&(id, &last)| {
+                last != self.request_generation
+                    && !self.gpu.contains_key(id)
+                    && (self.decoded.contains_key(id) || self.missing.contains(id))
+            })
+            .min_by_key(|&(&id, &last)| (last, id))
+            .map(|(&id, _)| id);
+        let Some(id) = victim else {
+            return false;
+        };
+        self.last_requested.remove(&id);
+        self.decoded.remove(&id);
+        self.missing.remove(&id);
+        self.pending_upload.retain(|&queued| queued != id);
+        true
+    }
+
+    /// Returns `true` exactly once: the first time the cap blocked a load because every entry
+    /// was in the current request set, in flight, or holding a GPU texture.
+    pub fn take_cap_block_report(&mut self) -> bool {
+        let report = self.cap_blocked && !self.cap_block_reported;
+        self.cap_block_reported |= report;
+        report
+    }
+
     /// Incorporates an asynchronous decode outcome from the worker thread.
+    /// Entries in flight are never evicted, so every outcome belongs to a live entry.
     pub fn ingest_outcome(&mut self, outcome: IconLoadOutcome) {
         match outcome {
             IconLoadOutcome::Loaded(icon) => {
@@ -140,16 +203,12 @@ impl<T> IconCache<T> {
         uploaded
     }
 
-    /// Invalidates all GPU handles after a DX12 swapchain/device reset (`ImguiRenderLoop::initialize`)
-    /// and re-queues all CPU-decoded icons so they re-upload without hitting disk again.
+    /// Invalidates all GPU handles after a DX12 swapchain/device reset (`ImguiRenderLoop::initialize`).
+    /// Decoded icons stay cached on the CPU; the next [`Self::queue_needed`] re-queues only the
+    /// requested ones for upload, so nothing is re-read from disk.
     pub fn on_renderer_reset(&mut self) {
         self.gpu.clear();
         self.pending_upload.clear();
-        let mut ids: Vec<u16> = self.decoded.keys().copied().collect();
-        ids.sort_unstable();
-        for id in ids {
-            self.pending_upload.push_back(id);
-        }
     }
 
     pub fn get(&self, icon_id: u16) -> Option<&T> {
@@ -193,11 +252,11 @@ mod runtime {
     };
 
     use super::{
-        DecodedIcon, ICON_MAX_DIM, IconCache, IconCacheStats, IconLoadOutcome,
+        DecodedIcon, ICON_MAX_DIM, IconCache, IconCacheStats, IconLoadOutcome, MAX_CACHED_ICONS,
         MAX_GPU_UPLOADS_PER_FRAME,
     };
 
-    /// Windows DX12 spell icon texture manager owned by [`crate::overlay::SpellWheelOverlay`].
+    /// Windows DX12 icon texture manager owned by [`crate::overlay::SpellWheelOverlay`].
     pub struct IconTextureManager {
         cache: IconCache<TextureId>,
         req_tx: Mutex<Sender<u16>>,
@@ -229,10 +288,17 @@ mod runtime {
             self.cache.on_renderer_reset();
         }
 
-        /// Synchronizes attuned spell icon requests, drains decoded buffers from the background
-        /// thread, and uploads up to [`MAX_GPU_UPLOADS_PER_FRAME`] textures via `load_texture`.
-        pub fn sync(&mut self, attuned_icon_ids: &[u16], render_context: &mut dyn RenderContext) {
-            let new_ids = self.cache.queue_needed(attuned_icon_ids);
+        /// Sets the icons the wheels can currently draw, drains decoded buffers from the
+        /// background thread, and uploads up to [`MAX_GPU_UPLOADS_PER_FRAME`] textures via
+        /// `load_texture`.
+        pub fn sync(&mut self, icon_ids: &[u16], render_context: &mut dyn RenderContext) {
+            let new_ids = self.cache.queue_needed(icon_ids);
+            if self.cache.take_cap_block_report() {
+                warn!(
+                    cap = MAX_CACHED_ICONS,
+                    "Icon cache is full of icons in use or on the GPU; new icons show as text until the next renderer reset"
+                );
+            }
             if !new_ids.is_empty()
                 && let Ok(tx) = self.req_tx.lock()
             {
@@ -394,7 +460,7 @@ mod runtime {
                     info!(
                         tier,
                         icons = index.len(),
-                        "Opened loose/me3 00_solo spell icon archive"
+                        "Opened loose/me3 00_solo icon archive"
                     );
                     return Ok(Self {
                         bdt_file,
@@ -422,39 +488,48 @@ mod runtime {
             let mut bdt_file = File::open(game_dir.join("Data0.bdt"))
                 .map_err(|e| format!("open Data0.bdt failed: {e}"))?;
 
+            // Try each tier in turn; a failure in `low` falls through to `hi`.
+            let mut failures = Vec::new();
             for tier in ["low", "hi"] {
                 let bhd_vpath = format!("/menu/{tier}/00_solo.tpfbhd");
                 let bdt_vpath = format!("/menu/{tier}/00_solo.tpfbdt");
                 let (Some(bhd_entry), Some(bdt_entry)) =
                     (archive.find_entry(&bhd_vpath), archive.find_entry(&bdt_vpath))
                 else {
+                    failures.push(format!("{tier}: entries not found"));
                     continue;
                 };
+                // Icons are read straight from the `.tpfbdt` range without AES decryption.
                 if bdt_entry.aes_offset != 0 {
-                    warn!(
-                        tier,
-                        "Skipping encrypted 00_solo.tpfbdt archive entry"
-                    );
+                    failures.push(format!("{tier}: .tpfbdt entry has an AES key record"));
                     continue;
                 }
-                let bhf4_bytes = archive.read_entry(&mut bdt_file, &bhd_entry)?;
-                let index = parse_bhf4_knowledge_index(&bhf4_bytes)?;
-                if !index.is_empty() {
-                    info!(
-                        tier,
-                        icons = index.len(),
-                        "Indexed Elden Ring Data0 00_solo spell icons"
-                    );
-                    return Ok(Self {
-                        bdt_file,
-                        tpfbdt_base_offset: bdt_entry.file_offset,
-                        index,
-                        oodle,
-                    });
+                match archive
+                    .read_entry(&mut bdt_file, &bhd_entry)
+                    .and_then(|bhf4_bytes| parse_bhf4_knowledge_index(&bhf4_bytes))
+                {
+                    Ok(index) if !index.is_empty() => {
+                        info!(
+                            tier,
+                            icons = index.len(),
+                            "Indexed Elden Ring Data0 00_solo icons"
+                        );
+                        return Ok(Self {
+                            bdt_file,
+                            tpfbdt_base_offset: bdt_entry.file_offset,
+                            index,
+                            oodle,
+                        });
+                    }
+                    Ok(_) => failures.push(format!("{tier}: .tpfbhd lists no icons")),
+                    Err(e) => failures.push(format!("{tier}: {e}")),
                 }
             }
 
-            Err("could not locate 00_solo.tpfbhd / 00_solo.tpfbdt in Data0".to_string())
+            Err(format!(
+                "no usable 00_solo archive in Data0 ({})",
+                failures.join("; ")
+            ))
         }
 
         fn load_icon(&mut self, icon_id: u16) -> Result<Option<DecodedIcon>, String> {
@@ -674,7 +749,25 @@ mod tests {
         assert_eq!(cache.stats().pending_upload, 0);
     }
 
-    // Bugs caught: 0, False positives: 0
+    /// Requests `ids` and settles each one (decoded, or missing when `missing` is set).
+    fn request_and_settle(cache: &mut IconCache<u64>, ids: &[u16], missing: bool) {
+        for id in cache.queue_needed(ids) {
+            cache.ingest_outcome(if missing {
+                IconLoadOutcome::Missing(id)
+            } else {
+                IconLoadOutcome::Loaded(sample_icon(id))
+            });
+        }
+    }
+
+    fn upload_all(cache: &mut IconCache<u64>, next_handle: &mut u64) {
+        cache.upload_pending(usize::MAX, |_| -> Result<u64, ()> {
+            *next_handle += 1;
+            Ok(*next_handle)
+        });
+    }
+
+    // Bugs caught: 0, False positives: 1
     #[test]
     fn icon_cache_renderer_reset_invalidates_gpu_handles_and_requeues_decoded_icons() {
         let mut cache = IconCache::<u64>::new();
@@ -699,9 +792,9 @@ mod tests {
         assert_eq!(cache.get(6020), None);
         assert_eq!(cache.stats().gpu_loaded, 0);
         assert_eq!(cache.stats().cpu_decoded, 2);
-        assert_eq!(cache.stats().pending_upload, 2);
-        // Already-known icons are not re-fetched from disk.
+        // Already-known icons are not re-fetched from disk, only re-queued for upload.
         assert!(cache.queue_needed(&[6010, 6020, 6099]).is_empty());
+        assert_eq!(cache.stats().pending_upload, 2);
 
         // Re-uploading produces fresh GPU handles cleanly.
         let mut fresh_handle = 100u64;
@@ -731,7 +824,86 @@ mod tests {
 
         // Renderer reset must not re-queue a permanently failed GPU upload.
         cache.on_renderer_reset();
+        assert!(cache.queue_needed(&[6123]).is_empty());
         assert_eq!(cache.stats().pending_upload, 0);
         assert_eq!(cache.stats().missing, 1);
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn icon_cache_renderer_reset_reuploads_only_currently_requested_icons() {
+        let mut cache = IconCache::<u64>::new();
+        let mut handle = 0u64;
+        request_and_settle(&mut cache, &[1, 2, 3], false);
+        upload_all(&mut cache, &mut handle);
+        // The wheels stop drawing icon 3.
+        request_and_settle(&mut cache, &[1, 2], false);
+
+        cache.on_renderer_reset();
+        assert!(cache.queue_needed(&[1, 2]).is_empty());
+        assert_eq!(cache.stats().pending_upload, 2);
+        upload_all(&mut cache, &mut handle);
+        assert!(cache.get(1).is_some() && cache.get(2).is_some());
+        assert_eq!(cache.get(3), None);
+
+        // Icon 3 is still decoded, so a later request uploads it without a disk fetch.
+        assert!(cache.queue_needed(&[3]).is_empty());
+        upload_all(&mut cache, &mut handle);
+        assert!(cache.get(3).is_some());
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn icon_cache_evicts_least_recently_requested_entries_at_cap() {
+        let mut cache = IconCache::<u64>::new();
+        // Fill the cache with missing icons, one request per id, so id order is request order.
+        for id in 0..MAX_CACHED_ICONS as u16 {
+            request_and_settle(&mut cache, &[id], true);
+        }
+        // Touch ids 0 and 1 again so 2 and 3 become the least recently requested.
+        request_and_settle(&mut cache, &[0, 1], true);
+
+        assert_eq!(cache.queue_needed(&[1000, 1001]), vec![1000, 1001]);
+        assert_eq!(cache.stats().missing, MAX_CACHED_ICONS - 2);
+        assert!(!cache.take_cap_block_report());
+
+        // Evicted ids are fetched again when requested; that evicts the next oldest (4, 5).
+        for id in [1000, 1001] {
+            cache.ingest_outcome(IconLoadOutcome::Missing(id));
+        }
+        assert_eq!(cache.queue_needed(&[2, 3]), vec![2, 3]);
+        for id in [2, 3] {
+            cache.ingest_outcome(IconLoadOutcome::Missing(id));
+        }
+        // 0 and 1 survived; 4 and 5 were the victims.
+        assert!(cache.queue_needed(&[0, 1]).is_empty());
+        assert_eq!(cache.queue_needed(&[4, 5]), vec![4, 5]);
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn icon_cache_never_evicts_current_in_flight_or_gpu_entries() {
+        let mut cache = IconCache::<u64>::new();
+        let mut handle = 0u64;
+        // Requesting more than the cap at once keeps the whole current set and reports once.
+        let all: Vec<u16> = (0..MAX_CACHED_ICONS as u16 + 5).collect();
+        assert_eq!(cache.queue_needed(&all).len(), MAX_CACHED_ICONS);
+        assert!(cache.take_cap_block_report());
+        assert!(!cache.take_cap_block_report());
+
+        // Everything is still in flight, so a later request cannot evict anything.
+        assert!(cache.queue_needed(&[5000]).is_empty());
+
+        // Once settled and uploaded, GPU-backed entries stay until a renderer reset.
+        for id in 0..MAX_CACHED_ICONS as u16 {
+            cache.ingest_outcome(IconLoadOutcome::Loaded(sample_icon(id)));
+        }
+        upload_all(&mut cache, &mut handle);
+        assert!(cache.queue_needed(&[5000]).is_empty());
+        assert_eq!(cache.stats().gpu_loaded, MAX_CACHED_ICONS);
+
+        cache.on_renderer_reset();
+        assert_eq!(cache.queue_needed(&[5000]), vec![5000]);
+        assert_eq!(cache.stats().cpu_decoded, MAX_CACHED_ICONS - 1);
     }
 }
