@@ -1,4 +1,5 @@
-//! Touchpad samples and stateful touchpad-to-action (spell cast / Quick Item use) machine.
+//! Touchpad samples, the touchpad-to-action state machine (spell cast, Quick Item use,
+//! hardswap), and the slot-lock, Heavy Slot 2 and sprint/dodge controllers.
 
 use serde::{Deserialize, Serialize};
 
@@ -32,11 +33,11 @@ pub const DEFAULT_FULL_CHARGE_HOLD_MS: u32 = 1800;
 /// (`charge_pressure_threshold`) so Stage 2 never fires before Stage 1.
 pub const MIN_STAGE2_PRESSURE_GAP: f32 = 0.05;
 
-/// Post-cast grace window (ms) before restoring `selected_slot` to Slot 1 when
-/// `lock_slot1_default_spell` is enabled. Set to 500 ms to cover Elden Ring's ~350–450 ms
-/// roll/recovery input-buffer window; pressing a physical shoulder cast button off-pad still
-/// restores Slot 1 immediately on the same frame.
-pub const SLOT1_RESTORE_GRACE_MS: f32 = 500.0;
+/// Post-cast grace window (ms) before restoring the active spell or Quick Item slot: Slot 1
+/// under a slot lock, or the slot that was active before an `R2` Slot 2 cast. Set to 500 ms to
+/// cover Elden Ring's ~350–450 ms roll/recovery input-buffer window; pressing the physical
+/// cast or use button off-pad still restores at once on the same frame.
+pub const SLOT_RESTORE_GRACE_MS: f32 = 500.0;
 
 /// Release hysteresis on Stage 1 and Stage 2 pressure thresholds to avoid bouncing right at the edge.
 const PRESSURE_HYSTERESIS: f32 = 0.03;
@@ -432,29 +433,32 @@ struct PadUpdate {
     stage2_target: Option<PadActionTarget>,
 }
 
-/// Inputs for [`Slot1LockController::step`] on a single game tick.
+/// Inputs for [`Slot1LockController::step`] on a single game tick, for one category: spells
+/// (with the physical cast button) or Quick Items (with `UseItem`).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Slot1LockInput {
     pub lock_enabled: bool,
     pub trigger_mode: TriggerMode,
-    pub attuned_spell_count: usize,
+    pub slot_count: usize,
     pub allow_update: bool,
     pub cast_active: bool,
-    pub hovered_spell: Option<usize>,
-    pub hover_edge_spell: Option<usize>,
-    pub physical_cast_held: bool,
+    pub hovered_slot: Option<usize>,
+    pub hover_edge_slot: Option<usize>,
+    pub physical_button_held: bool,
     pub dt_ms: f32,
 }
 
-/// Manages active spell-slot selection (`EquipMagicData.selected_slot`) across `HoverOnly`
-/// edge transitions and global `lock_slot1_default_spell` pinning with buffer-safe restoration.
+/// Manages one category's active-slot selection (`EquipMagicData.selected_slot` or
+/// `EquipItemData.selected_quick_slot`) across `HoverOnly` edge transitions and
+/// `lock_slot1_default_spell` / `lock_slot1_default_consumable` pinning with buffer-safe
+/// restoration.
 #[derive(Debug, Default)]
 pub struct Slot1LockController {
     restore_grace_ms: f32,
-    last_hovered_spell: Option<usize>,
+    last_hovered_slot: Option<usize>,
     hold_through_lift: bool,
     post_cast_grace: bool,
-    deferred_hover_spell: Option<usize>,
+    deferred_hover_slot: Option<usize>,
 }
 
 impl Slot1LockController {
@@ -473,36 +477,36 @@ impl Slot1LockController {
     pub fn step(&mut self, input: Slot1LockInput) -> Option<usize> {
         let dt_ms = sanitize_dt(input.dt_ms);
 
-        if !input.allow_update || input.attuned_spell_count == 0 {
+        if !input.allow_update || input.slot_count == 0 {
             self.reset();
             return None;
         }
 
         if !input.lock_enabled {
             if input.cast_active {
-                if let Some(edge) = input.hover_edge_spell {
-                    self.deferred_hover_spell = Some(edge);
+                if let Some(edge) = input.hover_edge_slot {
+                    self.deferred_hover_slot = Some(edge);
                 }
                 return None;
             }
-            let deferred = self.deferred_hover_spell.take();
+            let deferred = self.deferred_hover_slot.take();
             self.reset();
-            return input.hover_edge_spell.or(deferred);
+            return input.hover_edge_slot.or(deferred);
         }
 
-        self.deferred_hover_spell = None;
+        self.deferred_hover_slot = None;
 
         if input.cast_active {
-            self.restore_grace_ms = SLOT1_RESTORE_GRACE_MS;
+            self.restore_grace_ms = SLOT_RESTORE_GRACE_MS;
             self.post_cast_grace = true;
             self.hold_through_lift = false;
             return None;
         }
 
         if input.trigger_mode == TriggerMode::HoverOnly {
-            if let Some(spell_idx) = input.hovered_spell {
-                let hover_changed = Some(spell_idx) != self.last_hovered_spell;
-                if self.post_cast_grace && !hover_changed && !input.physical_cast_held {
+            if let Some(slot_idx) = input.hovered_slot {
+                let hover_changed = Some(slot_idx) != self.last_hovered_slot;
+                if self.post_cast_grace && !hover_changed && !input.physical_button_held {
                     // Thumb stayed stationary on the pre-cast spell while an R2/touchpad cast
                     // finished: preserve the cast spell across the roll/recovery buffer window.
                     if !count_down_grace(&mut self.restore_grace_ms, dt_ms) {
@@ -510,26 +514,26 @@ impl Slot1LockController {
                     }
                 }
                 self.post_cast_grace = false;
-                if hover_changed && !input.physical_cast_held {
+                if hover_changed && !input.physical_button_held {
                     self.restore_grace_ms = 0.0;
                 }
-                self.last_hovered_spell = Some(spell_idx);
-                self.hold_through_lift = input.physical_cast_held;
-                if input.physical_cast_held {
-                    self.restore_grace_ms = SLOT1_RESTORE_GRACE_MS;
+                self.last_hovered_slot = Some(slot_idx);
+                self.hold_through_lift = input.physical_button_held;
+                if input.physical_button_held {
+                    self.restore_grace_ms = SLOT_RESTORE_GRACE_MS;
                 } else {
                     count_down_grace(&mut self.restore_grace_ms, dt_ms);
                 }
-                return Some(spell_idx);
+                return Some(slot_idx);
             }
 
-            self.last_hovered_spell = None;
+            self.last_hovered_slot = None;
             self.post_cast_grace = false;
-            if input.physical_cast_held {
+            if input.physical_button_held {
                 if self.hold_through_lift {
                     // Player lifted finger off the trackpad while continuously holding the same
                     // shoulder-button cast from hover: keep that spell selected until release.
-                    self.restore_grace_ms = SLOT1_RESTORE_GRACE_MS;
+                    self.restore_grace_ms = SLOT_RESTORE_GRACE_MS;
                     return None;
                 }
                 // Fresh shoulder-button press while not hovering any spell: always cast Slot 1.
@@ -546,10 +550,10 @@ impl Slot1LockController {
         // Touchpad cast modes (`Click`, `TouchRelease`, `TouchImmediate`) with Slot 1 locked:
         // keep Slot 1 pinned while idle, honor immediate physical shoulder casts, and otherwise
         // preserve the touchpad-cast slot across the post-cast buffer grace window.
-        self.last_hovered_spell = None;
+        self.last_hovered_slot = None;
         self.hold_through_lift = false;
         self.post_cast_grace = false;
-        if input.physical_cast_held {
+        if input.physical_button_held {
             self.restore_grace_ms = 0.0;
             return Some(0);
         }
@@ -672,7 +676,7 @@ impl HeavySlot2Controller {
             self.active = true;
             self.suppress_until_release = true;
             self.remaining_min_frames = input.min_pulse_frames.saturating_sub(1);
-            self.restore_grace_ms = SLOT1_RESTORE_GRACE_MS;
+            self.restore_grace_ms = SLOT_RESTORE_GRACE_MS;
             return HeavySlot2Action {
                 suppress_strong_attack: true,
                 cast_slot2: true,
@@ -691,7 +695,7 @@ impl HeavySlot2Controller {
                 } else {
                     self.remaining_min_frames = self.remaining_min_frames.saturating_sub(1);
                 }
-                self.restore_grace_ms = SLOT1_RESTORE_GRACE_MS;
+                self.restore_grace_ms = SLOT_RESTORE_GRACE_MS;
                 return HeavySlot2Action {
                     suppress_strong_attack: true,
                     cast_slot2: true,
@@ -701,7 +705,7 @@ impl HeavySlot2Controller {
             }
             if self.remaining_min_frames > 0 {
                 self.remaining_min_frames -= 1;
-                self.restore_grace_ms = SLOT1_RESTORE_GRACE_MS;
+                self.restore_grace_ms = SLOT_RESTORE_GRACE_MS;
                 return HeavySlot2Action {
                     suppress_strong_attack: false,
                     cast_slot2: true,
@@ -2851,7 +2855,7 @@ mod tests {
         Slot1LockInput {
             lock_enabled: true,
             trigger_mode,
-            attuned_spell_count: 5,
+            slot_count: 5,
             allow_update: true,
             dt_ms: 100.0,
             ..Default::default()
@@ -2884,7 +2888,7 @@ mod tests {
         let idle = lock_input(TriggerMode::Click);
 
         assert_eq!(lock.step(Slot1LockInput { cast_active: true, ..idle }), None);
-        assert_eq!(lock.step(Slot1LockInput { physical_cast_held: true, ..idle }), Some(0));
+        assert_eq!(lock.step(Slot1LockInput { physical_button_held: true, ..idle }), Some(0));
     }
 
     // Bugs caught: 0, False positives: 0
@@ -2896,7 +2900,7 @@ mod tests {
         let idle = lock_input(TriggerMode::HoverOnly);
 
         assert_eq!(lock.step(idle), Some(0));
-        assert_eq!(lock.step(Slot1LockInput { hovered_spell: Some(2), ..idle }), Some(2));
+        assert_eq!(lock.step(Slot1LockInput { hovered_slot: Some(2), ..idle }), Some(2));
         assert_eq!(lock.step(idle), Some(0));
     }
 
@@ -2909,11 +2913,11 @@ mod tests {
         let idle = lock_input(TriggerMode::HoverOnly);
 
         assert_eq!(
-            lock.step(Slot1LockInput { hovered_spell: Some(2), physical_cast_held: true, ..idle }),
+            lock.step(Slot1LockInput { hovered_slot: Some(2), physical_button_held: true, ..idle }),
             Some(2)
         );
         // Lifted off pad while still holding R1 -> keeps Slot 3 (returns None).
-        assert_eq!(lock.step(Slot1LockInput { physical_cast_held: true, ..idle }), None);
+        assert_eq!(lock.step(Slot1LockInput { physical_button_held: true, ..idle }), None);
         // R1 released: 400ms elapsed -> still in 500ms buffer grace.
         for _ in 0..4 {
             assert_eq!(lock.step(idle), None);
@@ -2929,10 +2933,10 @@ mod tests {
         // with no thumb on the pad immediately restores Slot 1 instead of recasting Slot 3.
         let mut lock = Slot1LockController::new();
         let idle = lock_input(TriggerMode::HoverOnly);
-        let r1_off_pad = Slot1LockInput { physical_cast_held: true, ..idle };
+        let r1_off_pad = Slot1LockInput { physical_button_held: true, ..idle };
 
         assert_eq!(
-            lock.step(Slot1LockInput { hovered_spell: Some(2), physical_cast_held: true, ..idle }),
+            lock.step(Slot1LockInput { hovered_slot: Some(2), physical_button_held: true, ..idle }),
             Some(2)
         );
         // Lift thumb and release R1 -> inside 500ms grace (keeps Slot 3 for roll-buffered tap).
@@ -2953,10 +2957,10 @@ mod tests {
         let idle = lock_input(TriggerMode::HoverOnly);
 
         assert_eq!(
-            lock.step(Slot1LockInput { hovered_spell: Some(2), physical_cast_held: true, ..idle }),
+            lock.step(Slot1LockInput { hovered_slot: Some(2), physical_button_held: true, ..idle }),
             Some(2)
         );
-        assert_eq!(lock.step(Slot1LockInput { hovered_spell: Some(3), ..idle }), Some(3));
+        assert_eq!(lock.step(Slot1LockInput { hovered_slot: Some(3), ..idle }), Some(3));
         assert_eq!(lock.step(idle), Some(0));
     }
 
@@ -2970,10 +2974,10 @@ mod tests {
         let unlocked = Slot1LockInput { lock_enabled: false, ..idle };
 
         assert_eq!(
-            lock.step(Slot1LockInput { hovered_spell: Some(2), physical_cast_held: true, ..idle }),
+            lock.step(Slot1LockInput { hovered_slot: Some(2), physical_button_held: true, ..idle }),
             Some(2)
         );
-        assert_eq!(lock.step(Slot1LockInput { hover_edge_spell: Some(4), ..unlocked }), Some(4));
+        assert_eq!(lock.step(Slot1LockInput { hover_edge_slot: Some(4), ..unlocked }), Some(4));
         assert_eq!(lock.step(unlocked), None);
         assert_eq!(lock.step(idle), Some(0));
     }
@@ -3198,7 +3202,7 @@ mod tests {
         let h1 = heavy.step(HeavySlot2Input { physical_strong_attack: true, ..heavy_idle });
         assert!(h1.cast_slot2);
         assert_eq!(
-            lock.step(Slot1LockInput { cast_active: true, hovered_spell: Some(2), ..lock_idle }),
+            lock.step(Slot1LockInput { cast_active: true, hovered_slot: Some(2), ..lock_idle }),
             None
         );
         // Slide thumb to Spell B (compact 3) while R2 is still held.
@@ -3211,8 +3215,8 @@ mod tests {
         assert_eq!(
             lock.step(Slot1LockInput {
                 cast_active: true,
-                hovered_spell: Some(3),
-                hover_edge_spell: Some(3),
+                hovered_slot: Some(3),
+                hover_edge_slot: Some(3),
                 ..lock_idle
             }),
             None
@@ -3221,7 +3225,7 @@ mod tests {
         // Spell B immediately and never restores stale Spell A after grace.
         let h3 = heavy.step(heavy_on_slot2);
         assert!(!h3.cast_slot2 && h3.restore_raw_slot.is_none());
-        assert_eq!(lock.step(Slot1LockInput { hovered_spell: Some(3), ..lock_idle }), Some(3));
+        assert_eq!(lock.step(Slot1LockInput { hovered_slot: Some(3), ..lock_idle }), Some(3));
         // Keep `current_raw_slot` on Slot 2 past the 500ms grace: only the mid-hold override
         // clearing `saved_raw_slot` (not the "slot changed elsewhere" drop) can prevent a restore.
         for _ in 0..6 {
@@ -3235,7 +3239,7 @@ mod tests {
     fn slot1_lock_resting_on_spell_during_r2_cast() -> (Slot1LockController, Slot1LockInput) {
         let mut lock = Slot1LockController::new();
         let resting =
-            Slot1LockInput { hovered_spell: Some(2), ..lock_input(TriggerMode::HoverOnly) };
+            Slot1LockInput { hovered_slot: Some(2), ..lock_input(TriggerMode::HoverOnly) };
         assert_eq!(lock.step(resting), Some(2));
         assert_eq!(lock.step(Slot1LockInput { cast_active: true, ..resting }), None);
         (lock, resting)
@@ -3261,7 +3265,7 @@ mod tests {
     fn slot1_lock_r1_during_post_cast_grace_selects_the_hovered_spell_at_once() {
         let (mut lock, resting) = slot1_lock_resting_on_spell_during_r2_cast();
 
-        assert_eq!(lock.step(Slot1LockInput { physical_cast_held: true, ..resting }), Some(2));
+        assert_eq!(lock.step(Slot1LockInput { physical_button_held: true, ..resting }), Some(2));
     }
 
     // Bugs caught: 0, False positives: 0
@@ -3269,7 +3273,7 @@ mod tests {
     fn slot1_lock_moving_to_another_spell_during_post_cast_grace_selects_it_at_once() {
         let (mut lock, resting) = slot1_lock_resting_on_spell_during_r2_cast();
 
-        assert_eq!(lock.step(Slot1LockInput { hovered_spell: Some(3), ..resting }), Some(3));
+        assert_eq!(lock.step(Slot1LockInput { hovered_slot: Some(3), ..resting }), Some(3));
     }
 
     // Bugs caught: 0, False positives: 0
@@ -3318,7 +3322,10 @@ mod tests {
             assert_eq!(lock.step(Slot1LockInput { cast_active: true, ..base }), None);
             for _ in 0..3 {
                 assert_eq!(lock.step(blocked), None);
-                assert_eq!(lock.step(Slot1LockInput { physical_cast_held: true, ..blocked }), None);
+                assert_eq!(
+                    lock.step(Slot1LockInput { physical_button_held: true, ..blocked }),
+                    None
+                );
             }
             assert_eq!(lock.step(base), Some(0));
         }

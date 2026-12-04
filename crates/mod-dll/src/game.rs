@@ -928,12 +928,12 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
     if let Some(compact_idx) = local.slot1_lock.step(Slot1LockInput {
         lock_enabled: cfg.state.lock_slot1_default_spell && spells_assigned,
         trigger_mode: cfg.state.trigger_mode,
-        attuned_spell_count: attuned_spells.len(),
+        slot_count: attuned_spells.len(),
         allow_update: slot_control_allowed,
         cast_active: cast_injected || heavy_cast_injected,
-        hovered_spell: local.sm.active_hover_spell(),
-        hover_edge_spell: local.sm.hover_select_spell(),
-        physical_cast_held,
+        hovered_slot: local.sm.active_hover_spell(),
+        hover_edge_slot: local.sm.hover_select_spell(),
+        physical_button_held: physical_cast_held,
         dt_ms,
     }) && let Some(spell) = attuned_spells.get(compact_idx)
     {
@@ -955,12 +955,12 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
     if let Some(compact_idx) = local.quick_slot1_lock.step(Slot1LockInput {
         lock_enabled: cfg.state.lock_slot1_default_consumable && consumables_assigned,
         trigger_mode: cfg.state.trigger_mode,
-        attuned_spell_count: equipped_consumables.len(),
+        slot_count: equipped_consumables.len(),
         allow_update: slot_control_allowed,
         cast_active: item_injected,
-        hovered_spell: local.sm.active_hover_consumable(),
-        hover_edge_spell: local.sm.hover_select_consumable(),
-        physical_cast_held: physical_use_item_held,
+        hovered_slot: local.sm.active_hover_consumable(),
+        hover_edge_slot: local.sm.hover_select_consumable(),
+        physical_button_held: physical_use_item_held,
         dt_ms,
     }) && let Some(item) = equipped_consumables.get(compact_idx)
     {
