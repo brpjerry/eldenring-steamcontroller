@@ -202,7 +202,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ## 5. Other Rust Crate Dependencies
 
-Across all 154 third-party Rust packages pinned in `Cargo.lock` for the `x86_64-pc-windows-msvc` target (120 statically linked runtime crates, 0 crate `NOTICE` files), every package outside Section 1 (`fromsoftware-rs`) is licensed under standard permissive licenses (`MIT`, `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `Zlib`, `0BSD`, `Unlicense`, `Unicode-3.0`, and `Apache-2.0 WITH LLVM-exception`):
+Across all 151 third-party Rust packages pinned in `Cargo.lock` for the `x86_64-pc-windows-msvc` target (120 statically linked runtime crates, 0 crate `NOTICE` files), every package outside Section 1 (`fromsoftware-rs`) is licensed under standard permissive licenses (`MIT`, `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `Zlib`, `0BSD`, `Unlicense`, `Unicode-3.0`, and `Apache-2.0 WITH LLVM-exception`):
 
 | Direct Crate | License | Repository |
 | --- | --- | --- |
