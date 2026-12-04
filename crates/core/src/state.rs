@@ -181,7 +181,12 @@ impl StateConfig {
         self.hardswap_max_weapons = self.hardswap_max_weapons.clamp(1, MAX_HARDSWAP_WEAPONS);
         self.primary_pad_max_hardswaps =
             self.primary_pad_max_hardswaps.clamp(1, MAX_HARDSWAP_WEAPONS);
-        self.center_deadzone = self.center_deadzone.clamp(0.0, MAX_CENTER_DEADZONE);
+        // `clamp` passes NaN through; NaN already behaved as no deadzone, so store that.
+        self.center_deadzone = if self.center_deadzone.is_nan() {
+            0.0
+        } else {
+            self.center_deadzone.clamp(0.0, MAX_CENTER_DEADZONE)
+        };
         self.full_charge_hold_ms = self
             .full_charge_hold_ms
             .clamp(MIN_FULL_CHARGE_HOLD_MS, MAX_FULL_CHARGE_HOLD_MS);
@@ -2534,6 +2539,9 @@ mod tests {
             ..StateConfig::default()
         };
         high.sanitize();
+        let mut nan_deadzone = StateConfig { center_deadzone: f32::NAN, ..StateConfig::default() };
+        nan_deadzone.sanitize();
+        assert_eq!(nan_deadzone, StateConfig { center_deadzone: 0.0, ..StateConfig::default() });
         let high_bounds = StateConfig {
             primary_pad_max_spells: 12,
             primary_pad_max_consumables: 10,

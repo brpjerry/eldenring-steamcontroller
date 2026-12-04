@@ -37,7 +37,7 @@ pub fn should_flush_auto_save(
 pub struct ModConfig {
     /// Pad roles and trigger/charge tuning shared with the core state machine. Flattened: its
     /// fields are top-level keys of the TOML file, next to the ones below.
-    #[serde(flatten)]
+    #[serde(flatten, deserialize_with = "deserialize_state")]
     pub state: StateConfig,
     /// Which hand casts spells triggered from the touchpads. Default: Auto.
     pub cast_hand: CastHand,
@@ -89,6 +89,15 @@ impl Default for ModConfig {
             custom_weapon_names: Arc::default(),
         }
     }
+}
+
+/// Decodes the flattened [`StateConfig`] from the keys `ModConfig` did not consume. serde's own
+/// flatten reports a bad value without its key; going through a TOML table keeps TOML's
+/// "in `key`" on the error.
+fn deserialize_state<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<StateConfig, D::Error> {
+    toml::Table::deserialize(deserializer)?.try_into().map_err(serde::de::Error::custom)
 }
 
 /// Moves `table[old]` to `table[new]`, unless `new` is already set (the newer key wins) or the
@@ -146,9 +155,6 @@ impl ModConfig {
     pub fn from_toml_str(contents: &str) -> Result<Self, String> {
         let mut table: toml::Table = toml::from_str(contents).map_err(|e| e.to_string())?;
         migrate_legacy_keys(&mut table);
-        // serde reports a bad value inside the flattened `state` without its key, so check those
-        // keys through the plain struct first: its error names the key.
-        table.clone().try_into::<StateConfig>().map_err(|e| e.to_string())?;
         let mut cfg: Self = table.try_into().map_err(|e| e.to_string())?;
         cfg.state.sanitize();
         Ok(cfg)
@@ -365,6 +371,11 @@ mod tests {
         assert_eq!(high.state.primary_pad_max_hardswaps, MAX_HARDSWAP_WEAPONS);
         assert_close(high.state.center_deadzone, 0.75);
         assert_eq!(high.state.full_charge_hold_ms, MAX_FULL_CHARGE_HOLD_MS);
+
+        // TOML can spell NaN; it loads as the "no deadzone" it always behaved as, and saves as 0.
+        let nan = ModConfig::from_toml_str("center_deadzone = nan\n").expect("nan should load");
+        assert_eq!(nan.state.center_deadzone, 0.0);
+        assert_eq!(saved_table(&nan)["center_deadzone"].as_float(), Some(0.0));
     }
 
     // Bugs caught: 0, False positives: 0
@@ -546,14 +557,12 @@ mod tests {
         let default_overlay = defaults["overlay"].as_table().expect("overlay table");
         for key in default_overlay.keys() {
             let mut file = custom.clone();
+            file["overlay"].as_table_mut().expect("overlay table").remove(key);
             let mut expected = custom.clone();
-            let overlay = |t: &mut toml::Table| t["overlay"].as_table_mut().cloned();
-            let mut file_overlay = overlay(&mut file).expect("overlay table");
-            file_overlay.remove(key);
-            file.insert("overlay".to_string(), toml::Value::Table(file_overlay));
-            let mut expected_overlay = overlay(&mut expected).expect("overlay table");
-            expected_overlay.insert(key.clone(), default_overlay[key].clone());
-            expected.insert("overlay".to_string(), toml::Value::Table(expected_overlay));
+            expected["overlay"]
+                .as_table_mut()
+                .expect("overlay table")
+                .insert(key.clone(), default_overlay[key].clone());
             assert_eq!(load(&file), expected, "overlay key `{key}` missing");
         }
         assert_eq!(load(&toml::Table::new()), defaults, "empty file");

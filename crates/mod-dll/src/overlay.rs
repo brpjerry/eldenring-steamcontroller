@@ -901,7 +901,7 @@ impl SpellWheelOverlay {
                                 .display_format("%d ms")
                                 .build(&mut hold_ms)
                             {
-                                cfg.state.full_charge_hold_ms = hold_ms as u32;
+                                cfg.state.full_charge_hold_ms = u32::try_from(hold_ms).unwrap_or(0);
                                 *dirty = true;
                             }
                         }
@@ -1444,7 +1444,8 @@ impl SpellWheelOverlay {
 }
 
 /// Settings slider for a `1..=max` count; returns true when it was edited. A typed-in value
-/// (Ctrl+Click) may be out of range until `StateConfig::sanitize` runs on the edited config.
+/// (Ctrl+Click) may be out of range until `StateConfig::sanitize` runs on the edited config; a
+/// negative one becomes zero so that it clamps to the minimum.
 fn count_slider(ui: &Ui, label: &str, max: usize, value: &mut usize) -> bool {
     let mut shown = *value as i32;
     let changed = ui
