@@ -19,8 +19,9 @@ use er_sc_core::{
     CastAction, CastButton, CastStateMachine, CatalystCapabilities, FrameHapticInput,
     HeavySlot2Controller, HeavySlot2Input, PadActionTarget, PadCategory,
     PadSide, PerPad, Slot1LockController, Slot1LockInput, SprintDodgeAction, SprintDodgeController,
-    SprintDodgeInput, SprintState, TouchpadState, WeaponInventoryCandidate, WeaponStance, active_cast_buttons,
-    resolve_cast_button, resolve_heavy_slot2_cast_button, select_frame_haptic, select_recent_weapons,
+    SprintDodgeInput, SprintState, StepInput, TouchpadState, WeaponInventoryCandidate, WeaponStance,
+    WheelCounts, active_cast_buttons, plan_wheels, resolve_cast_button,
+    resolve_heavy_slot2_cast_button, select_frame_haptic, select_recent_weapons,
 };
 use fromsoftware_shared::{FromStatic, SharedTaskImpExt};
 use tracing::{debug, info, warn};
@@ -225,9 +226,17 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
     // by the `ChrIns_PreBehaviorSafe` task and the HUD snapshot never keep stale in-game values.
     let game_data_man = unsafe { GameDataMan::instance_mut() }.ok();
     let (Some(player_ins), Some(game_data_man)) = (main_player, game_data_man) else {
-        let _ = local
-            .sm
-            .step_all_categories(&input, &cfg.state, 0, 0, 0, false, dt_ms, |_| false);
+        // Nothing to put on the wheels, but each assigned pad still has one for the settings
+        // preview to draw.
+        let wheels = plan_wheels(&cfg.state, WheelCounts::default(), false);
+        let frame = StepInput {
+            touchpad: &input,
+            cfg: &cfg.state,
+            wheels: &wheels,
+            actions_enabled: false,
+            dt_ms,
+        };
+        let _ = local.sm.step(frame, |_| false);
         local.slot1_lock.reset();
         local.quick_slot1_lock.reset();
         local.heavy_slot2.reset();
@@ -252,6 +261,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         }
         if let Ok(mut hud) = shared.hud.lock() {
             *hud = Default::default();
+            hud.wheels = wheels;
             hud.hid_attached = hid_attached;
             hud.controller_connected = input.connected;
             for side in PadSide::BOTH {
@@ -549,24 +559,32 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
     let heavy_slot2_button = attuned_spells.get(1).and_then(|slot2| {
         resolve_heavy_slot2_cast_button(stance, right_catalyst, left_catalyst, slot2.school)
     });
-    let mut state_cfg = cfg.state;
     // Reserve Slot 2 off the trackpad wheel only while R2 can actually cast it with the
     // currently active pure catalyst; otherwise keep Slot 2 reachable on the wheel.
-    state_cfg.catalyst_heavy_casts_slot2 &= heavy_slot2_button.is_some();
-    let cast_action = local.sm.step_all_categories(
-        &input,
-        &state_cfg,
-        attuned_spells.len(),
-        equipped_consumables.len(),
-        recent_weapons.len(),
-        allow_polling && !settings_open,
-        dt_ms,
-        |idx| {
-            attuned_spells
-                .get(idx)
-                .is_some_and(|s| s.chargeable && s.has_enough_fp)
+    let slot2_reserved = cfg.state.catalyst_heavy_casts_slot2 && heavy_slot2_button.is_some();
+    // The one wheel plan of this tick: the state machine resolves the pads against it and the
+    // overlay draws it from the HUD snapshot.
+    let wheels = plan_wheels(
+        &cfg.state,
+        WheelCounts {
+            spells: attuned_spells.len(),
+            consumables: equipped_consumables.len(),
+            weapons: recent_weapons.len(),
         },
+        slot2_reserved,
     );
+    let frame = StepInput {
+        touchpad: &input,
+        cfg: &cfg.state,
+        wheels: &wheels,
+        actions_enabled: allow_polling && !settings_open,
+        dt_ms,
+    };
+    let cast_action = local.sm.step(frame, |idx| {
+        attuned_spells
+            .get(idx)
+            .is_some_and(|s| s.chargeable && s.has_enough_fp)
+    });
 
     struct EffectiveAction {
         source_pad: PadSide,
@@ -668,7 +686,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
                                             spell = %spell.name,
                                             raw_slot = spell.raw_slot_index,
                                             button = btn,
-                                            hold_ms = state_cfg.full_charge_hold_ms,
+                                            hold_ms = cfg.state.full_charge_hold_ms,
                                             "Engaged Stage 2 full-charge cast lock"
                                         );
                                     } else {
@@ -968,7 +986,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         intent: sm_intent,
         cast_succeeded: sm_action_succeeded,
         cast_blocked: sm_action_blocked,
-        primary_pad: state_cfg.priority_pad(),
+        primary_pad: cfg.state.priority_pad(),
         zone_crossed: PerPad::from_fn(|side| local.sm.pads[side].zone_crossed),
         haptics_enabled: cfg.haptics_enabled,
         hover_ticks_enabled: cfg.haptic_hover_ticks,
@@ -1054,6 +1072,8 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
             peak_pressure: local.peak_pressure[side],
             last_touch: local.last_touch[side],
         });
+        hud.wheels = wheels;
+        hud.slot2_reserved = slot2_reserved;
         hud.active = active_for_hud;
         hud.hardswap_lockout = hardswap_lockout;
         hud.active_cast_charge_locked = active_cast_charge_locked;

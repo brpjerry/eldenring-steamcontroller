@@ -6,8 +6,7 @@ use crate::layout::{
     DEFAULT_CENTER_DEADZONE, DEFAULT_HARDSWAP_MAX_WEAPONS, DEFAULT_PRIMARY_PAD_MAX_CONSUMABLES,
     DEFAULT_PRIMARY_PAD_MAX_SPELLS, HardswapHand, MAX_CENTER_DEADZONE, MAX_HARDSWAP_WEAPONS,
     MAX_PRIMARY_PAD_CONSUMABLES, MAX_PRIMARY_PAD_SPELLS, PadAssignment, PadCategory, PadSide,
-    PerPad, TriggerMode, pad_consumable_indices, pad_hardswap_indices, pad_spell_indices,
-    preferred_pad_for_category, priority_pad, resolve_zone,
+    PadWheel, PerPad, TriggerMode, preferred_pad_for_category, priority_pad, resolve_zone,
 };
 use crate::triton::{BackPaddles, HapticEvent};
 
@@ -379,8 +378,8 @@ pub fn select_frame_haptic(input: FrameHapticInput) -> Option<(PadSide, HapticEv
         .map(|pad| (pad, HapticEvent::HoverTick))
 }
 
-/// Active cast, item-use, or hardswap command emitted by [`CastStateMachine::step_all_categories`]
-/// on each game frame.
+/// Active cast, item-use, or hardswap command emitted by [`CastStateMachine::step`] on each game
+/// frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CastIntent {
     pub source_pad: PadSide,
@@ -397,6 +396,20 @@ pub struct CastIntent {
 pub enum CastAction {
     None,
     Inject(CastIntent),
+}
+
+/// What [`CastStateMachine::step`] reads on one game frame.
+#[derive(Debug, Clone, Copy)]
+pub struct StepInput<'a> {
+    pub touchpad: &'a TouchpadState,
+    pub cfg: &'a StateConfig,
+    /// This frame's wheels: [`plan_wheels`](crate::layout::plan_wheels) for the same `cfg`.
+    pub wheels: &'a PerPad<Option<PadWheel>>,
+    /// False while a menu or the settings panel keeps the pads from acting: hover is still
+    /// tracked, nothing is cast.
+    pub actions_enabled: bool,
+    /// Real time since the previous frame.
+    pub dt_ms: f32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -859,23 +872,14 @@ impl CastStateMachine {
         }
     }
 
-    /// Advances the unified multi-category (Spells, Consumables, and Hardswaps) state machine
-    /// using real elapsed frame time (`dt_ms`) and per-spell chargeability metadata.
-    #[allow(clippy::too_many_arguments)]
-    pub fn step_all_categories<F>(
-        &mut self,
-        input: &TouchpadState,
-        cfg: &StateConfig,
-        attuned_spell_count: usize,
-        equipped_consumable_count: usize,
-        recent_weapon_count: usize,
-        actions_enabled: bool,
-        dt_ms: f32,
-        is_chargeable: F,
-    ) -> CastAction
+    /// Advances the unified multi-category (Spells, Consumables, and Hardswaps) state machine by
+    /// one game frame. `is_chargeable` tells whether the spell at a compacted index can be
+    /// charged right now.
+    pub fn step<F>(&mut self, frame: StepInput<'_>, is_chargeable: F) -> CastAction
     where
         F: Fn(usize) -> bool,
     {
+        let StepInput { touchpad: input, cfg, wheels, actions_enabled, dt_ms } = frame;
         self.spell_hover.begin_frame();
         self.consumable_hover.begin_frame();
         let dt_ms = if dt_ms.is_finite() {
@@ -897,27 +901,15 @@ impl CastStateMachine {
                 side,
                 input.pads[side],
                 cfg,
-                attuned_spell_count,
-                equipped_consumable_count,
-                recent_weapon_count,
+                wheels[side].as_ref(),
                 actions_enabled,
             )
         });
 
         let hover_selects = !cfg.trigger_mode.casts_from_touchpad();
-        let spell_hover = self.category_hover_candidate(
-            cfg,
-            PadCategory::Spells,
-            attuned_spell_count,
-            equipped_consumable_count,
-        );
+        let spell_hover = self.category_hover_candidate(cfg, PadCategory::Spells);
         self.spell_hover.track(spell_hover, actions_enabled, hover_selects);
-        let consumable_hover = self.category_hover_candidate(
-            cfg,
-            PadCategory::Consumables,
-            attuned_spell_count,
-            equipped_consumable_count,
-        );
+        let consumable_hover = self.category_hover_candidate(cfg, PadCategory::Consumables);
         self.consumable_hover.track(consumable_hover, actions_enabled, hover_selects);
 
         if !actions_enabled {
@@ -1061,49 +1053,21 @@ impl CastStateMachine {
         CastAction::Inject(intent)
     }
 
-    fn category_hover_candidate(
-        &self,
-        cfg: &StateConfig,
-        category: PadCategory,
-        spell_count: usize,
-        consumable_count: usize,
-    ) -> Option<usize> {
-        let assignments = cfg.assignments();
-        let primary_side = preferred_pad_for_category(assignments, category)?;
-        let primary_pad = &self.pads[primary_side];
-        let secondary_pad = &self.pads[primary_side.other()];
-        let extract = |pad: &PadRuntimeState| {
-            pad.hovered_target
-                .filter(|target| target.category() == category)
-                .map(PadActionTarget::index)
-        };
-        let primary_count = match category {
-            PadCategory::Spells => pad_spell_indices(
-                primary_side,
-                assignments,
-                spell_count,
-                cfg.primary_pad_max_spells,
-                cfg.lock_slot1_default_spell,
-                cfg.catalyst_heavy_casts_slot2,
-            )
-            .len(),
-            PadCategory::Consumables => pad_consumable_indices(
-                primary_side,
-                assignments,
-                consumable_count,
-                cfg.primary_pad_max_consumables,
-                cfg.lock_slot1_default_consumable,
-            )
-            .len(),
-            // Exhaustiveness arm: `category_hover_candidate` is only queried for Spells & Consumables.
-            PadCategory::Hardswaps => 0,
-        };
-        if primary_count > 0 && primary_pad.sample.touched {
-            extract(primary_pad)
+    /// The hovered compacted index of `category`: from its preferred pad while that pad is
+    /// touched (even in its deadzone), else from the other pad. A pad of another category (or
+    /// Disabled) never yields a target for `category`, and a preferred pad without slots never
+    /// shadows the other pad: with a sanitized cap (`>= 1`) that pad has none either.
+    fn category_hover_candidate(&self, cfg: &StateConfig, category: PadCategory) -> Option<usize> {
+        let preferred = preferred_pad_for_category(cfg.assignments(), category)?;
+        let side = if self.pads[preferred].sample.touched {
+            preferred
         } else {
-            // A pad of another category (or Disabled) never yields a target for `category`.
-            extract(primary_pad).or_else(|| extract(secondary_pad))
-        }
+            preferred.other()
+        };
+        self.pads[side]
+            .hovered_target
+            .filter(|target| target.category() == category)
+            .map(PadActionTarget::index)
     }
 
     fn stage2_start_candidate(
@@ -1125,15 +1089,12 @@ impl CastStateMachine {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn update_pad(
         state: &mut PadRuntimeState,
         side: PadSide,
         sample: PadSample,
         cfg: &StateConfig,
-        attuned_spell_count: usize,
-        equipped_consumable_count: usize,
-        recent_weapon_count: usize,
+        wheel: Option<&PadWheel>,
         actions_enabled: bool,
     ) -> PadUpdate {
         let prev_zone = state.hovered_zone;
@@ -1142,8 +1103,8 @@ impl CastStateMachine {
         let prev_clicked = state.prev_clicked;
         let prev_charge_pressed = state.effective_charge_pressed;
 
-        let assignments = cfg.assignments();
-        let Some(category) = assignments[side].category() else {
+        // A Disabled pad has no wheel.
+        let Some(wheel) = wheel else {
             *state = PadRuntimeState {
                 sample,
                 prev_touched: sample.touched,
@@ -1155,6 +1116,7 @@ impl CastStateMachine {
                 stage2_target: None,
             };
         };
+        let category = wheel.category;
 
         // Hardswaps have no dedicated Elden Ring shoulder button to "execute hovered menu weapon",
         // so in HoverOnly mode a Hardswaps pad executes on Click (soft-press / hardware click).
@@ -1196,52 +1158,17 @@ impl CastStateMachine {
                             stage1_threshold
                         }));
 
-        let (pad_slots, rotate_half_step) = match category {
-            PadCategory::Spells => (
-                pad_spell_indices(
-                    side,
-                    assignments,
-                    attuned_spell_count,
-                    cfg.primary_pad_max_spells,
-                    cfg.lock_slot1_default_spell,
-                    cfg.catalyst_heavy_casts_slot2,
-                ),
-                cfg.rotate_spell_zones_half_step,
-            ),
-            PadCategory::Consumables => (
-                pad_consumable_indices(
-                    side,
-                    assignments,
-                    equipped_consumable_count,
-                    cfg.primary_pad_max_consumables,
-                    cfg.lock_slot1_default_consumable,
-                ),
-                cfg.rotate_consumable_zones_half_step,
-            ),
-            PadCategory::Hardswaps => (
-                pad_hardswap_indices(
-                    side,
-                    assignments,
-                    recent_weapon_count,
-                    cfg.hardswap_max_weapons,
-                    cfg.primary_pad_max_hardswaps,
-                ),
-                cfg.rotate_hardswap_zones_half_step,
-            ),
-        };
-        let pad_slot_count = pad_slots.len();
-
         let hovered_zone = resolve_zone(
-            pad_slot_count,
+            wheel.slots.len(),
             sample,
             cfg.center_deadzone,
             cfg.hysteresis_deg,
             prev_zone,
-            rotate_half_step,
+            wheel.rotate_half_step,
         );
 
         let hovered_target = hovered_zone
-            .and_then(|z| pad_slots.get(z).copied())
+            .and_then(|z| wheel.slots.get(z).copied())
             .map(|idx| match category {
                 PadCategory::Spells => PadActionTarget::Spell(idx),
                 PadCategory::Consumables => PadActionTarget::Consumable(idx),
@@ -1598,6 +1525,7 @@ impl SprintDodgeController {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::layout::{WheelCounts, plan_wheels};
     use CastAction::Inject;
     use PadActionTarget::{Consumable, Hardswap, Spell};
     use PadSide::{Left, Right};
@@ -1738,11 +1666,12 @@ mod tests {
         weapons: usize,
         dt_ms: f32,
         is_chargeable: fn(usize) -> bool,
+        r2_casts_slot2: bool,
     }
 
     impl Rig {
         /// Fresh machine with `spells` attuned spells (all chargeable), no Quick Items or
-        /// Hardswap weapons, at 60 fps.
+        /// Hardswap weapons, at 60 fps, holding a catalyst whose `R2` can cast Slot 2.
         fn new(cfg: StateConfig, spells: usize) -> Self {
             Self {
                 sm: CastStateMachine::new(),
@@ -1752,6 +1681,7 @@ mod tests {
                 weapons: 0,
                 dt_ms: 1000.0 / 60.0,
                 is_chargeable: |_| true,
+                r2_casts_slot2: true,
             }
         }
 
@@ -1775,6 +1705,12 @@ mod tests {
             self
         }
 
+        /// A melee weapon in the `R2` hand: no catalyst there to cast Slot 2.
+        fn r2_cannot_cast_slot2(mut self) -> Self {
+            self.r2_casts_slot2 = false;
+            self
+        }
+
         /// One game frame with actions enabled.
         fn frame(&mut self, input: TouchpadState) -> CastAction {
             self.step(input, true)
@@ -1785,17 +1721,27 @@ mod tests {
             self.step(input, false)
         }
 
+        /// This frame's wheels, with Slot 2 reserved the way the game task decides it: the
+        /// setting is on and `R2` can cast Slot 2.
+        fn wheels(&self) -> PerPad<Option<PadWheel>> {
+            let counts = WheelCounts {
+                spells: self.spells,
+                consumables: self.consumables,
+                weapons: self.weapons,
+            };
+            let slot2_reserved = self.cfg.catalyst_heavy_casts_slot2 && self.r2_casts_slot2;
+            plan_wheels(&self.cfg, counts, slot2_reserved)
+        }
+
         fn step(&mut self, input: TouchpadState, actions_enabled: bool) -> CastAction {
-            self.sm.step_all_categories(
-                &input,
-                &self.cfg,
-                self.spells,
-                self.consumables,
-                self.weapons,
+            let frame = StepInput {
+                touchpad: &input,
+                cfg: &self.cfg,
+                wheels: &self.wheels(),
                 actions_enabled,
-                self.dt_ms,
-                self.is_chargeable,
-            )
+                dt_ms: self.dt_ms,
+            };
+            self.sm.step(frame, self.is_chargeable)
         }
 
         /// [`haptics_on`] for the frame just stepped: `action`'s intent and this frame's zone
@@ -2234,82 +2180,83 @@ mod tests {
         assert_eq!(rig.sm.hover_select_spell(), Some(2));
     }
 
+    /// The rule `category_hover_candidate` was reduced from, which counts slots: a touched
+    /// preferred pad with slots owns the category's hover, otherwise the first pad (preferred
+    /// first) hovering a slot of the category does. Returns the hovered index and whether the
+    /// preferred pad supplied it.
+    fn slot_count_hover_rule(rig: &Rig, category: PadCategory) -> Option<(usize, bool)> {
+        let hovered = |side: PadSide| {
+            rig.sm.pads[side]
+                .hovered_target
+                .filter(|target| target.category() == category)
+                .map(PadActionTarget::index)
+        };
+        let preferred = preferred_pad_for_category(rig.cfg.assignments(), category)?;
+        let has_slots = rig.wheels()[preferred].as_ref().is_some_and(|w| !w.slots.is_empty());
+        let from_preferred = hovered(preferred).map(|index| (index, true));
+        if has_slots && rig.sm.pads[preferred].sample.touched {
+            from_preferred
+        } else {
+            from_preferred.or_else(|| hovered(preferred.other()).map(|index| (index, false)))
+        }
+    }
+
     // Bugs caught: 0, False positives: 0
     #[test]
-    fn hover_candidate_is_the_touched_preferred_pad_else_the_other_pad() {
-        // The hover candidate of a category reduces to one rule: the category's preferred pad
-        // while it is touched (even in its deadzone), else the other pad. That holds because a
-        // preferred pad without slots means the other pad has none of that category either, for
-        // any sanitized cap (>= 1), and because a lifted pad hovers nothing.
+    fn category_hover_matches_the_slot_count_rule_for_every_role_pairing_and_touch() {
+        // The machine picks a category's hover with a short rule: its preferred pad while that
+        // pad is touched (even in its deadzone), else the other pad. It agrees with the
+        // slot-counting rule it was reduced from because a preferred pad without slots means the
+        // other pad has none of that category either, for any sanitized cap (>= 1), and because
+        // a lifted pad hovers nothing.
         let touches = [PadSample::default(), touch(CENTER), touch(NORTH), touch(SOUTH)];
+        let touch_pairs = touches.map(|left| touches.map(|right| (left, right))).concat();
+        let role_pairs = PadAssignment::ALL
+            .map(|left| PadAssignment::ALL.map(|right| (left, right)))
+            .concat();
         // How often the preferred pad, then the other pad, supplied the hovered slot.
         let (mut from_preferred, mut from_other) = (0, 0);
-        for left_pad_assignment in PadAssignment::ALL {
-            for right_pad_assignment in PadAssignment::ALL {
-                for (cap, lock_slot1, heavy_slot2) in
-                    [(1, false, false), (4, false, false), (4, true, false), (1, true, true)]
+        for (left_pad_assignment, right_pad_assignment) in role_pairs {
+            for (cap, lock_slot1, heavy_slot2) in
+                [(1, false, false), (4, false, false), (4, true, false), (1, true, true)]
+            {
+                for (spells, consumables) in
+                    [(0, 0), (1, 6), (2, 1), (3, 2), (6, 0), (0, 3), (12, 10)]
                 {
                     let cfg = StateConfig {
                         left_pad_assignment,
                         right_pad_assignment,
                         primary_pad_max_spells: cap,
                         primary_pad_max_consumables: cap,
-                        primary_pad_max_hardswaps: cap,
                         lock_slot1_default_spell: lock_slot1,
                         lock_slot1_default_consumable: lock_slot1,
                         catalyst_heavy_casts_slot2: heavy_slot2,
                         ..test_base_cfg()
                     };
-                    for (spells, consumables) in
-                        [(0, 0), (1, 6), (2, 1), (3, 2), (6, 0), (0, 3), (12, 10)]
-                    {
-                        // One rig across every touch combination, so each combination also
-                        // starts from the hover the previous one left behind.
-                        let mut rig = Rig::new(cfg, spells).consumables(consumables).weapons(6);
-                        for left_touch in touches {
-                            for right_touch in touches {
-                                let _ = rig.frame(pads(left_touch, right_touch));
-                                for category in [PadCategory::Spells, PadCategory::Consumables] {
-                                    let hovered = |side: PadSide| {
-                                        rig.sm.pads[side]
-                                            .hovered_target
-                                            .filter(|target| target.category() == category)
-                                            .map(PadActionTarget::index)
-                                    };
-                                    let preferred =
-                                        preferred_pad_for_category(cfg.assignments(), category);
-                                    let expected = preferred.and_then(|pad| {
-                                        if rig.sm.pads[pad].sample.touched {
-                                            from_preferred += usize::from(hovered(pad).is_some());
-                                            hovered(pad)
-                                        } else {
-                                            from_other +=
-                                                usize::from(hovered(pad.other()).is_some());
-                                            hovered(pad.other())
-                                        }
-                                    });
-                                    assert_eq!(
-                                        rig.sm.category_hover_candidate(
-                                            &cfg,
-                                            category,
-                                            spells,
-                                            consumables
-                                        ),
-                                        expected,
-                                        "{category:?} left={left_pad_assignment:?} \
-                                         right={right_pad_assignment:?} cap={cap} \
-                                         lock_slot1={lock_slot1} heavy_slot2={heavy_slot2} \
-                                         spells={spells} consumables={consumables} \
-                                         left_touch={left_touch:?} right_touch={right_touch:?}"
-                                    );
-                                }
-                            }
+                    // One rig across every touch combination, so each combination also starts
+                    // from the hover the previous one left behind.
+                    let mut rig = Rig::new(cfg, spells).consumables(consumables).weapons(6);
+                    for &(left_touch, right_touch) in &touch_pairs {
+                        let _ = rig.frame(pads(left_touch, right_touch));
+                        let expected = [PadCategory::Spells, PadCategory::Consumables]
+                            .map(|category| slot_count_hover_rule(&rig, category));
+                        for (_, preferred_supplied) in expected.into_iter().flatten() {
+                            from_preferred += usize::from(preferred_supplied);
+                            from_other += usize::from(!preferred_supplied);
                         }
+                        assert_eq!(
+                            [rig.sm.active_hover_spell(), rig.sm.active_hover_consumable()],
+                            expected.map(|hover| hover.map(|(index, _)| index)),
+                            "left={left_pad_assignment:?} right={right_pad_assignment:?} \
+                             cap={cap} lock_slot1={lock_slot1} heavy_slot2={heavy_slot2} \
+                             spells={spells} consumables={consumables} \
+                             left_touch={left_touch:?} right_touch={right_touch:?}"
+                        );
                     }
                 }
             }
         }
-        // Both branches of the rule were exercised with a real hover.
+        // Both pads supplied a real hover somewhere in the sweep.
         assert!(from_preferred > 0 && from_other > 0, "{from_preferred} {from_other}");
     }
 
@@ -3062,6 +3009,20 @@ mod tests {
         assert_eq!(rig.sm.pads.right.hovered_target, Some(Spell(0)));
         let _ = rig.frame(right(touch(EAST)));
         assert_eq!(rig.sm.pads.right.hovered_target, Some(Spell(2)));
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn heavy_slot2_setting_alone_keeps_slot2_on_the_wheel_while_r2_cannot_cast_it() {
+        // 5 spells with nothing reserved -> Right pad has the first 4 [0, 1, 2, 3] (N, E, S, W)
+        // and Left the overflow [4].
+        let mut rig = Rig::new(heavy_slot2_wheel_cfg(), 5).r2_cannot_cast_slot2();
+
+        let _ = rig.frame(right(touch(EAST)));
+        assert_eq!(rig.sm.pads.right.hovered_target, Some(Spell(1)));
+        assert_eq!(rig.sm.hover_select_spell(), Some(1));
+        let _ = rig.frame(left(touch(NORTH)));
+        assert_eq!(rig.sm.pads.left.hovered_target, Some(Spell(4)));
     }
 
     // Bugs caught: 0, False positives: 0
