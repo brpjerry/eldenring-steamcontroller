@@ -1,6 +1,7 @@
 //! DirectX 12 ImGui trackpad spell overlay styled to match Elden Ring's native HUD,
 //! plus a Page Up in-game settings window.
 
+use std::cell::LazyCell;
 use std::f32::consts::PI;
 use std::fs;
 use std::path::PathBuf;
@@ -35,7 +36,7 @@ use crate::spells::SpellSchool;
 use crate::state::{HudSnapshot, ManualTest, SharedState};
 use crate::wheel_view::{
     SlotView, WheelSlot, WheelView, abbreviate_name, banner_text, empty_wheel_label, preview_pad,
-    role_badge, slot_caption,
+    slot_caption,
 };
 
 const NO_MOUSEMOVE_SENTINEL: u64 = u64::MAX;
@@ -382,12 +383,12 @@ impl SpellWheelOverlay {
         // published with them, and `cfg.state` here is the config it planned them with.
         if cfg.overlay.always_show {
             let alpha = cfg.overlay.opacity.clamp(0.0, 1.0);
-            if alpha <= MIN_WHEEL_ALPHA {
-                return;
-            }
-            let ctx = ctx(alpha);
+            // Built for the first wheel drawn and shared with the second.
+            let ctx = LazyCell::new(|| ctx(alpha));
             for side in PadSide::BOTH {
-                if let Some(wheel) = &snap.wheels[side]
+                // A NaN opacity (hand-edited config) fails this comparison and draws nothing.
+                if alpha > MIN_WHEEL_ALPHA
+                    && let Some(wheel) = &snap.wheels[side]
                     && (!wheel.slots.is_empty() || force_preview)
                 {
                     let anchor = cfg.overlay.pad_anchors()[side];
@@ -404,9 +405,10 @@ impl SpellWheelOverlay {
         }
     }
 
-    /// Tap-to-show mode: the one pad whose wheel is shown this frame, and its alpha. A pad
-    /// that is acting, touched or fading out comes first; while the settings panel is open
-    /// (`force_preview`) and no pad is, the previewed pad shows at full opacity.
+    /// Tap-to-show mode: the one pad whose wheel is shown this frame, and its alpha. An acting
+    /// or touched pad comes first. Otherwise normal play shows a pad that is fading out, and
+    /// the open settings panel (`force_preview`) shows the previewed pad at the configured
+    /// opacity instead.
     fn tap_to_show_pad(
         &self,
         cfg: &ModConfig,
@@ -1729,8 +1731,7 @@ fn draw_banner(c: &WheelCtx<'_>, w: &Wheel<'_>, show_top_pad_badge: bool) {
     // when the vignette banner auto-flips above the wheel near the bottom screen edge, it already
     // carries the role tag in its subtitle so the top stays clean and unobstructed.
     if show_top_pad_badge && !banner_pos.placed_above {
-        let role_badge = role_badge(w.view.side, &c.cfg.state);
-        let badge_size @ [tw, th] = ui.calc_text_size(&role_badge);
+        let badge_size @ [tw, th] = ui.calc_text_size(&text.role_badge);
         let ribbon_w = (tw + 44.0 * scale).max(110.0 * scale);
         let ribbon_h = th + 8.0 * scale;
         let ribbon_y =
@@ -1738,7 +1739,7 @@ fn draw_banner(c: &WheelCtx<'_>, w: &Wheel<'_>, show_top_pad_badge: bool) {
         let ribbon_center = [center[0], ribbon_y];
         draw_elden_ring_ribbon(c, ribbon_center, ribbon_w, ribbon_h);
         let badge_col = rgb_a(COL_IVORY, 0.94 * alpha);
-        c.sized_text(ribbon_center, badge_size, &role_badge, badge_col, alpha);
+        c.sized_text(ribbon_center, badge_size, &text.role_badge, badge_col, alpha);
     }
 
     let banner_center = [banner_pos.center_x, banner_pos.center_y];

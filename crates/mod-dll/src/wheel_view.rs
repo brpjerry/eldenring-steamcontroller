@@ -95,7 +95,8 @@ pub struct WheelView<'a> {
     pub side: PadSide,
     pub category: PadCategory,
     pub slots: Vec<SlotView<'a>>,
-    /// True while this wheel is casting, using or swapping one of its slots.
+    /// True while this pad's action on this category is running: a cast, use or swap of one of
+    /// the wheel's slots, or of a slot kept off the wheel (a Diagnostics test cast).
     pub pad_acting: bool,
     /// True while this wheel's cast is latched into a Stage 2 full-charge hold.
     pub charge_locked: bool,
@@ -162,8 +163,8 @@ impl<'a> WheelView<'a> {
     }
 }
 
-/// `"R SPELLS"`: the pad letter and its role tag, for the top ribbon and the banner subtitle.
-pub fn role_badge(side: PadSide, cfg: &StateConfig) -> String {
+/// `"R SPELLS"`: the pad letter and its role tag.
+fn role_badge(side: PadSide, cfg: &StateConfig) -> String {
     format!("{} {}", side.letter(), cfg.assignments()[side].short_tag())
 }
 
@@ -183,6 +184,8 @@ pub fn empty_wheel_label(side: PadSide, cfg: &StateConfig) -> String {
 pub struct BannerText {
     /// The named item and its cost or quantity; `None` when the banner names no item.
     pub title: Option<String>,
+    /// `"R SPELLS"`: the pad and its role, which also labels the top ribbon.
+    pub role_badge: String,
     /// The role badge, the action hint and (Spells) the FP readout.
     pub subtitle: String,
     /// True when the title names the hovered slot rather than the one selected in game.
@@ -200,9 +203,11 @@ pub fn banner_text(cfg: &ModConfig, snap: &HudSnapshot, view: &WheelView<'_>) ->
         PadCategory::Consumables => consumable_banner(cfg, snap, slot),
         PadCategory::Hardswaps => hardswap_banner(cfg, snap, view.side, slot),
     };
+    let role_badge = role_badge(view.side, &cfg.state);
     BannerText {
         title,
-        subtitle: format!("{}  |  {hint}", role_badge(view.side, &cfg.state)),
+        subtitle: format!("{role_badge}  |  {hint}"),
+        role_badge,
         title_is_hovered: view.hovered_slot().is_some(),
         title_unusable,
     }
@@ -437,7 +442,9 @@ pub fn preview_pad(
 
 #[cfg(test)]
 mod tests {
-    use er_sc_core::{CatalystCapabilities, PadActionTarget, PadAssignment};
+    use er_sc_core::{
+        CatalystCapabilities, PadActionTarget, PadAssignment, WheelCounts, plan_wheels,
+    };
 
     use super::*;
 
@@ -519,11 +526,14 @@ mod tests {
     };
 
     /// Four attuned spells (the last a free incantation), 80/120 FP, a staff in the right
-    /// hand, and the game's active spell on raw slot 0.
+    /// hand that reserves Slot 2 for `R2`, and the game's active spell on raw slot 0. Comet
+    /// takes two memory slots, so the last two spells' raw slots (3, 4) are one past their
+    /// compact indices (2, 3).
     fn spell_snapshot() -> HudSnapshot {
         let mut snap = HudSnapshot {
             current_fp: 80,
             max_fp: 120,
+            slot2_reserved: true,
             attuned_spells: vec![
                 spell(0, "Glintstone Pebble", SpellSchool::Sorcery, 7),
                 spell(1, "Comet", SpellSchool::Sorcery, 24),
@@ -532,16 +542,25 @@ mod tests {
             ],
             ..HudSnapshot::default()
         };
+        snap.attuned_spells[2].raw_slot_index = 3;
+        snap.attuned_spells[3].raw_slot_index = 4;
         snap.diag.right_catalyst = STAFF;
         snap
     }
 
-    /// The banner of the Right pad's Spells wheel over spells 2 and 3 (Slot 1 and Slot 2 are
-    /// off the wheel by default), with zone `hovered` hovered.
+    /// The banner of the Right pad's Spells wheel as the game plans it for `cfg` and `snap`,
+    /// with zone `hovered` hovered. By default Slot 1 and Slot 2 are off the wheel, which
+    /// leaves it spells 2 and 3.
     fn spell_banner(cfg: &ModConfig, snap: &mut HudSnapshot, hovered: Option<usize>) -> BannerText {
         snap.pads[PadSide::Right].state.hovered_zone = hovered;
-        let wheel = wheel(PadCategory::Spells, &[2, 3]);
-        let view = WheelView::new(cfg, snap, PadSide::Right, &wheel);
+        let counts = WheelCounts {
+            spells: snap.attuned_spells.len(),
+            ..WheelCounts::default()
+        };
+        let wheels = plan_wheels(&cfg.state, counts, snap.slot2_reserved);
+        let wheel = wheels[PadSide::Right].as_ref().expect("Right is a Spells pad");
+        assert_eq!(wheel.slots, [2, 3]);
+        let view = WheelView::new(cfg, snap, PadSide::Right, wheel);
         banner_text(cfg, snap, &view)
     }
 
@@ -550,7 +569,7 @@ mod tests {
     fn wheel_view_resolves_each_zone_and_skips_a_stale_index() {
         let cfg = ModConfig::default();
         let mut snap = spell_snapshot();
-        snap.active_raw_slot = 3;
+        snap.active_raw_slot = 4;
         snap.pads[PadSide::Right].state.hovered_zone = Some(0);
         snap.active = Some((PadSide::Right, PadActionTarget::Spell(2)));
         snap.active_cast_charge_locked = true;
@@ -610,11 +629,14 @@ mod tests {
         let cfg = ModConfig::default();
         let mut snap = spell_snapshot();
 
-        // A wheel slot selected in game.
-        snap.active_raw_slot = 3;
+        // A wheel slot selected in game, found by its raw slot and not its compact index.
+        snap.active_raw_slot = 4;
         let on_wheel = spell_banner(&cfg, &mut snap, None);
         assert_eq!(on_wheel.title.as_deref(), Some("Urgent Heal"));
         assert!(!on_wheel.title_is_hovered);
+        snap.active_raw_slot = 3;
+        let raw3 = spell_banner(&cfg, &mut snap, None);
+        assert_eq!(raw3.title.as_deref(), Some("Carian Slicer   (4 FP)"));
 
         // Slot 1 and Slot 2 are off the wheel, and named while their setting keeps them there.
         snap.active_raw_slot = 0;
@@ -623,19 +645,25 @@ mod tests {
         assert_eq!(slot1.subtitle, "R SPELLS  |  AUTO R1  |  FP 80/120");
 
         snap.active_raw_slot = 1;
-        snap.slot2_reserved = true;
         let slot2 = spell_banner(&cfg, &mut snap, None);
         assert_eq!(slot2.title.as_deref(), Some("Comet   (24 FP)"));
         assert_eq!(slot2.subtitle, "R SPELLS  |  R2  |  FP 80/120");
 
+        // With neither slot kept off the wheels, Slot 1 and Slot 2 are on the Left primary
+        // wheel (two spells) and the Right overflow wheel still holds spells 2 and 3: its
+        // banner names nothing while the game has Slot 1 or Slot 2 selected.
         let mut unlocked = cfg.clone();
         unlocked.state.lock_slot1_default_spell = false;
         unlocked.state.catalyst_heavy_casts_slot2 = false;
+        unlocked.state.left_pad_assignment = PadAssignment::Spells;
+        unlocked.state.right_pad_assignment = PadAssignment::SpellOverflow;
+        unlocked.state.primary_pad_max_spells = 2;
+        snap.slot2_reserved = false;
         for raw in [0, 1] {
             snap.active_raw_slot = raw;
             let none = spell_banner(&unlocked, &mut snap, None);
             assert_eq!(none.title, None);
-            assert_eq!(none.subtitle, "R SPELLS  |  AUTO  |  FP 80/120");
+            assert_eq!(none.subtitle, "R SPELLS+  |  AUTO  |  FP 80/120");
             assert!(!none.title_unusable);
         }
     }
@@ -685,39 +713,51 @@ mod tests {
         };
         snap.equipped_consumables[4].has_enough_fp = false;
         snap.equipped_consumables[4].can_use = false;
+        // Belt slot 1 is empty, so every item after the first sits one raw slot further on.
+        for item in &mut snap.equipped_consumables[1..] {
+            item.raw_slot_index += 1;
+        }
         let wheel = wheel(PadCategory::Consumables, &[1, 2, 3, 4]);
-        let mut banner = |cfg: &ModConfig, hovered: Option<usize>| {
+        let banner = |cfg: &ModConfig, snap: &mut HudSnapshot, hovered: Option<usize>| {
             snap.pads[PadSide::Left].state.hovered_zone = hovered;
-            let view = WheelView::new(cfg, &snap, PadSide::Left, &wheel);
-            banner_text(cfg, &snap, &view)
+            let view = WheelView::new(cfg, snap, PadSide::Left, &wheel);
+            banner_text(cfg, snap, &view)
         };
 
-        let empty = banner(&cfg, Some(0));
+        let empty = banner(&cfg, &mut snap, Some(0));
         assert_eq!(empty.title.as_deref(), Some("Flask of Cerulean Tears   (EMPTY)"));
         assert_eq!(empty.subtitle, "L ITEMS  |  EMPTY");
         assert!(empty.title_is_hovered && empty.title_unusable);
 
-        let stack = banner(&cfg, Some(1));
+        let stack = banner(&cfg, &mut snap, Some(1));
         assert_eq!(stack.title.as_deref(), Some("Ancestral Infant's Head   (x2, 12 FP)"));
         assert_eq!(stack.subtitle, "L ITEMS  |  USE ITEM (X)");
         assert!(!stack.title_unusable);
 
-        assert_eq!(banner(&cfg, Some(2)).title.as_deref(), Some("Spectral Steed Whistle"));
+        let free_tool = banner(&cfg, &mut snap, Some(2));
+        assert_eq!(free_tool.title.as_deref(), Some("Spectral Steed Whistle"));
 
-        let low_fp = banner(&cfg, Some(3));
+        let low_fp = banner(&cfg, &mut snap, Some(3));
         assert_eq!(low_fp.title.as_deref(), Some("Black Knife Tiche   (100 FP)"));
         assert_eq!(low_fp.subtitle, "L ITEMS  |  LOW FP");
         assert!(low_fp.title_unusable);
 
         // Without a hover: Quick Slot 1 is off the wheel and selected in game (raw slot 0).
-        let slot1 = banner(&cfg, None);
+        let slot1 = banner(&cfg, &mut snap, None);
         assert_eq!(slot1.title.as_deref(), Some("Flask of Crimson Tears   (x3)"));
         assert!(!slot1.title_is_hovered);
+        // A wheel item selected in game is found by its raw belt slot (3), not its index (2).
+        snap.active_quick_raw_slot = 3;
+        assert_eq!(
+            banner(&cfg, &mut snap, None).title.as_deref(),
+            Some("Ancestral Infant's Head   (x2, 12 FP)")
+        );
+        snap.active_quick_raw_slot = 0;
 
         cfg.state.trigger_mode = TriggerMode::HoverOnly;
-        assert_eq!(banner(&cfg, Some(1)).subtitle, "L ITEMS  |  HOVER SELECT");
+        assert_eq!(banner(&cfg, &mut snap, Some(1)).subtitle, "L ITEMS  |  HOVER SELECT");
         cfg.state.lock_slot1_default_consumable = false;
-        let none = banner(&cfg, None);
+        let none = banner(&cfg, &mut snap, None);
         assert_eq!((none.title, none.subtitle.as_str()), (None, "L ITEMS  |  HOVER SELECT"));
     }
 
@@ -784,7 +824,9 @@ mod tests {
     // Bugs caught: 0, False positives: 0
     #[test]
     fn spell_and_consumable_captions_follow_the_badge_and_cost_toggles() {
-        let comet = spell(1, "Comet", SpellSchool::Sorcery, 24);
+        // The badge counts compact indices, whatever raw slot the spell sits in.
+        let mut comet = spell(1, "Comet", SpellSchool::Sorcery, 24);
+        comet.raw_slot_index = 5;
         assert_eq!(captions(WheelSlot::Spell(&comet)), ["", "#2", "24 FP", "#2  24 FP"]);
         let free = spell(3, "Urgent Heal", SpellSchool::Incantation, 0);
         assert_eq!(captions(WheelSlot::Spell(&free)), ["", "#4", "", "#4"]);
