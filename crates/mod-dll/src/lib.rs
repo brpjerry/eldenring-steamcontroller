@@ -96,19 +96,24 @@ mod entrypoint {
             let config_path = dll_dir.join("er-steamcontroller.toml");
             let config = ModConfig::load_or_create(&config_path).unwrap_or_else(|e| {
                 let bak_path = config_path.with_extension("toml.bak");
-                if config_path.exists()
-                    && let Err(copy_err) = std::fs::copy(&config_path, &bak_path)
-                {
+                if !config_path.exists() {
                     error!(
-                        path = %bak_path.display(),
-                        "Failed backing up unreadable config before fallback: {copy_err}"
+                        path = %config_path.display(),
+                        "Using default settings (could not create config file): {e}"
+                    );
+                } else if let Err(copy_err) = std::fs::copy(&config_path, &bak_path) {
+                    error!(
+                        path = %config_path.display(),
+                        backup = %bak_path.display(),
+                        "Using default settings (backing up the unreadable config failed: {copy_err}): {e}"
+                    );
+                } else {
+                    error!(
+                        path = %config_path.display(),
+                        backup = %bak_path.display(),
+                        "Using default settings (previous file backed up): {e}"
                     );
                 }
-                error!(
-                    path = %config_path.display(),
-                    backup = %bak_path.display(),
-                    "Using default settings (previous file backed up): {e}"
-                );
                 ModConfig::default()
             });
             let settings_toggle_vk = config.settings_toggle_vk;
