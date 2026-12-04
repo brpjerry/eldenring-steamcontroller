@@ -44,6 +44,21 @@ const PRESSURE_HYSTERESIS: f32 = 0.03;
 /// Per-frame delta-time cap (ms) so brief loading hitches do not prematurely exhaust a charge hold.
 const MAX_STEP_DT_MS: f32 = 100.0;
 
+/// `dt_ms` clamped into `0.0..=MAX_STEP_DT_MS`, or `0.0` when it is not finite.
+fn sanitize_dt(dt_ms: f32) -> f32 {
+    if dt_ms.is_finite() {
+        dt_ms.clamp(0.0, MAX_STEP_DT_MS)
+    } else {
+        0.0
+    }
+}
+
+/// Counts a grace window down by a sanitized `dt_ms`, flooring at zero; true once it has run out.
+fn count_down_grace(grace_ms: &mut f32, dt_ms: f32) -> bool {
+    *grace_ms = (*grace_ms - dt_ms).max(0.0);
+    *grace_ms <= 0.0
+}
+
 /// Single touchpad contact sample in screen-space normalized coordinates.
 ///
 /// - `x`: `-1.0` (left / West) to `+1.0` (right / East)
@@ -416,7 +431,7 @@ struct PendingCast {
     wants_charge_lock: bool,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 struct PadUpdate {
     trigger: Option<PendingCast>,
     stage2_rising: bool,
@@ -454,11 +469,7 @@ impl Slot1LockController {
     }
 
     pub fn reset(&mut self) {
-        self.restore_grace_ms = 0.0;
-        self.last_hovered_spell = None;
-        self.hold_through_lift = false;
-        self.post_cast_grace = false;
-        self.deferred_hover_spell = None;
+        *self = Self::default();
     }
 
     /// Returns `Some(compact_slot_index)` when Elden Ring's active slot
@@ -466,11 +477,7 @@ impl Slot1LockController {
     /// for Quick Items) should be set to that compacted entry on this frame, or `None` to
     /// leave it untouched.
     pub fn step(&mut self, input: Slot1LockInput) -> Option<usize> {
-        let dt_ms = if input.dt_ms.is_finite() {
-            input.dt_ms.clamp(0.0, MAX_STEP_DT_MS)
-        } else {
-            0.0
-        };
+        let dt_ms = sanitize_dt(input.dt_ms);
 
         if !input.allow_update || input.attuned_spell_count == 0 {
             self.reset();
@@ -504,8 +511,7 @@ impl Slot1LockController {
                 if self.post_cast_grace && !hover_changed && !input.physical_cast_held {
                     // Thumb stayed stationary on the pre-cast spell while an R2/touchpad cast
                     // finished: preserve the cast spell across the roll/recovery buffer window.
-                    self.restore_grace_ms = (self.restore_grace_ms - dt_ms).max(0.0);
-                    if self.restore_grace_ms > 0.0 {
+                    if !count_down_grace(&mut self.restore_grace_ms, dt_ms) {
                         return None;
                     }
                 }
@@ -517,8 +523,8 @@ impl Slot1LockController {
                 self.hold_through_lift = input.physical_cast_held;
                 if input.physical_cast_held {
                     self.restore_grace_ms = SLOT1_RESTORE_GRACE_MS;
-                } else if self.restore_grace_ms > 0.0 {
-                    self.restore_grace_ms = (self.restore_grace_ms - dt_ms).max(0.0);
+                } else {
+                    count_down_grace(&mut self.restore_grace_ms, dt_ms);
                 }
                 return Some(spell_idx);
             }
@@ -537,11 +543,8 @@ impl Slot1LockController {
                 return Some(0);
             }
             self.hold_through_lift = false;
-            if self.restore_grace_ms > 0.0 {
-                self.restore_grace_ms = (self.restore_grace_ms - dt_ms).max(0.0);
-                if self.restore_grace_ms > 0.0 {
-                    return None;
-                }
+            if !count_down_grace(&mut self.restore_grace_ms, dt_ms) {
+                return None;
             }
             return Some(0);
         }
@@ -556,11 +559,8 @@ impl Slot1LockController {
             self.restore_grace_ms = 0.0;
             return Some(0);
         }
-        if self.restore_grace_ms > 0.0 {
-            self.restore_grace_ms = (self.restore_grace_ms - dt_ms).max(0.0);
-            if self.restore_grace_ms > 0.0 {
-                return None;
-            }
+        if !count_down_grace(&mut self.restore_grace_ms, dt_ms) {
+            return None;
         }
         Some(0)
     }
@@ -625,31 +625,19 @@ impl HeavySlot2Controller {
     }
 
     pub fn reset(&mut self) {
-        self.active = false;
-        self.remaining_min_frames = 0;
-        self.prev_physical_strong_attack = false;
-        self.suppress_until_release = false;
-        self.saved_raw_slot = None;
-        self.restore_grace_ms = 0.0;
+        *self = Self::default();
     }
 
     pub fn step(&mut self, input: HeavySlot2Input) -> HeavySlot2Action {
-        let dt_ms = if input.dt_ms.is_finite() {
-            input.dt_ms.clamp(0.0, MAX_STEP_DT_MS)
-        } else {
-            0.0
-        };
+        let dt_ms = sanitize_dt(input.dt_ms);
         let prev_r2 = self.prev_physical_strong_attack;
-        self.prev_physical_strong_attack = input.physical_strong_attack;
 
         if !input.enabled || !input.allow_update || input.attuned_spell_count < 2 {
-            self.active = false;
-            self.remaining_min_frames = 0;
-            self.suppress_until_release = false;
-            self.saved_raw_slot = None;
-            self.restore_grace_ms = 0.0;
+            self.reset();
+            self.prev_physical_strong_attack = input.physical_strong_attack;
             return HeavySlot2Action::default();
         }
+        self.prev_physical_strong_attack = input.physical_strong_attack;
 
         if !input.physical_strong_attack {
             self.suppress_until_release = false;
@@ -689,7 +677,7 @@ impl HeavySlot2Controller {
             }
             self.active = true;
             self.suppress_until_release = true;
-            self.remaining_min_frames = input.min_pulse_frames.max(1).saturating_sub(1);
+            self.remaining_min_frames = input.min_pulse_frames.saturating_sub(1);
             self.restore_grace_ms = SLOT1_RESTORE_GRACE_MS;
             return HeavySlot2Action {
                 suppress_strong_attack: true,
@@ -705,7 +693,7 @@ impl HeavySlot2Controller {
             }
             if input.physical_strong_attack {
                 if r2_rising {
-                    self.remaining_min_frames = input.min_pulse_frames.max(1).saturating_sub(1);
+                    self.remaining_min_frames = input.min_pulse_frames.saturating_sub(1);
                 } else {
                     self.remaining_min_frames = self.remaining_min_frames.saturating_sub(1);
                 }
@@ -750,12 +738,7 @@ impl HeavySlot2Controller {
             } else if input.physical_cast_held {
                 self.restore_grace_ms = 0.0;
                 restore_raw_slot = self.saved_raw_slot.take();
-            } else if self.restore_grace_ms > 0.0 {
-                self.restore_grace_ms = (self.restore_grace_ms - dt_ms).max(0.0);
-                if self.restore_grace_ms <= 0.0 {
-                    restore_raw_slot = self.saved_raw_slot.take();
-                }
-            } else {
+            } else if count_down_grace(&mut self.restore_grace_ms, dt_ms) {
                 restore_raw_slot = self.saved_raw_slot.take();
             }
         }
@@ -882,11 +865,7 @@ impl CastStateMachine {
         let StepInput { touchpad: input, cfg, wheels, actions_enabled, dt_ms } = frame;
         self.spell_hover.begin_frame();
         self.consumable_hover.begin_frame();
-        let dt_ms = if dt_ms.is_finite() {
-            dt_ms.clamp(0.0, MAX_STEP_DT_MS)
-        } else {
-            0.0
-        };
+        let dt_ms = sanitize_dt(dt_ms);
         let charge_target_ms = cfg.full_charge_hold_ms as f32;
 
         if !input.connected {
@@ -1079,11 +1058,7 @@ impl CastStateMachine {
         // A Disabled pad has no wheel.
         let Some(wheel) = wheel else {
             *state = PadRuntimeState { sample, ..PadRuntimeState::default() };
-            return PadUpdate {
-                trigger: None,
-                stage2_rising: false,
-                stage2_target: None,
-            };
+            return PadUpdate::default();
         };
         let category = wheel.category;
 
@@ -1168,11 +1143,7 @@ impl CastStateMachine {
             };
 
         if !actions_enabled || !casts_from_pad {
-            return PadUpdate {
-                trigger: None,
-                stage2_rising: false,
-                stage2_target: None,
-            };
+            return PadUpdate::default();
         }
 
         let stage2_blocked_in_zone = effective_trigger_mode == TriggerMode::TouchRelease
@@ -1368,11 +1339,7 @@ impl SprintDodgeController {
     }
 
     pub fn step(&mut self, input: SprintDodgeInput) -> SprintDodgeAction {
-        let dt_ms = if input.dt_ms.is_finite() {
-            input.dt_ms.clamp(0.0, MAX_STEP_DT_MS)
-        } else {
-            0.0
-        };
+        let dt_ms = sanitize_dt(input.dt_ms);
 
         if !input.enabled {
             // `game.rs` reports the paddle as released while disconnected, so require a fresh
