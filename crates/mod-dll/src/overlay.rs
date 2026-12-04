@@ -6,15 +6,15 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use er_sc_core::{
     BackPaddle, CastHand, HapticEvent, HardswapHand, MAX_FULL_CHARGE_HOLD_MS, MAX_HARDSWAP_WEAPONS,
     MAX_PRESSURE, MAX_PRIMARY_PAD_CONSUMABLES, MAX_PRIMARY_PAD_SPELLS, MIN_FULL_CHARGE_HOLD_MS,
-    PadAssignment, PadCategory, PadOverlayActivity, PadSide, PadWheel, PadZoneSpec, PerPad,
-    StateConfig, TriggerMode, ZoneGeometry, clamp_to_rounded_square, clamp_wheel_center_to_viewport,
-    compute_banner_placement, compute_icon_layout, dynamic_zones, ease_out_fade_alpha,
-    preferred_pad_for_category, rounded_square_boundary_point,
+    PadAssignment, PadCategory, PadIconLayout, PadOverlayActivity, PadSide, PadWheel, PadZoneSpec,
+    PerPad, StateConfig, TriggerMode, ZoneGeometry, clamp_to_rounded_square,
+    clamp_wheel_center_to_viewport, compute_banner_placement, compute_icon_layout, dynamic_zones,
+    ease_out_fade_alpha, preferred_pad_for_category, rounded_square_boundary_point,
     rounded_square_sector_samples, select_shared_overlay_pad,
 };
 use hudhook::imgui::{
@@ -346,6 +346,9 @@ impl ImguiRenderLoop for SpellWheelOverlay {
 }
 
 impl SpellWheelOverlay {
+    /// Draws the wheels: with Always Show each pad's wheel at its own anchor, otherwise at
+    /// most one wheel (`tap_to_show_pad`), anchored at its own category's stock bottom-left
+    /// HUD slot (Top Spell slot vs Bottom Quick Item slot) so adjacent wheels never collide.
     fn render_pad_wheels(
         &self,
         ui: &Ui,
@@ -353,58 +356,64 @@ impl SpellWheelOverlay {
         snap: &HudSnapshot,
         force_preview: bool,
     ) {
-        let [disp_w, disp_h] = ui.io().display_size;
-        if disp_w <= 1.0 || disp_h <= 1.0 {
+        let disp = ui.io().display_size;
+        if disp[0] <= 1.0 || disp[1] <= 1.0 {
             return;
         }
-        let scale = overlay_ui_scale(disp_h);
-        let radius = cfg.overlay.wheel_radius_px * scale;
-        let fade_dur = Duration::from_millis(cfg.overlay.fade_out_ms.max(1) as u64);
-
         let draw_list = ui.get_background_draw_list();
-        let banner_font = self
-            .banner_font_index
-            .and_then(|idx| ui.fonts().fonts().get(idx).copied());
+        let ctx = |alpha: f32| WheelCtx {
+            draw: &draw_list,
+            ui,
+            icons: &self.icons,
+            banner_font: self
+                .banner_font_index
+                .and_then(|idx| ui.fonts().fonts().get(idx).copied()),
+            cfg,
+            snap,
+            disp,
+            scale: overlay_ui_scale(disp[1]),
+            alpha,
+            pulse: 0.5 + 0.5 * (ui.time() as f32 * 14.0).sin(),
+        };
+        let on_screen = |[x, y]: [f32; 2]| [disp[0] * x, disp[1] * y];
 
         // The wheels come from the snapshot: the game task planned them for the pad states
         // published with them, and `cfg.state` here is the config it planned them with.
-        let assignments = cfg.state.assignments();
         if cfg.overlay.always_show {
+            let alpha = cfg.overlay.opacity.clamp(0.0, 1.0);
+            if alpha <= 0.01 {
+                return;
+            }
+            let ctx = ctx(alpha);
             for side in PadSide::BOTH {
-                let Some(wheel) = &snap.wheels[side] else {
-                    continue;
-                };
-                if wheel.slots.is_empty() && !force_preview {
-                    continue;
-                }
-                let [anchor_x, anchor_y] = cfg.overlay.pad_anchors()[side];
-                let alpha = cfg.overlay.opacity.clamp(0.0, 1.0);
-                if alpha > 0.01 {
-                    let center = [disp_w * anchor_x, disp_h * anchor_y];
-                    draw_pad_overlay(
-                        &draw_list,
-                        ui,
-                        &self.icons,
-                        banner_font,
-                        side,
-                        wheel,
-                        cfg,
-                        snap,
-                        center,
-                        radius,
-                        scale,
-                        alpha,
-                        false,
-                    );
+                if let Some(wheel) = &snap.wheels[side]
+                    && (!wheel.slots.is_empty() || force_preview)
+                {
+                    let anchor = cfg.overlay.pad_anchors()[side];
+                    draw_wheel(&ctx, side, wheel, on_screen(anchor), false);
                 }
             }
-            return;
+        } else if let Some((side, alpha)) = self.tap_to_show_pad(cfg, snap, force_preview)
+            && alpha > 0.01
+            && let Some(wheel) = &snap.wheels[side]
+        {
+            let hardswap_right_hand = cfg.state.hardswap_hand.resolve_is_right_hand(side);
+            let anchor = cfg.overlay.category_anchor(wheel.category, hardswap_right_hand);
+            draw_wheel(&ctx(alpha), side, wheel, on_screen(anchor), true);
         }
+    }
 
-        // Tap-to-show mode: render at most one pad at a time, anchored at its own category's
-        // stock bottom-left HUD slot (Top Spell slot vs Bottom Quick Item slot) so adjacent
-        // wheels never collide.
+    /// Tap-to-show mode: the one pad whose wheel is shown this frame, and its alpha. A pad
+    /// that is acting, touched or fading out comes first; while the settings panel is open
+    /// (`force_preview`) and no pad is, the previewed pad shows at full opacity.
+    fn tap_to_show_pad(
+        &self,
+        cfg: &ModConfig,
+        snap: &HudSnapshot,
+        force_preview: bool,
+    ) -> Option<(PadSide, f32)> {
         let base_opacity = cfg.overlay.opacity.clamp(0.0, 1.0);
+        let fade_out_ms = cfg.overlay.fade_out_ms.max(1) as f32;
         // One clock read for both pads, so pads released on the same game tick fade with equal
         // alpha and the tie goes to the primary pad.
         let now = Instant::now();
@@ -419,64 +428,19 @@ impl SpellWheelOverlay {
                 fade_alpha: if force_preview {
                     0.0
                 } else {
-                    compute_pad_alpha(touched, pad.last_touch, now, fade_dur, base_opacity)
+                    compute_pad_alpha(touched, pad.last_touch, now, fade_out_ms, base_opacity)
                 },
                 last_touch_seq: self.touch_seq[side],
             }
         });
 
-        let preview_pad =
-            preview_pad(self.preview_category, self.preview_hardswap_right, &cfg.state);
-
-        let chosen =
-            select_shared_overlay_pad(assignments, activity, base_opacity).or_else(|| {
-                force_preview
-                    .then_some(preview_pad)
-                    .flatten()
-                    .map(|pad| (pad, base_opacity))
-            });
-
-        if let Some((side, alpha)) = chosen
-            && alpha > 0.01
-            && let Some(wheel) = &snap.wheels[side]
-        {
-            let (anchor_x, anchor_y) = match wheel.category {
-                PadCategory::Spells => (cfg.overlay.spell_anchor_x, cfg.overlay.spell_anchor_y),
-                PadCategory::Consumables => (
-                    cfg.overlay.consumable_anchor_x,
-                    cfg.overlay.consumable_anchor_y,
-                ),
-                PadCategory::Hardswaps => {
-                    if cfg.state.hardswap_hand.resolve_is_right_hand(side) {
-                        (
-                            cfg.overlay.right_weapon_anchor_x,
-                            cfg.overlay.right_weapon_anchor_y,
-                        )
-                    } else {
-                        (
-                            cfg.overlay.left_weapon_anchor_x,
-                            cfg.overlay.left_weapon_anchor_y,
-                        )
-                    }
-                }
-            };
-            let center = [disp_w * anchor_x, disp_h * anchor_y];
-            draw_pad_overlay(
-                &draw_list,
-                ui,
-                &self.icons,
-                banner_font,
-                side,
-                wheel,
-                cfg,
-                snap,
-                center,
-                radius,
-                scale,
-                alpha,
-                true,
-            );
-        }
+        select_shared_overlay_pad(cfg.state.assignments(), activity, base_opacity).or_else(|| {
+            if !force_preview {
+                return None;
+            }
+            preview_pad(self.preview_category, self.preview_hardswap_right, &cfg.state)
+                .map(|pad| (pad, base_opacity))
+        })
     }
 
     fn render_settings_window(
@@ -1248,7 +1212,7 @@ fn compute_pad_alpha(
     currently_touched: bool,
     last_touch: Option<Instant>,
     now: Instant,
-    fade_dur: Duration,
+    fade_out_ms: f32,
     base_opacity: f32,
 ) -> f32 {
     if currently_touched {
@@ -1259,27 +1223,61 @@ fn compute_pad_alpha(
     };
     ease_out_fade_alpha(
         now.duration_since(t).as_secs_f32() * 1000.0,
-        fade_dur.as_secs_f32() * 1000.0,
+        fade_out_ms,
         base_opacity,
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_pad_overlay(
-    draw: &DrawListMut<'_>,
-    ui: &Ui,
-    icons: &IconTextureManager,
+/// What the wheel drawing functions share for one frame.
+struct WheelCtx<'a> {
+    draw: &'a DrawListMut<'a>,
+    ui: &'a Ui,
+    icons: &'a IconTextureManager,
     banner_font: Option<FontId>,
+    cfg: &'a ModConfig,
+    snap: &'a HudSnapshot,
+    /// Viewport size in pixels.
+    disp: [f32; 2],
+    /// `overlay_ui_scale` of the viewport.
+    scale: f32,
+    /// Opacity of the wheels drawn with this context (`0.0..=1.0`).
+    alpha: f32,
+    /// `0.0..=1.0` oscillation behind the acting and charging highlights.
+    pulse: f32,
+}
+
+/// One zone of the wheel being drawn: its slot state and where it is on screen.
+struct PreparedZone<'a> {
+    spec: PadZoneSpec,
+    slot: WheelSlot<'a>,
+    is_hovered: bool,
+    is_acting: bool,
+    is_selected_in_game: bool,
+    samples: Vec<(f32, [f32; 2])>,
+    anchor: [f32; 2],
+}
+
+/// Draws `side`'s wheel centered on `center`, moved only as far as the viewport requires.
+fn draw_wheel(
+    c: &WheelCtx<'_>,
     side: PadSide,
     wheel: &PadWheel,
-    cfg: &ModConfig,
-    snap: &HudSnapshot,
     center: [f32; 2],
-    half: f32,
-    scale: f32,
-    alpha: f32,
     show_top_pad_badge: bool,
 ) {
+    let &WheelCtx {
+        draw,
+        ui,
+        banner_font,
+        cfg,
+        snap,
+        disp: [disp_w, disp_h],
+        scale,
+        alpha,
+        pulse,
+        ..
+    } = c;
+    let half = cfg.overlay.wheel_radius_px * scale;
     let category = wheel.category;
     let zones = &dynamic_zones(wheel.slots.len(), wheel.rotate_half_step)[..];
     let view = WheelView::new(cfg, snap, side, wheel);
@@ -1287,7 +1285,6 @@ fn draw_pad_overlay(
     let (sample, hovered_zone) = (pad.sample, pad.hovered_zone);
     let corner_ratio = cfg.overlay.pad_corner_ratio.clamp(0.0, 0.5);
     let corner_px = half * 2.0 * corner_ratio;
-    let pulse = 0.5 + 0.5 * (ui.time() as f32 * 14.0).sin();
 
     let has_wedges = zones.len() >= 2;
     let deadzone = cfg.state.center_deadzone;
@@ -1299,7 +1296,6 @@ fn draw_pad_overlay(
     let inner_r = half * inner_norm;
 
     let icon_layout = compute_icon_layout(zones, half, inner_r, corner_ratio, scale);
-    let [disp_w, disp_h] = ui.io().display_size;
     let center = clamp_wheel_center_to_viewport(center, half, &icon_layout, disp_w, disp_h, scale);
     let pad_min = [center[0] - half, center[1] - half];
     let pad_max = [center[0] + half, center[1] + half];
@@ -1409,16 +1405,6 @@ fn draw_pad_overlay(
     }
 
     // Precompute zone metadata and clipped boundary samples so painter's order stays clean.
-    struct PreparedZone<'a> {
-        spec: PadZoneSpec,
-        slot: WheelSlot<'a>,
-        is_hovered: bool,
-        is_acting: bool,
-        is_selected_in_game: bool,
-        samples: Vec<(f32, [f32; 2])>,
-        anchor: [f32; 2],
-    }
-
     // `zones` is built from `wheel.slots`, so every slot of the view has its zone.
     let prepared: Vec<PreparedZone<'_>> = view
         .slots
@@ -1633,22 +1619,7 @@ fn draw_pad_overlay(
     // Layer 6: Native slot icons, active-slot diamond pip, and crisp compact captions.
     let ([_, content_min_y], [_, content_max_y]) = icon_layout.content_bounds(center, half);
     for z in &prepared {
-        draw_slot_content(
-            draw,
-            ui,
-            icons,
-            z.anchor,
-            icon_layout.base_side,
-            icon_layout.max_boosted_side,
-            scale,
-            z.slot,
-            cfg,
-            z.is_hovered,
-            z.is_acting,
-            z.is_selected_in_game,
-            pulse,
-            alpha,
-        );
+        draw_slot_content(c, &icon_layout, z);
     }
 
     // Stage 2 charge progress arc, drawn after the icons so a centered single-slot icon cannot
@@ -1855,23 +1826,26 @@ fn draw_pad_overlay(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_slot_content(
-    draw: &DrawListMut<'_>,
-    ui: &Ui,
-    icons: &IconTextureManager,
-    anchor: [f32; 2],
-    base_side: f32,
-    max_boosted_side: f32,
-    scale: f32,
-    slot: WheelSlot<'_>,
-    cfg: &ModConfig,
-    is_hovered: bool,
-    is_acting: bool,
-    is_selected_in_game: bool,
-    pulse: f32,
-    alpha: f32,
-) {
+/// Draws a slot's icon (with its halo, selected pip and caption), or its name while the icon
+/// is not available.
+fn draw_slot_content(c: &WheelCtx<'_>, icon_layout: &PadIconLayout, z: &PreparedZone<'_>) {
+    let &WheelCtx {
+        draw,
+        icons,
+        scale,
+        alpha,
+        pulse,
+        ..
+    } = c;
+    let &PreparedZone {
+        slot,
+        is_hovered,
+        is_acting,
+        is_selected_in_game,
+        anchor,
+        ..
+    } = z;
+    let (base_side, max_boosted_side) = (icon_layout.base_side, icon_layout.max_boosted_side);
     if let Some(tex_id) = icons.texture_for(slot.icon_id()) {
         let usable = slot.can_use();
         let hover_boost = if is_acting {
@@ -1922,33 +1896,21 @@ fn draw_slot_content(
 
         // Align the compact slot/cost/quantity pill flush with the icon's bottom edge so
         // North icons never hang into the transparent center deadzone or collide with banners.
-        draw_slot_sub_caption(
-            draw,
-            ui,
-            [icon_center[0], img_max[1]],
-            true,
-            slot,
-            cfg,
-            scale,
-            alpha,
-        );
+        draw_slot_sub_caption(c, [icon_center[0], img_max[1]], true, slot);
         return;
     }
 
-    draw_slot_label(draw, ui, anchor, slot, cfg, scale, is_hovered, alpha);
+    draw_slot_label(c, anchor, slot, is_hovered);
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_slot_label(
-    draw: &DrawListMut<'_>,
-    ui: &Ui,
-    anchor: [f32; 2],
-    slot: WheelSlot<'_>,
-    cfg: &ModConfig,
-    scale: f32,
-    is_hovered: bool,
-    alpha: f32,
-) {
+fn draw_slot_label(c: &WheelCtx<'_>, anchor: [f32; 2], slot: WheelSlot<'_>, is_hovered: bool) {
+    let &WheelCtx {
+        draw,
+        ui,
+        scale,
+        alpha,
+        ..
+    } = c;
     let short_name = abbreviate_name(slot.name(), 14);
     let name_col = if !slot.can_use() {
         rgb_a(COL_LOW_FP, 0.92 * alpha)
@@ -1967,32 +1929,26 @@ fn draw_slot_label(
         alpha,
     );
 
-    draw_slot_sub_caption(
-        draw,
-        ui,
-        [anchor[0], anchor[1] + 10.0 * scale],
-        false,
-        slot,
-        cfg,
-        scale,
-        alpha,
-    );
+    draw_slot_sub_caption(c, [anchor[0], anchor[1] + 10.0 * scale], false, slot);
 }
 
 /// Draws the compact pill under a slot: `#N` badge (Show Slot Badges), FP cost / quantity /
 /// `+N` (Show Cost / Qty / +Lvl), and, independent of both toggles, the `RH`/`LH` tag on a
 /// weapon equipped in the opposite hand. Draws nothing when the pill would be empty.
-#[allow(clippy::too_many_arguments)]
 fn draw_slot_sub_caption(
-    draw: &DrawListMut<'_>,
-    ui: &Ui,
+    c: &WheelCtx<'_>,
     pos: [f32; 2],
     align_bottom: bool,
     slot: WheelSlot<'_>,
-    cfg: &ModConfig,
-    scale: f32,
-    alpha: f32,
 ) {
+    let &WheelCtx {
+        draw,
+        ui,
+        cfg,
+        scale,
+        alpha,
+        ..
+    } = c;
     let sub = slot_caption(slot, &cfg.overlay);
     if sub.is_empty() {
         return;
