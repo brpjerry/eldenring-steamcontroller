@@ -10,11 +10,11 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use eldenring::cs::{
-    CSInGamePad, CSMenuManImp, CSMouseMan, CSPad, CSTaskGroupIndex, CSTaskImp, ChrAsmArmStyle,
-    ChrAsmSlot, EquipGameData, EquipParamGoods, GaitemHandle, GameDataMan, ItemCategory,
-    LadderState, Magic, PlayerGameData, PlayerIns, SoloParamRepository, UserInputKey, WorldChrMan,
+    CSInGamePad, CSMenuManImp, CSTaskGroupIndex, CSTaskImp, ChrAsmArmStyle, ChrAsmSlot,
+    EquipGameData, EquipParamGoods, GaitemHandle, GameDataMan, ItemCategory, LadderState, Magic,
+    PlayerGameData, PlayerIns, SoloParamRepository, UserInputKey, WorldChrMan,
 };
-use eldenring::fd4::{FD4PadManager, FD4TaskData, InputType};
+use eldenring::fd4::{FD4PadManager, FD4TaskData};
 use er_sc_core::{
     CastButton, CastIntent, CastStateMachine, CatalystCapabilities, FrameHapticInput,
     HeavySlot2Controller, HeavySlot2Input, PadActionTarget, PadCategory, PadSide, PadWheel,
@@ -32,10 +32,14 @@ use crate::hardswap::runtime::{
     ARMAMENT_SLOTS, EquipGearFn, execute_hardswap, hardswap_lockout_reason, resolve_equip_gear_fn,
 };
 use crate::items::{EquippedConsumableInfo, classify_goods_state, has_enough_fp, lookup_item_name};
+use crate::pad::{
+    SettingsCursor, clear_digital_key, inject_digital_key, poll_raw_digital_key,
+    resolve_digital_vidx,
+};
 use crate::spells::{AttunedSpellInfo, SpellSchool, lookup_spell_name};
 use crate::state::{
-    HidDiag, HudSnapshot, InputIndices, MOUSE_BUTTON_CODE_BASE, ManualPulse, ManualTest,
-    PlayerHud, SharedState, TickHud, mouse_button_index, reject_action,
+    HidDiag, HudSnapshot, InputIndices, ManualPulse, ManualTest, PlayerHud, SharedState, TickHud,
+    reject_action,
 };
 use crate::weapons::{
     HardswapWeaponInfo, UNARMED_WEAPON_PARAM_ID, lookup_weapon_name, unupgraded_id, weapon_row,
@@ -44,6 +48,10 @@ use crate::weapons::{
 
 /// Frame time assumed on the first frame, which has no previous frame to measure from.
 const FIRST_FRAME_DT_MS: f32 = 1000.0 / 60.0;
+
+/// Stack limit assumed for a Quick Item without an `EquipParamGoods` row, which makes it count
+/// as a plain stackable consumable.
+const UNKNOWN_GOODS_MAX_NUM: i16 = 99;
 
 /// `CSRideNode::ride_state` value while actively riding Torrent (`0 = none`, `3 = getting on`,
 /// `5 = riding`, `7 = dismounting`); checked alongside `ride.is_mounted` during transitions.
@@ -67,8 +75,7 @@ struct GameTickState {
     logged_vidx: bool,
     equip_gear_fn: Option<EquipGearFn>,
     hardswap_status: String,
-    saved_show_cursor: Option<bool>,
-    saved_disable_mouse_cursor: Option<bool>,
+    settings_cursor: SettingsCursor,
 }
 
 /// What every step of one game frame reads: the config and HID view it started with, and its
@@ -763,8 +770,8 @@ pub fn register_game_task(cs_task: &CSTaskImp, shared: Arc<SharedState>) {
 /// - Reads come before the mod's writes. The loadout is read, then every pad poll happens in
 ///   `read_pad`, then the state machine decides; no button is pressed or released and no slot
 ///   is selected before that. Two things write earlier: the settings panel's mouse block
-///   (`sync_settings_cursor_and_mouse_block`), and the Diagnostics test hardswap, whose changes
-///   to the armaments are read again before the pad is polled.
+///   (`SettingsCursor::sync`), and the Diagnostics test hardswap, whose changes to the
+///   armaments are read again before the pad is polled.
 /// - An action's button press and its slot write land on the same frame (`cast_spell`,
 ///   `use_item`, `step_heavy_slot2`), so the game acts on the slot the press was meant for.
 /// - Each later controller is told what the earlier ones did on this frame and stands down:
@@ -772,7 +779,7 @@ pub fn register_game_task(cs_task: &CSTaskImp, shared: Arc<SharedState>) {
 ///   use.
 fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
     let frame = local.begin_frame(shared);
-    sync_settings_cursor_and_mouse_block(frame.settings_open, local);
+    local.settings_cursor.sync(frame.settings_open);
     let Some(mut game) = Game::acquire() else {
         return local.idle_frame(frame);
     };
@@ -1068,7 +1075,16 @@ fn extract_equipped_consumables(
                     fp_cost,
                     current_fp,
                 ),
-                None => classify_goods_state(true, false, false, 0, 99, raw_quantity, 0, current_fp),
+                None => classify_goods_state(
+                    true,
+                    false,
+                    false,
+                    0,
+                    UNKNOWN_GOODS_MAX_NUM,
+                    raw_quantity,
+                    0,
+                    current_fp,
+                ),
             };
             let name = lookup_item_name(param_id, fmg_names, custom_names);
 
@@ -1269,243 +1285,5 @@ fn read_pad(
             use_item: vidx(UserInputKey::UseItem),
             backstep: vidx(UserInputKey::Backstep),
         },
-    }
-}
-
-/// The bindings of `key` the game would poll right now, as `(virtual input index, type)`: the
-/// enabled ones (`state_1 && !state_2`) that have a non-negative virtual input index.
-fn active_bindings(pad: &CSPad, key: UserInputKey) -> impl Iterator<Item = (i32, InputType)> {
-    let check_map = unsafe { pad.input_code_check.as_ref() };
-    let key_assign = unsafe { pad.key_assign.as_ref() };
-    unsafe { pad.input_type_group.as_ref() }
-        .find(&key)
-        .into_iter()
-        .flat_map(|group| group.iter())
-        .filter_map(move |(mapped_input, input_type)| {
-            let check = check_map.find(&mapped_input)?;
-            let vidx = key_assign.get_virtual_input_index(mapped_input)?;
-            (check.state_1 && !check.state_2 && vidx >= 0).then_some((vidx, input_type))
-        })
-}
-
-/// How many digital inputs the pad's virtual multi device holds.
-fn digital_bit_capacity(pad: &CSPad) -> usize {
-    let multi_device = unsafe { pad.pad_device.as_ref().virtual_multi_device.as_ref() };
-    multi_device.virtual_input_data.dynamic_bitset.integer_count * 32
-}
-
-/// The mouse button state bound to the virtual input `vidx`, if any.
-fn mouse_button_of(pad: &CSPad, vidx: i32) -> Option<usize> {
-    let key_assign = unsafe { pad.key_assign.as_ref() };
-    key_assign
-        .mouse_button_states_map
-        .find(&vidx)
-        .copied()
-        .and_then(mouse_button_index)
-}
-
-/// The virtual digital input to press for `key`: its first active key-down binding, preferring
-/// one that is not bound to the mouse.
-fn resolve_digital_vidx(pad: &CSPad, key: UserInputKey) -> Option<i32> {
-    let key_assign = unsafe { pad.key_assign.as_ref() };
-    let bit_cap = digital_bit_capacity(pad);
-    let mut mouse_bound = None;
-    for (vidx, input_type) in active_bindings(pad, key) {
-        if input_type != InputType::AreKeysDown || vidx as usize >= bit_cap {
-            continue;
-        }
-        // Any mouse code counts here, not only the button states `mouse_button_index` accepts.
-        let on_mouse = key_assign
-            .mouse_button_states_map
-            .find(&vidx)
-            .is_some_and(|&code| code > MOUSE_BUTTON_CODE_BASE);
-        if !on_mouse {
-            return Some(vidx);
-        }
-        mouse_bound = mouse_bound.or(Some(vidx));
-    }
-    mouse_bound
-}
-
-/// Reads the live physical digital state of `key` directly from `virtual_multi_device`,
-/// ignoring `pad.allow_polling` so held buttons remain observable while menus are open.
-fn poll_raw_digital_key(pad: &CSPad, key: UserInputKey) -> bool {
-    let pad_device = unsafe { pad.pad_device.as_ref() };
-    let multi_device = unsafe { pad_device.virtual_multi_device.as_ref() };
-    let bit_cap = digital_bit_capacity(pad);
-    active_bindings(pad, key).any(|(vidx, input_type)| {
-        let index = vidx as usize;
-        if index >= bit_cap {
-            return false;
-        }
-        match input_type {
-            InputType::AreKeysDown => {
-                multi_device.get_virtual_digital_state(index)
-                    || mouse_button_of(pad, vidx)
-                        .is_some_and(|m| pad_device.unk78.mouse_button_states[m])
-            }
-            InputType::AreKeysUp => !multi_device.get_virtual_digital_state(index),
-            InputType::IsStickMoving => multi_device.get_virtual_analog_state(index) != 0.0,
-        }
-    })
-}
-
-/// Presses `key` on `pad` for this frame. False when the key has no usable binding.
-fn inject_digital_key(pad: &mut CSPad, key: UserInputKey) -> bool {
-    let Some(vidx) = resolve_digital_vidx(pad, key) else {
-        return false;
-    };
-    let multi_device = unsafe { pad.pad_device.as_mut().virtual_multi_device.as_mut() };
-    multi_device.set_virtual_digital_state(vidx as usize, true);
-    true
-}
-
-/// Releases every active key-down and stick binding of `key` on `pad`, including the mouse
-/// button state behind a key-down binding.
-fn clear_digital_key(pad: &mut CSPad, key: UserInputKey) {
-    // Collected first: the walk borrows the pad the writes below mutate. A key has at most
-    // four bindings.
-    let mut targets = [None; 4];
-    let bindings = active_bindings(pad, key).filter(|&(_, ty)| ty != InputType::AreKeysUp);
-    for (target, (vidx, input_type)) in targets.iter_mut().zip(bindings) {
-        let mouse_button = (input_type == InputType::AreKeysDown)
-            .then(|| mouse_button_of(pad, vidx))
-            .flatten();
-        *target = Some((vidx as usize, input_type, mouse_button));
-    }
-
-    let bit_cap = digital_bit_capacity(pad);
-    let pad_device = unsafe { pad.pad_device.as_mut() };
-    let multi_device = unsafe { pad_device.virtual_multi_device.as_mut() };
-    for (vidx, input_type, mouse_button) in targets.into_iter().flatten() {
-        match input_type {
-            InputType::AreKeysDown => {
-                if vidx < bit_cap {
-                    multi_device.set_virtual_digital_state(vidx, false);
-                }
-                if let Some(m) = mouse_button {
-                    pad_device.unk78.mouse_button_states[m] = false;
-                }
-            }
-            InputType::IsStickMoving => {
-                multi_device.set_virtual_analog_state(vidx, 0.0);
-            }
-            InputType::AreKeysUp => {}
-        }
-    }
-}
-
-/// Reveals Elden Ring's cursor and suppresses DirectInput / pad mouse inputs while the
-/// interactive settings panel is open, then restores prior cursor state on close.
-fn sync_settings_cursor_and_mouse_block(settings_open: bool, local: &mut GameTickState) {
-    if settings_open {
-        if local.saved_show_cursor.is_none() {
-            local.saved_show_cursor = unsafe { CSMouseMan::instance() }
-                .ok()
-                .map(|m| m.show_cursor);
-        }
-        if local.saved_disable_mouse_cursor.is_none() {
-            local.saved_disable_mouse_cursor = unsafe { CSMenuManImp::instance() }
-                .ok()
-                .map(|m| m.disable_mouse_cursor);
-        }
-        if let Ok(mouse_man) = unsafe { CSMouseMan::instance_mut() } {
-            mouse_man.show_cursor = true;
-        }
-        if let Ok(menu_man) = unsafe { CSMenuManImp::instance_mut() } {
-            menu_man.disable_mouse_cursor = false;
-        }
-        if let Ok(pad_man) = unsafe { FD4PadManager::instance_mut() } {
-            block_game_mouse_inputs(pad_man);
-        }
-    } else {
-        if let Some(prev) = local.saved_show_cursor.take()
-            && let Ok(mouse_man) = unsafe { CSMouseMan::instance_mut() }
-        {
-            mouse_man.show_cursor = prev;
-        }
-        if let Some(prev) = local.saved_disable_mouse_cursor.take()
-            && let Ok(menu_man) = unsafe { CSMenuManImp::instance_mut() }
-        {
-            menu_man.disable_mouse_cursor = prev;
-        }
-    }
-}
-
-fn block_game_mouse_inputs(pad_man: &mut FD4PadManager) {
-    for pad_device_ptr in pad_man.pad_device_list.iter_mut() {
-        let pad_device = unsafe { pad_device_ptr.as_mut() };
-        pad_device.unk78.mouse_button_states.fill(false);
-
-        let mouse_device = unsafe { pad_device.mouse_device.as_mut() };
-        mouse_device.di_mouse_state.lx = 0;
-        mouse_device.di_mouse_state.ly = 0;
-        mouse_device.di_mouse_state.lz = 0;
-        mouse_device.di_mouse_state.buttons.fill(0);
-        mouse_device.normalized_lx = 0.0;
-        mouse_device.normalized_ly = 0.0;
-        mouse_device.normalized_lz = 0.0;
-
-        let multi_device = unsafe { pad_device.virtual_multi_device.as_mut() };
-        let mouse_bits = mouse_device
-            .virtual_input_data
-            .dynamic_bitset
-            .as_slice_mut();
-        let multi_bits = multi_device
-            .virtual_input_data
-            .dynamic_bitset
-            .as_slice_mut();
-        if mouse_bits.len() == multi_bits.len() {
-            for (m_word, v_word) in mouse_bits.iter_mut().zip(multi_bits.iter_mut()) {
-                *v_word &= !*m_word;
-                *m_word = 0;
-            }
-        } else {
-            mouse_bits.fill(0);
-        }
-
-        let mouse_analog = &mut mouse_device.virtual_input_data.analog_key_info.vector;
-        let multi_analog = &mut multi_device.virtual_input_data.analog_key_info.vector;
-        if mouse_analog.len() == multi_analog.len() {
-            for i in 0..mouse_analog.len() {
-                if let Some(m_val) = mouse_analog.get_mut(i)
-                    && *m_val != 0.0
-                {
-                    if let Some(v_val) = multi_analog.get_mut(i) {
-                        *v_val = 0.0;
-                    }
-                    *m_val = 0.0;
-                }
-            }
-        } else {
-            for i in 0..mouse_analog.len() {
-                if let Some(m_val) = mouse_analog.get_mut(i) {
-                    *m_val = 0.0;
-                }
-            }
-        }
-    }
-
-    if let Some(in_game_pad) = pad_man.get_in_game_pad_mut() {
-        clear_pad_mouse_bindings(in_game_pad);
-    }
-    if let Some(menu_pad) = pad_man.get_menu_viewer_pad_mut() {
-        clear_pad_mouse_bindings(menu_pad);
-    }
-}
-
-fn clear_pad_mouse_bindings(pad: &mut CSPad) {
-    clear_digital_key(pad, UserInputKey::MouseMovementX);
-    clear_digital_key(pad, UserInputKey::MouseMovementY);
-    let key_assign = unsafe { pad.key_assign.as_ref() };
-    let bit_cap = digital_bit_capacity(pad);
-    let multi_device = unsafe { pad.pad_device.as_mut().virtual_multi_device.as_mut() };
-    for pair in key_assign.mouse_button_states_map.iter() {
-        if mouse_button_index(pair.second).is_some()
-            && pair.first >= 0
-            && (pair.first as usize) < bit_cap
-        {
-            multi_device.set_virtual_digital_state(pair.first as usize, false);
-        }
     }
 }

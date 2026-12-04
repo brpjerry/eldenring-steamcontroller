@@ -16,6 +16,8 @@ mod game_files;
 mod hid;
 #[cfg(windows)]
 mod overlay;
+#[cfg(windows)]
+mod pad;
 
 #[cfg(windows)]
 mod entrypoint {

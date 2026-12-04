@@ -37,6 +37,9 @@ pub const HAPTIC_DOUBLE_PULSE_GAP: Duration = Duration::from_millis(45);
 /// How long the haptic writer keeps the write handle closed after a failed write.
 pub const HAPTIC_WRITE_RETRY_BACKOFF: Duration = Duration::from_secs(5);
 
+/// Haptic strengths up to this are treated as off: no cue is queued.
+const MIN_HAPTIC_STRENGTH: f32 = 0.001;
+
 const HAPTICS_IDLE: &str = "Idle (waiting for controller)";
 
 /// What a name table reads as before the FMG loader has published it.
@@ -791,7 +794,7 @@ impl SharedState {
         strength: f32,
         generation: Option<u64>,
     ) {
-        if !strength.is_finite() || strength <= 0.001 {
+        if !strength.is_finite() || strength <= MIN_HAPTIC_STRENGTH {
             return;
         }
         let _ = self.haptic_tx.try_send(HapticMessage::Trigger(HapticRequest {
