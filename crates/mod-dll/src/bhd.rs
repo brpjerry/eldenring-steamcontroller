@@ -890,6 +890,13 @@ mod tests {
         bhd[aes_off + 20..aes_off + 28].copy_from_slice(&0i64.to_le_bytes());
         bhd[aes_off + 28..aes_off + 36].copy_from_slice(&32i64.to_le_bytes());
 
+        // An AES range table cut short is an error, not a partial decryption.
+        let truncated = Bhd5Archive::parse(bhd[..bhd.len() - 4].to_vec()).expect("BHD5 should parse");
+        let entry = truncated.find_entry(target_path).expect("entry should be found");
+        assert!(truncated
+            .read_entry(&mut Cursor::new(encrypted_bdt.clone()), &entry)
+            .is_err());
+
         let archive = Bhd5Archive::parse(bhd).expect("BHD5 should parse");
         let entry = archive
             .find_entry(target_path)
@@ -962,9 +969,11 @@ mod tests {
             .modinv(&((&p - 1u32) * (&q - 1u32)))
             .expect("e is coprime to (p-1)(q-1)");
 
-        // Two plaintext blocks, signed with the private exponent as FromSoftware does.
+        // Two plaintext blocks, signed with the private exponent as FromSoftware does. The second
+        // starts with zero bytes, so its decrypted integer is shorter than a block.
         let mut plaintext: Vec<u8> = (0..2 * 255).map(|i| (i * 7 + 3) as u8).collect();
         plaintext[..4].copy_from_slice(b"BHD5");
+        plaintext[255..258].fill(0);
         let mut ciphertext = Vec::new();
         for block in plaintext.chunks(255) {
             let c = BigUint::from_bytes_be(block).modpow(&d, &n).to_bytes_be();
@@ -1115,6 +1124,29 @@ mod tests {
         // Truncated/corrupt inputs return Err cleanly instead of panicking.
         assert!(parse_bnd4(&bnd4[..20]).is_err());
         assert!(parse_fmg(&fmg[..10]).is_err());
+        // Past the header: an entry table cut short, an entry size no format flags describe, a
+        // data range past the end, and a string offset table past the end.
+        assert!(parse_bnd4(&bnd4[..header_size + entry_size - 1]).is_err());
+        let mut odd_size = bnd4.clone();
+        odd_size[32..40].copy_from_slice(&33u64.to_le_bytes());
+        assert!(parse_bnd4(&odd_size).is_err());
+        assert!(parse_bnd4(&bnd4[..bnd4.len() - 1]).is_err());
+        let mut bad_offsets = fmg.clone();
+        bad_offsets[24..32].copy_from_slice(&(fmg.len() as u64).to_le_bytes());
+        assert!(parse_fmg(&bad_offsets).is_err());
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn read_nul_terminated_string_reads_utf16_and_utf8_to_the_terminator_or_end() {
+        let buf = b"xx\x41\x00\x42\x00\x00\x00ab\0cd";
+        assert_eq!(read_nul_terminated_string(buf, 2, true), "AB");
+        assert_eq!(read_nul_terminated_string(buf, 8, false), "ab");
+        assert_eq!(read_nul_terminated_string(buf, 11, false), "cd");
+        // An odd trailing byte is not half a UTF-16 unit.
+        assert_eq!(read_nul_terminated_string(b"\x41\x00\x42", 0, true), "A");
+        assert_eq!(read_nul_terminated_string(buf, buf.len(), false), "");
+        assert_eq!(read_nul_terminated_string(buf, buf.len() + 5, true), "");
     }
 
     /// Wraps `payload` in `DCX` framing with the given codec tag and declared uncompressed size.
