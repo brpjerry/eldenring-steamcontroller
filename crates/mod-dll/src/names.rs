@@ -332,7 +332,7 @@ mod tests {
             weapons.values().any(|v| v == "Claymore"),
             "expected Claymore in loaded WeaponName entries"
         );
-        // Shadow of the Erdtree names live only in the `_dlc01` FMGs of `item_dlc01.msgbnd.dcx`.
+        // Shadow of the Erdtree names are in the DLC binders only, not in `item.msgbnd.dcx`.
         assert_eq!(
             goods.get(&2010000).map(String::as_str),
             Some("Scadutree Fragment")
