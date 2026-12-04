@@ -1017,33 +1017,20 @@ impl WeaponInventoryCandidate {
     }
 }
 
-/// Selects up to `max_weapons` (clamped to `0..=MAX_HARDSWAP_WEAPONS`) weapons sorted by
-/// `sort_id` **descending** (matching Elden Ring's "Order of Acquisition (Descending)" sort),
-/// breaking ties deterministically by `inventory_slot` then `gaitem_handle`.
-///
-/// Only entries whose upper category nibble is `0` (`ItemCategory::Weapon`) and whose param ID
-/// is non-zero are retained.
+/// Sorts `candidates` by `sort_id` **descending** (matching Elden Ring's "Order of Acquisition
+/// (Descending)" sort), breaking ties deterministically by `inventory_slot` then `gaitem_handle`,
+/// and keeps the first [`MAX_HARDSWAP_WEAPONS`]. Callers pass only hand-equippable weapons.
 pub fn select_recent_weapons(
-    candidates: &[WeaponInventoryCandidate],
-    max_weapons: usize,
+    mut candidates: Vec<WeaponInventoryCandidate>,
 ) -> Vec<WeaponInventoryCandidate> {
-    let cap = max_weapons.min(MAX_HARDSWAP_WEAPONS);
-    if cap == 0 {
-        return Vec::new();
-    }
-    let mut filtered: Vec<WeaponInventoryCandidate> = candidates
-        .iter()
-        .copied()
-        .filter(|c| (c.item_id >> 28) == 0 && (c.item_id & 0x0FFF_FFFF) != 0)
-        .collect();
-    filtered.sort_by(|a, b| {
+    candidates.sort_unstable_by(|a, b| {
         b.sort_id
             .cmp(&a.sort_id)
             .then_with(|| a.inventory_slot.cmp(&b.inventory_slot))
             .then_with(|| a.gaitem_handle.cmp(&b.gaitem_handle))
     });
-    filtered.truncate(cap);
-    filtered
+    candidates.truncate(MAX_HARDSWAP_WEAPONS);
+    candidates
 }
 
 #[cfg(test)]
@@ -2184,7 +2171,7 @@ mod tests {
 
     // Bugs caught: 0, False positives: 0
     #[test]
-    fn select_recent_weapons_sorts_descending_filters_non_weapons_and_caps_at_10() {
+    fn select_recent_weapons_sorts_descending_breaks_ties_and_caps_at_10() {
         let mk = |slot: u32, handle: u32, item_id: u32, sort_id: u32| WeaponInventoryCandidate {
             inventory_slot: slot,
             gaitem_handle: handle,
@@ -2194,41 +2181,29 @@ mod tests {
         let mut pool = vec![
             mk(500, 0x8000_0001, 3_000_025, 100), // Claymore +25 (older)
             mk(501, 0x8000_0002, 3_000_025, 250), // Duplicate Claymore +25 (newer, distinct handle)
-            mk(502, 0x8000_0003, 0x1000_0000 | 10_000, 999),    // Protector (filtered out!)
-            mk(503, 0x8000_0004, 0x4000_0000 | 1_014, 998),     // Goods (filtered out!)
-            mk(504, 0x8000_0005, 0x0000_0000, 997),             // Zero weapon param_id (filtered out!)
-            mk(510, 0x8000_0010, 3_050_000, 200),               // Tie sort_id=200, slot 510
-            mk(505, 0x8000_0011, 3_060_000, 200),               // Tie sort_id=200, slot 505 (wins tie)
+            mk(510, 0x8000_0010, 3_050_000, 200), // Tie sort_id=200, slot 510
+            mk(505, 0x8000_0011, 3_060_000, 200), // Tie sort_id=200, slot 505 (wins tie)
         ];
-        // Add 9 more valid weapons so total valid weapons > 10.
-        for i in 0..9u32 {
-            pool.push(mk(600 + i, 0x8000_0100 + i, 1_000_000 + i * 100, 300 + i));
-        }
 
-        assert!(select_recent_weapons(&pool, 0).is_empty());
-
-        // Capped at 10 even if caller asks for 20.
-        let top10 = select_recent_weapons(&pool, 20);
-        assert_eq!(top10.len(), MAX_HARDSWAP_WEAPONS);
-        // Most recent (sort_id 308 down to 300 = 9 items), then sort_id 250 (duplicate Claymore).
-        assert_eq!(top10[0].sort_id, 308);
-        assert_eq!(top10[8].sort_id, 300);
-        assert_eq!(top10[9].gaitem_handle, 0x8000_0002);
-        assert_eq!(top10[9].sort_id, 250);
-
-        // Smaller cap returns exact prefix; verify tiebreak ordering on a smaller pool.
-        let tie_pool = vec![
-            mk(510, 0x8000_0010, 3_050_000, 200),
-            mk(505, 0x8000_0011, 3_060_000, 200),
-            mk(500, 0x8000_0001, 3_000_025, 100),
-            mk(501, 0x8000_0002, 3_000_025, 250),
-        ];
-        let top4 = select_recent_weapons(&tie_pool, 4);
-        let handles: Vec<u32> = top4.iter().map(|c| c.gaitem_handle).collect();
+        // Fewer than 10 weapons: all kept, newest first, ties broken by inventory slot.
+        let handles: Vec<u32> = select_recent_weapons(pool.clone())
+            .iter()
+            .map(|c| c.gaitem_handle)
+            .collect();
         assert_eq!(
             handles,
             vec![0x8000_0002, 0x8000_0011, 0x8000_0010, 0x8000_0001]
         );
+
+        // 9 newer weapons push the total past 10; only the 10 most recent remain.
+        for i in 0..9u32 {
+            pool.push(mk(600 + i, 0x8000_0100 + i, 1_000_000 + i * 100, 300 + i));
+        }
+        let top10 = select_recent_weapons(pool);
+        assert_eq!(top10.len(), MAX_HARDSWAP_WEAPONS);
+        assert_eq!(top10[0].sort_id, 308);
+        assert_eq!(top10[8].sort_id, 300);
+        assert_eq!(top10[9].gaitem_handle, 0x8000_0002);
     }
 
     // Bugs caught: 0, False positives: 0

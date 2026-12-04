@@ -17,7 +17,7 @@ use eldenring::cs::{
 use eldenring::fd4::{FD4PadManager, FD4TaskData, InputType};
 use er_sc_core::{
     CastAction, CastButton, CastStateMachine, CatalystCapabilities, FrameHapticInput,
-    HeavySlot2Controller, HeavySlot2Input, MAX_HARDSWAP_WEAPONS, PadActionTarget, PadCategory,
+    HeavySlot2Controller, HeavySlot2Input, PadActionTarget, PadCategory,
     PadSide, Slot1LockController, Slot1LockInput, SprintDodgeAction, SprintDodgeController,
     SprintDodgeInput, SprintState, TouchpadState, WeaponInventoryCandidate, WeaponStance, active_cast_buttons,
     resolve_cast_button, resolve_heavy_slot2_cast_button, select_frame_haptic, select_recent_weapons,
@@ -1219,7 +1219,7 @@ fn extract_recent_weapons(
         }
         let param_id = entry.item_id.param_id();
         let unupgraded_id = (param_id / 100) * 100;
-        if unupgraded_id == UNARMED_WEAPON_PARAM_ID {
+        if param_id == 0 || unupgraded_id == UNARMED_WEAPON_PARAM_ID {
             continue;
         }
 
@@ -1249,7 +1249,7 @@ fn extract_recent_weapons(
         });
     }
 
-    let selected = select_recent_weapons(&candidates, MAX_HARDSWAP_WEAPONS);
+    let selected = select_recent_weapons(candidates);
     let active_rh_handle = equipment.chr_asm.gaitem_handles[active_right_slot].0;
     let active_lh_handle = equipment.chr_asm.gaitem_handles[active_left_slot].0;
 
