@@ -269,14 +269,6 @@ impl PadAssignment {
         matches!(self, PadAssignment::Disabled)
     }
 
-    pub fn primary_for(category: PadCategory) -> Self {
-        match category {
-            PadCategory::Spells => PadAssignment::Spells,
-            PadCategory::Consumables => PadAssignment::Consumables,
-            PadCategory::Hardswaps => PadAssignment::Hardswaps,
-        }
-    }
-
     pub fn overflow_for(category: PadCategory) -> Self {
         match category {
             PadCategory::Spells => PadAssignment::SpellOverflow,
@@ -1435,7 +1427,11 @@ mod tests {
                     assert!(ls + ll <= total);
                     assert!(rs + rl <= total);
 
-                    let pri = PadAssignment::primary_for(cat);
+                    let pri = match cat {
+                        PadCategory::Spells => PadAssignment::Spells,
+                        PadCategory::Consumables => PadAssignment::Consumables,
+                        PadCategory::Hardswaps => PadAssignment::Hardswaps,
+                    };
                     let ovf = PadAssignment::overflow_for(cat);
                     match (left == pri, left == ovf, right == pri, right == ovf) {
                         (true, _, _, true) => {

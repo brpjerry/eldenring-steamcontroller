@@ -90,8 +90,6 @@ impl PadSample {
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct TouchpadState {
     pub connected: bool,
-    pub left_grip_touched: bool,
-    pub right_grip_touched: bool,
     pub back_paddles: BackPaddles,
     /// Raw 32-bit button bitmask from the last HID state packet (for Live Diagnostics; low word
     /// `buttons_lo` on legacy Steam Deck reports where L4/R4 live in `buttons_hi`).

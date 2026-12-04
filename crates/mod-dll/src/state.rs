@@ -621,8 +621,6 @@ mod tests {
             connected: true,
             left: pad,
             right: pad,
-            left_grip_touched: true,
-            right_grip_touched: true,
             back_paddles: BackPaddles {
                 l4: true,
                 l5: true,
@@ -654,7 +652,7 @@ mod tests {
 
         assert_eq!(hid.apply_report(&triton, held(1), t0), HidEffect::Probe);
         assert_eq!(hid.active_target.as_ref(), Some(&triton));
-        assert!(hid.state.connected && hid.state.left.clicked && hid.state.right_grip_touched);
+        assert!(hid.state.connected && hid.state.left.clicked && hid.state.back_paddles.r5);
         assert_eq!(hid.last_report_at, Some(t0));
 
         let t1 = t0 + Duration::from_millis(4);
