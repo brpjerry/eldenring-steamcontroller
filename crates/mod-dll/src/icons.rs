@@ -108,6 +108,9 @@ impl<T> IconCache<T> {
                 new_ids.push(id);
             }
         }
+        // Textures cannot be freed, so never upload an icon the wheels stopped drawing.
+        self.pending_upload
+            .retain(|id| self.last_requested.get(id) == Some(&generation));
 
         let mut to_fetch = Vec::new();
         for id in new_ids {
@@ -144,8 +147,8 @@ impl<T> IconCache<T> {
         true
     }
 
-    /// Returns `true` exactly once: the first time the cap blocked a load because every entry
-    /// was in the current request set, in flight, or holding a GPU texture.
+    /// Returns `true` once per renderer lifetime: the first time the cap blocked a load because
+    /// every entry was in the current request set, in flight, or holding a GPU texture.
     pub fn take_cap_block_report(&mut self) -> bool {
         let report = self.cap_blocked && !self.cap_block_reported;
         self.cap_block_reported |= report;
@@ -153,7 +156,8 @@ impl<T> IconCache<T> {
     }
 
     /// Incorporates an asynchronous decode outcome from the worker thread.
-    /// Entries in flight are never evicted, so every outcome belongs to a live entry.
+    /// Entries in flight are never evicted, so every outcome belongs to a live entry. Only icons
+    /// in the current request set are queued for upload; others wait for a new request.
     pub fn ingest_outcome(&mut self, outcome: IconLoadOutcome) {
         match outcome {
             IconLoadOutcome::Loaded(icon) => {
@@ -161,7 +165,10 @@ impl<T> IconCache<T> {
                 self.missing.remove(&id);
                 let already_queued = self.pending_upload.contains(&id);
                 self.decoded.insert(id, icon);
-                if !self.gpu.contains_key(&id) && !already_queued {
+                if !self.gpu.contains_key(&id)
+                    && !already_queued
+                    && self.last_requested.get(&id) == Some(&self.request_generation)
+                {
                     self.pending_upload.push_back(id);
                 }
             }
@@ -205,10 +212,13 @@ impl<T> IconCache<T> {
 
     /// Invalidates all GPU handles after a DX12 swapchain/device reset (`ImguiRenderLoop::initialize`).
     /// Decoded icons stay cached on the CPU; the next [`Self::queue_needed`] re-queues only the
-    /// requested ones for upload, so nothing is re-read from disk.
+    /// requested ones for upload, so nothing is re-read from disk. GPU-backed entries become
+    /// evictable again, so a later cap block is reported again.
     pub fn on_renderer_reset(&mut self) {
         self.gpu.clear();
         self.pending_upload.clear();
+        self.cap_blocked = false;
+        self.cap_block_reported = false;
     }
 
     pub fn get(&self, icon_id: u16) -> Option<&T> {
@@ -854,6 +864,27 @@ mod tests {
 
     // Bugs caught: 0, False positives: 0
     #[test]
+    fn icon_cache_does_not_upload_icons_dropped_from_the_request_set() {
+        let mut cache = IconCache::<u64>::new();
+        let mut handle = 0u64;
+        // Icon 1 is decoded and queued, icon 2 is still in flight, when the wheels switch away.
+        let _ = cache.queue_needed(&[1, 2]);
+        cache.ingest_outcome(IconLoadOutcome::Loaded(sample_icon(1)));
+        assert!(cache.queue_needed(&[]).is_empty());
+        cache.ingest_outcome(IconLoadOutcome::Loaded(sample_icon(2)));
+
+        upload_all(&mut cache, &mut handle);
+        assert_eq!(cache.stats().gpu_loaded, 0);
+        assert_eq!(cache.stats().cpu_decoded, 2);
+
+        // Requesting them again uploads them from the CPU copy, with no disk fetch.
+        assert!(cache.queue_needed(&[1, 2]).is_empty());
+        upload_all(&mut cache, &mut handle);
+        assert!(cache.get(1).is_some() && cache.get(2).is_some());
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
     fn icon_cache_evicts_least_recently_requested_entries_at_cap() {
         let mut cache = IconCache::<u64>::new();
         // Fill the cache with missing icons, one request per id, so id order is request order.
@@ -898,6 +929,7 @@ mod tests {
         for id in 0..MAX_CACHED_ICONS as u16 {
             cache.ingest_outcome(IconLoadOutcome::Loaded(sample_icon(id)));
         }
+        assert!(cache.queue_needed(&all[..MAX_CACHED_ICONS]).is_empty());
         upload_all(&mut cache, &mut handle);
         assert!(cache.queue_needed(&[5000]).is_empty());
         assert_eq!(cache.stats().gpu_loaded, MAX_CACHED_ICONS);
