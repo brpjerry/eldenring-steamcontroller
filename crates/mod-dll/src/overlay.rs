@@ -11,11 +11,10 @@ use std::time::{Duration, Instant};
 use er_sc_core::{
     BackPaddle, CastHand, HapticEvent, HardswapHand, MAX_FULL_CHARGE_HOLD_MS, MAX_HARDSWAP_WEAPONS,
     MAX_PRESSURE, MAX_PRIMARY_PAD_CONSUMABLES, MAX_PRIMARY_PAD_SPELLS, MIN_FULL_CHARGE_HOLD_MS,
-    PadAssignment, PadCategory, PadOverlayActivity, PadSide, PadZoneSpec, PerPad, TriggerMode,
-    ZoneGeometry, clamp_to_rounded_square, clamp_wheel_center_to_viewport,
+    PadAssignment, PadCategory, PadOverlayActivity, PadSide, PadWheel, PadZoneSpec, PerPad,
+    TriggerMode, ZoneGeometry, clamp_to_rounded_square, clamp_wheel_center_to_viewport,
     compute_banner_placement, compute_icon_layout, dynamic_zones, ease_out_fade_alpha,
-    pad_consumable_indices, pad_hardswap_indices, pad_spell_indices, preferred_pad_for_category,
-    resolve_cast_button, resolve_heavy_slot2_cast_button, rounded_square_boundary_point,
+    preferred_pad_for_category, resolve_cast_button, rounded_square_boundary_point,
     rounded_square_sector_samples, select_shared_overlay_pad,
 };
 use hudhook::imgui::{
@@ -232,8 +231,8 @@ impl ImguiRenderLoop for SpellWheelOverlay {
         if cur_h > 100.0 && self.font_init_height > 100.0 {
             ctx.io_mut().font_global_scale = (cur_h / self.font_init_height).clamp(0.5, 2.0);
         }
-        // Request only icons a wheel can draw, using the same slot selection as
-        // `render_pad_wheels` (settings previews draw those same wheels).
+        // Request only icons a wheel can draw: the published wheels are the ones
+        // `render_pad_wheels` draws (settings previews draw those same wheels).
         let Some(cfg) = cfg else {
             return;
         };
@@ -242,13 +241,12 @@ impl ImguiRenderLoop for SpellWheelOverlay {
         }
         let mut icon_ids = Vec::new();
         if let Ok(snap) = self.shared.hud.lock() {
-            let reserve_slot2 = slot2_reserved_for_heavy(&cfg, &snap);
             for side in PadSide::BOTH {
-                let Some(category) = cfg.state.assignments()[side].category() else {
+                let Some(wheel) = &snap.wheels[side] else {
                     continue;
                 };
-                for idx in pad_slot_indices(side, category, &cfg, &snap, reserve_slot2) {
-                    icon_ids.extend(match category {
+                for &idx in &wheel.slots {
+                    icon_ids.extend(match wheel.category {
                         PadCategory::Spells => snap.attuned_spells.get(idx).and_then(|s| s.icon_id),
                         PadCategory::Consumables => {
                             snap.equipped_consumables.get(idx).and_then(|c| c.icon_id)
@@ -288,7 +286,11 @@ impl ImguiRenderLoop for SpellWheelOverlay {
         let mut settings_open = self.shared.settings_open.load(Ordering::Acquire);
 
         if cfg.overlay.enabled && (snap.in_game || settings_open) {
+            // Draw the wheels with the pad settings they were planned with, so a settings edit
+            // never labels last tick's wheel with this frame's roles.
+            let live_state = std::mem::replace(&mut cfg.state, snap.wheel_config);
             self.render_pad_wheels(ui, &cfg, &snap, settings_open);
+            cfg.state = live_state;
         }
 
         let mut force_save_now = false;
@@ -354,18 +356,16 @@ impl SpellWheelOverlay {
         let banner_font = self
             .banner_font_index
             .and_then(|idx| ui.fonts().fonts().get(idx).copied());
-        // Match `game.rs`: only hide Slot 2 from the trackpad wheel while R2 can cast it with the
-        // currently active pure catalyst.
-        let reserve_slot2 = slot2_reserved_for_heavy(cfg, snap);
 
+        // The wheels come from the snapshot: the game task planned them for the pad states
+        // published with them, and `cfg.state` here is the config it planned them with.
         let assignments = cfg.state.assignments();
         if cfg.overlay.always_show {
             for side in PadSide::BOTH {
-                let Some(category) = assignments[side].category() else {
+                let Some(wheel) = &snap.wheels[side] else {
                     continue;
                 };
-                let slot_indices = pad_slot_indices(side, category, cfg, snap, reserve_slot2);
-                if slot_indices.is_empty() && !force_preview {
+                if wheel.slots.is_empty() && !force_preview {
                     continue;
                 }
                 let [anchor_x, anchor_y] = cfg.overlay.pad_anchors()[side];
@@ -378,8 +378,7 @@ impl SpellWheelOverlay {
                         &self.icons,
                         banner_font,
                         side,
-                        category,
-                        &slot_indices,
+                        wheel,
                         cfg,
                         snap,
                         center,
@@ -396,25 +395,18 @@ impl SpellWheelOverlay {
         // Tap-to-show mode: render at most one pad at a time, anchored at its own category's
         // stock bottom-left HUD slot (Top Spell slot vs Bottom Quick Item slot) so adjacent
         // wheels never collide.
-        let slots = PerPad::from_fn(|side| {
-            assignments[side]
-                .category()
-                .map(|cat| pad_slot_indices(side, cat, cfg, snap, reserve_slot2))
-                .unwrap_or_default()
-        });
         let base_opacity = cfg.overlay.opacity.clamp(0.0, 1.0);
         // One clock read for both pads, so pads released on the same game tick fade with equal
         // alpha and the tie goes to the primary pad.
         let now = Instant::now();
         let activity = PerPad::from_fn(|side| {
             let pad = &snap.pads[side];
+            let wheel = snap.wheels[side].as_ref();
             let touched = pad.state.sample.touched;
             PadOverlayActivity {
-                has_items: !slots[side].is_empty(),
+                has_items: wheel.is_some_and(|w| !w.slots.is_empty()),
                 touched,
-                acting: assignments[side]
-                    .category()
-                    .is_some_and(|cat| snap.acting_slot(side, cat).is_some()),
+                acting: wheel.is_some_and(|w| snap.acting_slot(side, w.category).is_some()),
                 fade_alpha: if force_preview {
                     0.0
                 } else {
@@ -459,9 +451,9 @@ impl SpellWheelOverlay {
 
         if let Some((side, alpha)) = chosen
             && alpha > 0.01
-            && let Some(category) = assignments[side].category()
+            && let Some(wheel) = &snap.wheels[side]
         {
-            let (anchor_x, anchor_y) = match category {
+            let (anchor_x, anchor_y) = match wheel.category {
                 PadCategory::Spells => (cfg.overlay.spell_anchor_x, cfg.overlay.spell_anchor_y),
                 PadCategory::Consumables => (
                     cfg.overlay.consumable_anchor_x,
@@ -488,8 +480,7 @@ impl SpellWheelOverlay {
                 &self.icons,
                 banner_font,
                 side,
-                category,
-                &slots[side],
+                wheel,
                 cfg,
                 snap,
                 center,
@@ -1205,7 +1196,7 @@ impl SpellWheelOverlay {
                     ));
 
                     ui.separator();
-                    let reserve_slot2 = has_spells && slot2_reserved_for_heavy(cfg, snap);
+                    let reserve_slot2 = has_spells && snap.slot2_reserved;
                     for spell in &snap.attuned_spells {
                         let school_tag = match spell.school {
                             SpellSchool::Sorcery => "Sor",
@@ -1352,39 +1343,6 @@ fn count_slider(ui: &Ui, label: &str, max: usize, value: &mut usize) -> bool {
     changed
 }
 
-fn pad_slot_indices(
-    side: PadSide,
-    category: PadCategory,
-    cfg: &ModConfig,
-    snap: &HudSnapshot,
-    reserve_slot2: bool,
-) -> Vec<usize> {
-    match category {
-        PadCategory::Spells => pad_spell_indices(
-            side,
-            cfg.state.assignments(),
-            snap.attuned_spells.len(),
-            cfg.state.primary_pad_max_spells,
-            cfg.state.lock_slot1_default_spell,
-            reserve_slot2,
-        ),
-        PadCategory::Consumables => pad_consumable_indices(
-            side,
-            cfg.state.assignments(),
-            snap.equipped_consumables.len(),
-            cfg.state.primary_pad_max_consumables,
-            cfg.state.lock_slot1_default_consumable,
-        ),
-        PadCategory::Hardswaps => pad_hardswap_indices(
-            side,
-            cfg.state.assignments(),
-            snap.recent_weapons.len(),
-            cfg.state.hardswap_max_weapons,
-            cfg.state.primary_pad_max_hardswaps,
-        ),
-    }
-}
-
 #[derive(Clone, Copy)]
 enum WheelSlot<'a> {
     Spell(&'a AttunedSpellInfo),
@@ -1422,19 +1380,6 @@ impl<'a> WheelSlot<'a> {
     }
 }
 
-fn slot2_reserved_for_heavy(cfg: &ModConfig, snap: &HudSnapshot) -> bool {
-    cfg.state.catalyst_heavy_casts_slot2
-        && snap.attuned_spells.get(1).is_some_and(|s| {
-            resolve_heavy_slot2_cast_button(
-                snap.diag.stance,
-                snap.diag.right_catalyst,
-                snap.diag.left_catalyst,
-                s.school,
-            )
-            .is_some()
-        })
-}
-
 fn compute_pad_alpha(
     currently_touched: bool,
     last_touch: Option<Instant>,
@@ -1462,8 +1407,7 @@ fn draw_pad_overlay(
     icons: &IconTextureManager,
     banner_font: Option<FontId>,
     side: PadSide,
-    category: PadCategory,
-    slot_indices: &[usize],
+    wheel: &PadWheel,
     cfg: &ModConfig,
     snap: &HudSnapshot,
     center: [f32; 2],
@@ -1472,12 +1416,7 @@ fn draw_pad_overlay(
     alpha: f32,
     show_top_pad_badge: bool,
 ) {
-    let rotate_half_step = match category {
-        PadCategory::Spells => cfg.state.rotate_spell_zones_half_step,
-        PadCategory::Consumables => cfg.state.rotate_consumable_zones_half_step,
-        PadCategory::Hardswaps => cfg.state.rotate_hardswap_zones_half_step,
-    };
-    let zones = dynamic_zones(slot_indices.len(), rotate_half_step);
+    let zones = dynamic_zones(wheel.slots.len(), wheel.rotate_half_step);
 
     draw_trackpad_overlay(
         draw,
@@ -1485,8 +1424,8 @@ fn draw_pad_overlay(
         icons,
         banner_font,
         side,
-        category,
-        slot_indices,
+        wheel.category,
+        &wheel.slots,
         &zones,
         cfg,
         snap,
@@ -1662,8 +1601,9 @@ fn draw_trackpad_overlay(
     let hardswap_available = snap.diag.hardswap_ready && snap.hardswap_lockout.is_none();
     let acting_slot = snap.acting_slot(side, category);
 
-    // `zones` is built from `slot_indices`, which only holds indices into the snapshot lists,
-    // so every zone has a slot; `filter_map` keeps a stale index from panicking the render.
+    // `zones` is built from `slot_indices`, the published wheel, whose indices were planned
+    // from the lengths of the snapshot lists, so every zone has a slot; `filter_map` keeps a
+    // stale index (the weapon list is read again after a Hardswap) from panicking the render.
     let prepared: Vec<PreparedZone<'_>> = zones
         .iter()
         .copied()
@@ -1979,17 +1919,9 @@ fn draw_trackpad_overlay(
                         })
                     }),
             };
-            let hand_hint: String = if banner_spell.is_some_and(|s| {
-                cfg.state.catalyst_heavy_casts_slot2
-                    && s.compact_index == 1
-                    && resolve_heavy_slot2_cast_button(
-                        snap.diag.stance,
-                        snap.diag.right_catalyst,
-                        snap.diag.left_catalyst,
-                        s.school,
-                    )
-                    .is_some()
-            }) {
+            let hand_hint: String = if snap.slot2_reserved
+                && banner_spell.is_some_and(|s| s.compact_index == 1)
+            {
                 "R2".to_string()
             } else if !cfg.state.trigger_mode.casts_from_touchpad() {
                 "HOVER SELECT".to_string()

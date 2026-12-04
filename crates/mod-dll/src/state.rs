@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use er_sc_core::{
     BackPaddles, CatalystCapabilities, HapticEvent, PadActionTarget, PadCategory, PadRuntimeState,
-    PadSide, ParsedReport, PerPad, SprintState, TouchpadState, WeaponStance,
-    encode_triton_haptic_command, haptic_strength_to_gain_db, is_triton_pid,
+    PadSide, PadWheel, ParsedReport, PerPad, SprintState, StateConfig, TouchpadState,
+    WeaponStance, encode_triton_haptic_command, haptic_strength_to_gain_db, is_triton_pid,
 };
 
 use crate::config::ModConfig;
@@ -156,6 +156,15 @@ pub struct HudSnapshot {
     pub recent_weapons: Vec<HardswapWeaponInfo>,
 
     pub pads: PerPad<PadHud>,
+    /// The wheels this tick's pad states were resolved against (`plan_wheels`); `None` for a
+    /// Disabled pad. The overlay draws these instead of planning its own.
+    pub wheels: PerPad<Option<PadWheel>>,
+    /// The pad settings `wheels` were planned with and `pads` were resolved with. The overlay
+    /// draws the wheels with these, which a settings edit leads by one game tick.
+    pub wheel_config: StateConfig,
+    /// True while `R2` casts Slot 2 (the setting is on and the active catalyst can cast it),
+    /// which keeps Slot 2 off `wheels`.
+    pub slot2_reserved: bool,
 
     /// The `(source_pad, target)` being cast, used, or pulsed after a completed Hardswap on
     /// this tick, if any.
@@ -595,7 +604,9 @@ impl SharedState {
 #[cfg(test)]
 mod tests {
     use er_sc_core::triton::{PID_STEAM_DECK, PID_TRITON_PUCK, PID_TRITON_WIRED};
-    use er_sc_core::{CastAction, CastStateMachine, PadSample, StateConfig, TriggerMode};
+    use er_sc_core::{
+        CastAction, CastStateMachine, PadSample, StepInput, TriggerMode, WheelCounts, plan_wheels,
+    };
 
     use super::*;
 
@@ -851,6 +862,8 @@ mod tests {
                 let _ = hid.apply_report(&deck, lifted, t1);
             }),
         ];
+        // 4 spells with Slot 2 reserved for R2, no Quick Items or Hardswap weapons.
+        let wheels = plan_wheels(&cfg, WheelCounts { spells: 4, ..WheelCounts::default() }, true);
         let mut fired_cases = Vec::new();
         for (case, handoff) in cases {
             let mut hid = LiveHidState::default();
@@ -859,8 +872,15 @@ mod tests {
             let mut seen_generation = 0;
             let mut frame = |hid: &LiveHidState, now| {
                 let input = hid.frame_input(now, &mut seen_generation);
-                // 4 spells, no Quick Items or Hardswap weapons, actions enabled, 60 fps.
-                sm.step_all_categories(&input, &cfg, 4, 0, 0, true, 1000.0 / 60.0, |_| true)
+                // Actions enabled, 60 fps.
+                let frame = StepInput {
+                    touchpad: &input,
+                    cfg: &cfg,
+                    wheels: &wheels,
+                    actions_enabled: true,
+                    dt_ms: 1000.0 / 60.0,
+                };
+                sm.step(frame, |_| true)
             };
             let _ = hid.apply_report(&deck, hovering, t0);
             for _ in 0..2 {

@@ -4,7 +4,7 @@ use std::ops::{Index, IndexMut};
 
 use serde::{Deserialize, Serialize};
 
-use crate::state::PadSample;
+use crate::state::{PadSample, StateConfig};
 
 /// Maximum configurable spells assigned to the primary touchpad before overflowing.
 pub const MAX_PRIMARY_PAD_SPELLS: usize = 12;
@@ -426,71 +426,82 @@ pub fn pad_category_slot_slice(
     }
 }
 
-/// Returns the ordered compacted attuned spell indices (`0..attuned_spell_count`) assigned to
-/// `pad` after optionally reserving Slot 1 (`index 0`, default shoulder button) and/or Slot 2
-/// (`index 1`, catalyst heavy attack `R2`).
-pub fn pad_spell_indices(
-    pad: PadSide,
-    assignments: PerPad<PadAssignment>,
-    attuned_spell_count: usize,
-    primary_pad_max_spells: usize,
-    exclude_slot1: bool,
-    exclude_slot2: bool,
-) -> Vec<usize> {
-    let wheel_spells: Vec<usize> = (0..attuned_spell_count)
-        .filter(|&idx| !(exclude_slot1 && idx == 0) && !(exclude_slot2 && idx == 1))
-        .collect();
-    let (slice_start, slice_len) = pad_category_slot_slice(
-        pad,
-        assignments,
-        PadCategory::Spells,
-        wheel_spells.len(),
-        primary_pad_max_spells,
-    );
-    wheel_spells[slice_start..slice_start + slice_len].to_vec()
+/// How many items each category has to put on the wheels.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WheelCounts {
+    /// Attuned spells.
+    pub spells: usize,
+    /// Equipped Quick Items.
+    pub consumables: usize,
+    /// Recent-acquisition weapons, before the `hardswap_max_weapons` pool cap.
+    pub weapons: usize,
 }
 
-/// Returns the ordered compacted Quick Item indices (`0..quick_item_count`) assigned to `pad`
-/// after optionally reserving Quick Slot 1 (`index 0`, default `UseItem` button).
-pub fn pad_consumable_indices(
-    pad: PadSide,
-    assignments: PerPad<PadAssignment>,
-    quick_item_count: usize,
-    primary_pad_max_consumables: usize,
-    exclude_slot1: bool,
-) -> Vec<usize> {
-    let wheel_items: Vec<usize> = (0..quick_item_count)
-        .filter(|&idx| !(exclude_slot1 && idx == 0))
-        .collect();
-    let (slice_start, slice_len) = pad_category_slot_slice(
-        pad,
-        assignments,
-        PadCategory::Consumables,
-        wheel_items.len(),
-        primary_pad_max_consumables,
-    );
-    wheel_items[slice_start..slice_start + slice_len].to_vec()
+/// One trackpad's wheel for a frame, planned by [`plan_wheels`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PadWheel {
+    pub category: PadCategory,
+    /// The compacted item index behind each zone, in zone order. Empty when the pad's share of
+    /// its category holds no items.
+    pub slots: Vec<usize>,
+    /// Whether the zones are rotated by [`zone_rotation_offset_deg`].
+    pub rotate_half_step: bool,
 }
 
-/// Returns the ordered compacted recent-acquisition weapon indices (`0..pool_len`) assigned to
-/// `pad` for Hardswaps, capping the total pool at `hardswap_max_weapons` (`1..=10`) and
-/// splitting at `primary_pad_max_hardswaps` when `HardswapOverflow` is also assigned.
-pub fn pad_hardswap_indices(
-    pad: PadSide,
-    assignments: PerPad<PadAssignment>,
-    recent_weapon_count: usize,
-    hardswap_max_weapons: usize,
-    primary_pad_max_hardswaps: usize,
-) -> Vec<usize> {
-    let pool_len = recent_weapon_count.min(hardswap_max_weapons);
-    let (slice_start, slice_len) = pad_category_slot_slice(
-        pad,
-        assignments,
-        PadCategory::Hardswaps,
-        pool_len,
-        primary_pad_max_hardswaps,
-    );
-    (slice_start..slice_start + slice_len).collect()
+/// Plans both pads' wheels for a frame: `None` for a `Disabled` pad, else the pad's category, the
+/// items on its wheel and its rotation. The state machine hit-tests against this plan and the
+/// overlay draws it, so the reserved-slot rules live here and nowhere else:
+///
+/// - Spells: Slot 1 (`index 0`, default shoulder button) is off the wheels when
+///   `lock_slot1_default_spell` is set, and Slot 2 (`index 1`) when `slot2_reserved`: the
+///   caller's verdict that `R2` casts it this frame (`catalyst_heavy_casts_slot2` is set and the
+///   active catalyst can cast it).
+/// - Consumables: Quick Slot 1 (`index 0`, default `UseItem` button) is off the wheels when
+///   `lock_slot1_default_consumable` is set.
+/// - Hardswaps: only the first `hardswap_max_weapons` recent weapons are in the pool.
+///
+/// What is left of a category is split between the pads by [`pad_category_slot_slice`].
+pub fn plan_wheels(
+    cfg: &StateConfig,
+    counts: WheelCounts,
+    slot2_reserved: bool,
+) -> PerPad<Option<PadWheel>> {
+    let assignments = cfg.assignments();
+    PerPad::from_fn(|pad| {
+        let category = assignments[pad].category()?;
+        // `reserved[i]`: index `i` (Slot 1, Slot 2) stays off the wheels.
+        let (count, reserved, primary_max, rotate_half_step) = match category {
+            PadCategory::Spells => (
+                counts.spells,
+                [cfg.lock_slot1_default_spell, slot2_reserved],
+                cfg.primary_pad_max_spells,
+                cfg.rotate_spell_zones_half_step,
+            ),
+            PadCategory::Consumables => (
+                counts.consumables,
+                [cfg.lock_slot1_default_consumable, false],
+                cfg.primary_pad_max_consumables,
+                cfg.rotate_consumable_zones_half_step,
+            ),
+            PadCategory::Hardswaps => (
+                counts.weapons.min(cfg.hardswap_max_weapons),
+                [false, false],
+                cfg.primary_pad_max_hardswaps,
+                cfg.rotate_hardswap_zones_half_step,
+            ),
+        };
+        let pool = || (0..count).filter(|&idx| !reserved.get(idx).copied().unwrap_or(false));
+        let (start, len) =
+            pad_category_slot_slice(pad, assignments, category, pool().count(), primary_max);
+        // `len` is exact, which a filtered iterator cannot tell `collect`.
+        let mut slots = Vec::with_capacity(len);
+        slots.extend(pool().skip(start).take(len));
+        Some(PadWheel {
+            category,
+            slots,
+            rotate_half_step,
+        })
+    })
 }
 
 /// Returns the clockwise angular offset in degrees applied to all sectors when
@@ -1388,52 +1399,174 @@ mod tests {
         );
     }
 
+    /// `pad`'s wheel slots when its wheel is of `category`, else none.
+    fn category_slots(
+        pad: PadSide,
+        cfg: &StateConfig,
+        category: PadCategory,
+        counts: WheelCounts,
+        slot2_reserved: bool,
+    ) -> Vec<usize> {
+        let mut wheels = plan_wheels(cfg, counts, slot2_reserved);
+        wheels[pad]
+            .take()
+            .filter(|wheel| wheel.category == category)
+            .map(|wheel| wheel.slots)
+            .unwrap_or_default()
+    }
+
+    fn roles_cfg(assignments: PerPad<PadAssignment>) -> StateConfig {
+        StateConfig {
+            left_pad_assignment: assignments.left,
+            right_pad_assignment: assignments.right,
+            ..StateConfig::default()
+        }
+    }
+
+    /// `pad`'s Spells slots with `count` attuned spells.
+    fn spell_slots(
+        pad: PadSide,
+        assignments: PerPad<PadAssignment>,
+        count: usize,
+        primary_pad_max_spells: usize,
+        lock_slot1: bool,
+        slot2_reserved: bool,
+    ) -> Vec<usize> {
+        let cfg = StateConfig {
+            primary_pad_max_spells,
+            lock_slot1_default_spell: lock_slot1,
+            ..roles_cfg(assignments)
+        };
+        let counts = WheelCounts { spells: count, ..WheelCounts::default() };
+        category_slots(pad, &cfg, PadCategory::Spells, counts, slot2_reserved)
+    }
+
+    /// `pad`'s Consumables slots with `count` equipped Quick Items.
+    fn consumable_slots(
+        pad: PadSide,
+        assignments: PerPad<PadAssignment>,
+        count: usize,
+        primary_pad_max_consumables: usize,
+        lock_slot1: bool,
+    ) -> Vec<usize> {
+        let cfg = StateConfig {
+            primary_pad_max_consumables,
+            lock_slot1_default_consumable: lock_slot1,
+            ..roles_cfg(assignments)
+        };
+        let counts = WheelCounts { consumables: count, ..WheelCounts::default() };
+        category_slots(pad, &cfg, PadCategory::Consumables, counts, false)
+    }
+
+    /// `pad`'s Hardswaps slots with `count` recent weapons.
+    fn hardswap_slots(
+        pad: PadSide,
+        assignments: PerPad<PadAssignment>,
+        count: usize,
+        hardswap_max_weapons: usize,
+        primary_pad_max_hardswaps: usize,
+    ) -> Vec<usize> {
+        let cfg = StateConfig {
+            hardswap_max_weapons,
+            primary_pad_max_hardswaps,
+            ..roles_cfg(assignments)
+        };
+        let counts = WheelCounts { weapons: count, ..WheelCounts::default() };
+        category_slots(pad, &cfg, PadCategory::Hardswaps, counts, false)
+    }
+
     // Bugs caught: 0, False positives: 0
     #[test]
-    fn pad_spell_and_consumable_indices_exclude_reserved_slots_and_repartition() {
+    fn plan_wheels_gives_each_assigned_pad_its_category_rotation_and_share() {
+        let cfg = StateConfig {
+            left_pad_assignment: PadAssignment::Consumables,
+            right_pad_assignment: PadAssignment::Spells,
+            lock_slot1_default_spell: true,
+            lock_slot1_default_consumable: false,
+            catalyst_heavy_casts_slot2: true,
+            rotate_spell_zones_half_step: false,
+            rotate_consumable_zones_half_step: true,
+            ..StateConfig::default()
+        };
+        let counts = WheelCounts { spells: 4, consumables: 2, weapons: 9 };
+        let wheel = |category, slots: &[usize], rotate_half_step| {
+            Some(PadWheel { category, slots: slots.to_vec(), rotate_half_step })
+        };
+
+        // Each pad draws from its own category's count, with that category's rotation flag.
+        assert_eq!(
+            plan_wheels(&cfg, counts, true),
+            PerPad {
+                left: wheel(PadCategory::Consumables, &[0, 1], true),
+                right: wheel(PadCategory::Spells, &[2, 3], false),
+            }
+        );
+        // The setting alone does not take Slot 2 off the wheel: the caller's verdict does.
+        assert_eq!(
+            plan_wheels(&cfg, counts, false).right,
+            wheel(PadCategory::Spells, &[1, 2, 3], false)
+        );
+
+        // A Disabled pad has no wheel; an assigned pad without items keeps an empty one, which
+        // the settings preview draws.
+        let cfg = StateConfig {
+            left_pad_assignment: PadAssignment::Disabled,
+            right_pad_assignment: PadAssignment::HardswapOverflow,
+            rotate_hardswap_zones_half_step: true,
+            ..StateConfig::default()
+        };
+        assert_eq!(
+            plan_wheels(&cfg, WheelCounts::default(), false),
+            PerPad { left: None, right: wheel(PadCategory::Hardswaps, &[], true) }
+        );
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn spell_and_consumable_wheels_exclude_reserved_slots_and_repartition() {
         let defaults = PerPad { left: PadAssignment::SpellOverflow, right: PadAssignment::Spells };
 
         // Without exclusion: matches contiguous 0..N slicing.
         assert_eq!(
-            pad_spell_indices(PadSide::Right, defaults, 5, 4, false, false),
+            spell_slots(PadSide::Right, defaults, 5, 4, false, false),
             vec![0, 1, 2, 3]
         );
         assert_eq!(
-            pad_spell_indices(PadSide::Left, defaults, 5, 4, false, false),
+            spell_slots(PadSide::Left, defaults, 5, 4, false, false),
             vec![4]
         );
 
         // With Slot 1 locked (excluded): 5 attuned spells -> 4 remaining spells on primary pad.
         assert_eq!(
-            pad_spell_indices(PadSide::Right, defaults, 5, 4, true, false),
+            spell_slots(PadSide::Right, defaults, 5, 4, true, false),
             vec![1, 2, 3, 4]
         );
-        assert!(pad_spell_indices(PadSide::Left, defaults, 5, 4, true, false).is_empty());
+        assert!(spell_slots(PadSide::Left, defaults, 5, 4, true, false).is_empty());
 
         // With Slot 2 reserved for R2 only: Slot 1 stays on wheel and Slot 2 is skipped.
         assert_eq!(
-            pad_spell_indices(PadSide::Right, defaults, 5, 4, false, true),
+            spell_slots(PadSide::Right, defaults, 5, 4, false, true),
             vec![0, 2, 3, 4]
         );
-        assert!(pad_spell_indices(PadSide::Left, defaults, 5, 4, false, true).is_empty());
+        assert!(spell_slots(PadSide::Left, defaults, 5, 4, false, true).is_empty());
         assert_eq!(
-            pad_spell_indices(PadSide::Right, defaults, 1, 4, false, true),
+            spell_slots(PadSide::Right, defaults, 1, 4, false, true),
             vec![0]
         );
 
         // Both Slot 1 and Slot 2 reserved: 10 spells -> Right [2, 3, 4, 5], Left [6, 7, 8, 9].
         assert_eq!(
-            pad_spell_indices(PadSide::Right, defaults, 10, 4, true, true),
+            spell_slots(PadSide::Right, defaults, 10, 4, true, true),
             vec![2, 3, 4, 5]
         );
         assert_eq!(
-            pad_spell_indices(PadSide::Left, defaults, 10, 4, true, true),
+            spell_slots(PadSide::Left, defaults, 10, 4, true, true),
             vec![6, 7, 8, 9]
         );
 
         // Without overflow pad (Left = Consumables, Right = Spells): Right gets ALL non-excluded spells!
         assert_eq!(
-            pad_spell_indices(
+            spell_slots(
                 PadSide::Right,
                 PerPad { left: PadAssignment::Consumables, right: PadAssignment::Spells },
                 8,
@@ -1444,7 +1577,7 @@ mod tests {
             vec![1, 2, 3, 4, 5, 6, 7]
         );
         assert!(
-            pad_spell_indices(
+            spell_slots(
                 PadSide::Left,
                 PerPad { left: PadAssignment::Consumables, right: PadAssignment::Spells },
                 8,
@@ -1457,7 +1590,7 @@ mod tests {
 
         // Consumables with Slot 1 locked: Left = Consumables (uncapped), Right = Spells.
         assert_eq!(
-            pad_consumable_indices(
+            consumable_slots(
                 PadSide::Left,
                 PerPad { left: PadAssignment::Consumables, right: PadAssignment::Spells },
                 6,
@@ -1470,14 +1603,14 @@ mod tests {
         let items_l_ovf_r =
             PerPad { left: PadAssignment::Consumables, right: PadAssignment::ConsumableOverflow };
         assert_eq!(
-            pad_consumable_indices(PadSide::Left, items_l_ovf_r, 7, 4, true),
+            consumable_slots(PadSide::Left, items_l_ovf_r, 7, 4, true),
             vec![1, 2, 3, 4]
         );
-        assert_eq!(pad_consumable_indices(PadSide::Right, items_l_ovf_r, 7, 4, true), vec![5, 6]);
+        assert_eq!(consumable_slots(PadSide::Right, items_l_ovf_r, 7, 4, true), vec![5, 6]);
 
         // Left = Spells, Right = SpellOverflow assigns remaining spells to Left first.
         assert_eq!(
-            pad_spell_indices(
+            spell_slots(
                 PadSide::Left,
                 PerPad { left: PadAssignment::Spells, right: PadAssignment::SpellOverflow },
                 6,
@@ -1488,7 +1621,7 @@ mod tests {
             vec![1, 2, 3, 4]
         );
         assert_eq!(
-            pad_spell_indices(
+            spell_slots(
                 PadSide::Right,
                 PerPad { left: PadAssignment::Spells, right: PadAssignment::SpellOverflow },
                 6,
@@ -1502,11 +1635,11 @@ mod tests {
         // Edge counts: 0..=2 attuned spells with both Slot 1 & Slot 2 reserved leave pads empty.
         for total in [0usize, 1, 2] {
             assert!(
-                pad_spell_indices(PadSide::Right, defaults, total, 8, true, true)
+                spell_slots(PadSide::Right, defaults, total, 8, true, true)
                     .is_empty()
             );
             assert!(
-                pad_spell_indices(PadSide::Left, defaults, total, 8, true, true)
+                spell_slots(PadSide::Left, defaults, total, 8, true, true)
                     .is_empty()
             );
         }
@@ -1518,7 +1651,7 @@ mod tests {
                     let expected: Vec<usize> = (0..total)
                         .filter(|&i| !(exclude_s1 && i == 0) && !(exclude_s2 && i == 1))
                         .collect();
-                    let mut combined = pad_spell_indices(
+                    let mut combined = spell_slots(
                         PadSide::Right,
                         defaults,
                         total,
@@ -1526,7 +1659,7 @@ mod tests {
                         exclude_s1,
                         exclude_s2,
                     );
-                    combined.extend(pad_spell_indices(
+                    combined.extend(spell_slots(
                         PadSide::Left,
                         defaults,
                         total,
@@ -2313,7 +2446,7 @@ mod tests {
 
     // Bugs caught: 0, False positives: 0
     #[test]
-    fn hardswap_hand_and_indices_partition_and_respect_max_weapons() {
+    fn hardswap_hand_and_wheels_partition_and_respect_max_weapons() {
         assert!(HardswapHand::RightActive.resolve_is_right_hand(PadSide::Right));
         assert!(HardswapHand::RightActive.resolve_is_right_hand(PadSide::Left));
         assert!(!HardswapHand::LeftActive.resolve_is_right_hand(PadSide::Right));
@@ -2323,7 +2456,7 @@ mod tests {
 
         // Single Hardswaps pad without HardswapOverflow gets all weapons up to hardswap_max_weapons.
         assert_eq!(
-            pad_hardswap_indices(
+            hardswap_slots(
                 PadSide::Left,
                 PerPad { left: PadAssignment::Hardswaps, right: PadAssignment::Spells },
                 10,
@@ -2334,7 +2467,7 @@ mod tests {
         );
         // Spells pad receives no hardswap weapons.
         assert!(
-            pad_hardswap_indices(
+            hardswap_slots(
                 PadSide::Right,
                 PerPad { left: PadAssignment::Hardswaps, right: PadAssignment::Spells },
                 10,
@@ -2345,7 +2478,7 @@ mod tests {
         );
         // Primary Hardswaps + HardswapOverflow splits pool (capped at hardswap_max_weapons) cleanly.
         assert_eq!(
-            pad_hardswap_indices(
+            hardswap_slots(
                 PadSide::Right,
                 PerPad { left: PadAssignment::HardswapOverflow, right: PadAssignment::Hardswaps },
                 10,
@@ -2355,7 +2488,7 @@ mod tests {
             vec![0, 1, 2, 3]
         );
         assert_eq!(
-            pad_hardswap_indices(
+            hardswap_slots(
                 PadSide::Left,
                 PerPad { left: PadAssignment::HardswapOverflow, right: PadAssignment::Hardswaps },
                 10,
@@ -2366,7 +2499,7 @@ mod tests {
         );
         // Default 4/4 split gives empty overflow, and fewer owned weapons than max_weapons shrinks pool.
         assert!(
-            pad_hardswap_indices(
+            hardswap_slots(
                 PadSide::Left,
                 PerPad { left: PadAssignment::HardswapOverflow, right: PadAssignment::Hardswaps },
                 10,
@@ -2376,7 +2509,7 @@ mod tests {
             .is_empty()
         );
         assert_eq!(
-            pad_hardswap_indices(
+            hardswap_slots(
                 PadSide::Right,
                 PerPad { left: PadAssignment::Disabled, right: PadAssignment::Hardswaps },
                 2,
