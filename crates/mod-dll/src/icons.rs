@@ -679,7 +679,7 @@ pub use runtime::IconTextureManager;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bhd::{DcxPayload, decompress_dcx_deflate, extract_tpf_dds, parse_dcx};
+    use crate::bhd::{decompress_dcx, extract_tpf_dds};
     use flate2::Compression;
     use flate2::write::ZlibEncoder;
     use std::io::Write;
@@ -963,14 +963,8 @@ mod tests {
         dcx[72..76].copy_from_slice(&8u32.to_be_bytes());
         dcx.extend_from_slice(&compressed);
 
-        let payload = parse_dcx(&dcx).expect("DCX parse");
-        let uncompressed = match payload {
-            DcxPayload::Deflate {
-                uncompressed_size,
-                compressed,
-            } => decompress_dcx_deflate(compressed, uncompressed_size).expect("DFLT decompress"),
-            other => panic!("expected Deflate, got {other:?}"),
-        };
+        let uncompressed = decompress_dcx(&dcx, |_, _| panic!("unexpected KRAK payload"))
+            .expect("DFLT decompress");
         let extracted_dds = extract_tpf_dds(&uncompressed).expect("TPF extract");
         let decoded = decode_dds_rgba(extracted_dds, 2).expect("DDS decode + downscale");
         assert_eq!(decoded.width, 2);

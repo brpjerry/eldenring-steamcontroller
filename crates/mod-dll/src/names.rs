@@ -110,9 +110,10 @@ mod runtime {
         info!(count, "Loaded native Elden Ring {table} FMG entries");
     }
 
-    /// Loads both name tables from the three `msg/engus/item*.msgbnd.dcx` binders, taking each
-    /// binder loose from the game directory (or me3-redirected) if it is there and has names,
-    /// else from the packed `Data0` archive, which is only opened when needed.
+    /// Loads both name tables from the three `msg/engus/item*.msgbnd.dcx` binders. Each loose
+    /// (or me3-redirected) binder in the game directory is tried first; a read or parse error or
+    /// an empty result falls back to the packed copy in `Data0`, which is only opened when
+    /// needed. Loose entries merged before such an error stay, with loose priority.
     ///
     /// For an id defined more than once, the winner is, highest priority first:
     /// 1. a loose binder over a packed one (even a loose base binder over a packed DLC one);
@@ -163,8 +164,9 @@ mod runtime {
             }
         }
 
-        packed.0.extend(loose.0);
-        packed.1.extend(loose.1);
+        // `append` lets loose entries replace packed ones, and is a swap when nothing was packed.
+        packed.0.append(&mut loose.0);
+        packed.1.append(&mut loose.1);
         packed
     }
 }
@@ -296,11 +298,21 @@ mod tests {
     #[test]
     #[ignore = "requires local Elden Ring install via ER_GAME_DIR"]
     fn loads_real_goods_names_from_game_archive() {
+        use std::io::{Seek, SeekFrom};
+
         let game_dir = std::path::PathBuf::from(
             std::env::var("ER_GAME_DIR").expect("set ER_GAME_DIR to Elden Ring Game directory"),
         );
         let files = crate::game_files::GameFiles::new(game_dir.join("eldenring.exe"))
             .expect("game directory");
+
+        // What the two worker threads rely on: one parsed index, a file cursor each.
+        let (index_a, mut bdt_a) = files.open_data0().expect("open Data0");
+        let (index_b, mut bdt_b) = files.open_data0().expect("open Data0 again");
+        assert!(std::ptr::eq(index_a, index_b), "Data0.bhd must be parsed once");
+        bdt_a.seek(SeekFrom::Start(4096)).expect("seek");
+        assert_eq!(bdt_b.stream_position().expect("position"), 0);
+
         let (goods, weapons) = runtime::load_item_names(&files);
         assert!(
             goods.len() > 500,

@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use tracing::{info, warn};
-use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+use windows::Win32::Foundation::HMODULE;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleExW, GetProcAddress, LoadLibraryW};
 use windows::core::{HSTRING, s};
 
 use crate::bhd::{Bhd5Archive, decompress_dcx, decrypt_bhd5, extract_rsa_keys_from_reader};
@@ -37,7 +38,7 @@ impl GameFiles {
         let dir = exe_path.parent()?.to_path_buf();
         let oodle = OodleDecompressor::load(&dir);
         if oodle.is_none() {
-            warn!("oo2core_*_win64.dll not found; KRAK-compressed icons and names unavailable");
+            warn!("No usable oo2core_*_win64.dll; KRAK-compressed icons and names unavailable");
         }
         Some(Self {
             exe_path,
@@ -105,15 +106,18 @@ struct OodleDecompressor {
 
 impl OodleDecompressor {
     /// Uses a copy of `oo2core` the game has already loaded, else loads one from `game_dir`.
+    /// Both take a module reference that is never released, so the function pointer stays valid.
     fn load(game_dir: &Path) -> Option<Self> {
         const DLL_NAMES: [&str; 3] = [
             "oo2core_6_win64.dll",
             "oo2core_8_win64.dll",
             "oo2core_9_win64.dll",
         ];
-        let loaded = DLL_NAMES
-            .iter()
-            .filter_map(|&name| unsafe { GetModuleHandleW(&HSTRING::from(name)) }.ok());
+        let loaded = DLL_NAMES.iter().filter_map(|&name| {
+            let mut module = HMODULE::default();
+            unsafe { GetModuleHandleExW(0, &HSTRING::from(name), &mut module) }.ok()?;
+            Some(module)
+        });
         let on_disk = DLL_NAMES
             .iter()
             .map(|name| game_dir.join(name))
