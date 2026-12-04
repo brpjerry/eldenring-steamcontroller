@@ -1,9 +1,10 @@
 //! Touchpad samples and stateful touchpad-to-action (spell cast / Quick Item use) machine.
 
 use crate::layout::{
-    DEFAULT_CENTER_DEADZONE, DEFAULT_PRIMARY_PAD_MAX_CONSUMABLES, DEFAULT_PRIMARY_PAD_MAX_SPELLS,
-    PadAssignment, PadCategory, PadSide, TriggerMode, pad_consumable_indices, pad_spell_indices,
-    preferred_pad_for_category, resolve_zone,
+    DEFAULT_CENTER_DEADZONE, DEFAULT_HARDSWAP_MAX_WEAPONS, DEFAULT_PRIMARY_PAD_MAX_CONSUMABLES,
+    DEFAULT_PRIMARY_PAD_MAX_SPELLS, HardswapHand, PadAssignment, PadCategory, PadSide, TriggerMode,
+    pad_consumable_indices, pad_hardswap_indices, pad_spell_indices, preferred_pad_for_category,
+    resolve_zone,
 };
 use crate::triton::HapticEvent;
 
@@ -104,6 +105,14 @@ pub struct StateConfig {
     /// Maximum number of consumables assigned to the primary Consumables pad when a
     /// `ConsumableOverflow` pad is also assigned (`1..=10`); uncapped otherwise.
     pub primary_pad_max_consumables: usize,
+    /// Target hand swapped by Hardswaps trackpads (`RightActive`, `LeftActive`, or `MatchPad`).
+    pub hardswap_hand: HardswapHand,
+    /// Total top recent-acquisition weapons pulled into the Hardswaps pool (`1..=10`).
+    pub hardswap_max_weapons: usize,
+    /// Maximum number of weapons assigned to the primary Hardswaps pad when a
+    /// `HardswapOverflow` pad is also assigned (`1..=10`); uncapped up to `hardswap_max_weapons`
+    /// otherwise.
+    pub primary_pad_max_hardswaps: usize,
     pub trigger_mode: TriggerMode,
     /// When true, lock Elden Ring's default active spell to Slot 1 (`compact_index == 0`) for
     /// shoulder-button casts and exclude Slot 1 from the trackpad wheel.
@@ -119,6 +128,8 @@ pub struct StateConfig {
     pub rotate_spell_zones_half_step: bool,
     /// When true, rotate consumable sectors clockwise by `(360 / N) / 2` degrees.
     pub rotate_consumable_zones_half_step: bool,
+    /// When true, rotate hardswap weapon sectors clockwise by `(360 / N) / 2` degrees.
+    pub rotate_hardswap_zones_half_step: bool,
     pub center_deadzone: f32,
     pub hysteresis_deg: f32,
     /// Optional Click-mode pressure threshold (0.0 = disabled, use hardware click bit only).
@@ -196,12 +207,16 @@ impl Default for StateConfig {
             right_pad_assignment: PadAssignment::Spells,
             primary_pad_max_spells: DEFAULT_PRIMARY_PAD_MAX_SPELLS,
             primary_pad_max_consumables: DEFAULT_PRIMARY_PAD_MAX_CONSUMABLES,
+            hardswap_hand: HardswapHand::RightActive,
+            hardswap_max_weapons: DEFAULT_HARDSWAP_MAX_WEAPONS,
+            primary_pad_max_hardswaps: DEFAULT_HARDSWAP_MAX_WEAPONS,
             trigger_mode: TriggerMode::Click,
             lock_slot1_default_spell: true,
             lock_slot1_default_consumable: true,
             catalyst_heavy_casts_slot2: true,
             rotate_spell_zones_half_step: false,
             rotate_consumable_zones_half_step: false,
+            rotate_hardswap_zones_half_step: false,
             center_deadzone: DEFAULT_CENTER_DEADZONE,
             hysteresis_deg: 6.0,
             pressure_click_threshold: DEFAULT_PRESSURE_CLICK_THRESHOLD,
@@ -220,6 +235,11 @@ pub enum PadActionTarget {
     Spell(usize),
     /// Compacted equipped Quick Item index (`0..equipped_consumable_count`).
     Consumable(usize),
+    /// Compacted recent-acquisition weapon index (`0..recent_weapon_count`) plus target hand.
+    Hardswap {
+        weapon_index: usize,
+        is_right_hand: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -259,6 +279,13 @@ impl PadRuntimeState {
     pub fn hovered_consumable_index(&self) -> Option<usize> {
         match self.hovered_target {
             Some(PadActionTarget::Consumable(idx)) => Some(idx),
+            _ => None,
+        }
+    }
+
+    pub fn hovered_hardswap_index(&self) -> Option<usize> {
+        match self.hovered_target {
+            Some(PadActionTarget::Hardswap { weapon_index, .. }) => Some(weapon_index),
             _ => None,
         }
     }
@@ -348,6 +375,16 @@ impl CastIntent {
     pub fn consumable_index(self) -> Option<usize> {
         match self.target {
             PadActionTarget::Consumable(idx) => Some(idx),
+            _ => None,
+        }
+    }
+
+    pub fn hardswap_target(self) -> Option<(usize, bool)> {
+        match self.target {
+            PadActionTarget::Hardswap {
+                weapon_index,
+                is_right_hand,
+            } => Some((weapon_index, is_right_hand)),
             _ => None,
         }
     }
@@ -855,6 +892,35 @@ impl CastStateMachine {
     where
         F: Fn(usize) -> bool,
     {
+        self.step_all_categories(
+            input,
+            cfg,
+            attuned_spell_count,
+            equipped_consumable_count,
+            0,
+            actions_enabled,
+            dt_ms,
+            is_chargeable,
+        )
+    }
+
+    /// Advances the unified multi-category (Spells, Consumables, and Hardswaps) state machine
+    /// using real elapsed frame time (`dt_ms`) and per-spell chargeability metadata.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_all_categories<F>(
+        &mut self,
+        input: &TouchpadState,
+        cfg: &StateConfig,
+        attuned_spell_count: usize,
+        equipped_consumable_count: usize,
+        recent_weapon_count: usize,
+        actions_enabled: bool,
+        dt_ms: f32,
+        is_chargeable: F,
+    ) -> CastAction
+    where
+        F: Fn(usize) -> bool,
+    {
         self.hover_select_spell = None;
         self.active_hover_spell = None;
         self.hover_select_consumable = None;
@@ -880,6 +946,7 @@ impl CastStateMachine {
             cfg,
             attuned_spell_count,
             equipped_consumable_count,
+            recent_weapon_count,
             actions_enabled,
         );
         let left_update = Self::update_pad(
@@ -889,6 +956,7 @@ impl CastStateMachine {
             cfg,
             attuned_spell_count,
             equipped_consumable_count,
+            recent_weapon_count,
             actions_enabled,
         );
 
@@ -922,8 +990,21 @@ impl CastStateMachine {
         self.active_hover_consumable = consumable_hover;
 
         if !cfg.trigger_mode.casts_from_touchpad() {
-            if self.active_cast.is_some() || self.pending_cast.is_some() {
-                self.cancel_active_cast();
+            // Spells & Consumables use hover-to-select in HoverOnly mode, while Hardswaps pads
+            // continue executing on Click (soft-press / hardware click) below.
+            if self
+                .active_cast
+                .is_some_and(|a| !matches!(a.target, PadActionTarget::Hardswap { .. }))
+            {
+                self.active_cast = None;
+                self.left.is_charge_locked = false;
+                self.right.is_charge_locked = false;
+            }
+            if self
+                .pending_cast
+                .is_some_and(|p| !matches!(p.target, PadActionTarget::Hardswap { .. }))
+            {
+                self.pending_cast = None;
             }
             if spell_hover != self.prev_hover_spell {
                 self.prev_hover_spell = spell_hover;
@@ -933,11 +1014,10 @@ impl CastStateMachine {
                 self.prev_hover_consumable = consumable_hover;
                 self.hover_select_consumable = consumable_hover;
             }
-            return CastAction::None;
+        } else {
+            self.prev_hover_spell = spell_hover;
+            self.prev_hover_consumable = consumable_hover;
         }
-
-        self.prev_hover_spell = spell_hover;
-        self.prev_hover_consumable = consumable_hover;
 
         let left_priority = cfg.priority_pad() == PadSide::Left;
         let pending = self.pending_cast.take();
@@ -961,7 +1041,7 @@ impl CastStateMachine {
             }
             let lock = match trig.target {
                 PadActionTarget::Spell(idx) => trig.wants_charge_lock && is_chargeable(idx),
-                PadActionTarget::Consumable(_) => false,
+                PadActionTarget::Consumable(_) | PadActionTarget::Hardswap { .. } => false,
             };
             self.active_cast = Some(ActiveCast {
                 source_pad: trig.source_pad,
@@ -1081,6 +1161,7 @@ impl CastStateMachine {
         let extract = |pad: &PadRuntimeState| match category {
             PadCategory::Spells => pad.hovered_spell_index(),
             PadCategory::Consumables => pad.hovered_consumable_index(),
+            PadCategory::Hardswaps => pad.hovered_hardswap_index(),
         };
         let primary_count = match category {
             PadCategory::Spells => pad_spell_indices(
@@ -1102,6 +1183,7 @@ impl CastStateMachine {
                 cfg.lock_slot1_default_consumable,
             )
             .len(),
+            PadCategory::Hardswaps => 0,
         };
         if primary_count > 0 && primary_pad.sample.touched {
             extract(primary_pad)
@@ -1131,6 +1213,7 @@ impl CastStateMachine {
             .is_some_and(|a| a.source_pad == PadSide::Right && a.charge_locked);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn update_pad(
         state: &mut PadRuntimeState,
         side: PadSide,
@@ -1138,6 +1221,7 @@ impl CastStateMachine {
         cfg: &StateConfig,
         attuned_spell_count: usize,
         equipped_consumable_count: usize,
+        recent_weapon_count: usize,
         actions_enabled: bool,
     ) -> PadUpdate {
         let prev_zone = state.hovered_zone;
@@ -1160,8 +1244,16 @@ impl CastStateMachine {
             };
         };
 
+        // Hardswaps have no dedicated Elden Ring shoulder button to "execute hovered menu weapon",
+        // so in HoverOnly mode a Hardswaps pad executes on Click (soft-press / hardware click).
+        let effective_trigger_mode =
+            if category == PadCategory::Hardswaps && cfg.trigger_mode == TriggerMode::HoverOnly {
+                TriggerMode::Click
+            } else {
+                cfg.trigger_mode
+            };
         let supports_charge = category == PadCategory::Spells;
-        let casts_from_pad = cfg.trigger_mode.casts_from_touchpad();
+        let casts_from_pad = effective_trigger_mode.casts_from_touchpad();
         let stage2_threshold = cfg.effective_charge_pressure_threshold();
         let stage2_exit =
             (stage2_threshold - PRESSURE_HYSTERESIS.min(stage2_threshold * 0.25)).max(0.0);
@@ -1183,7 +1275,7 @@ impl CastStateMachine {
             && sample.touched
             && (sample.clicked
                 || effective_charge_pressed
-                || (cfg.trigger_mode == TriggerMode::Click
+                || (effective_trigger_mode == TriggerMode::Click
                     && stage1_threshold > 0.0
                     && sample.pressure
                         >= if prev_clicked {
@@ -1216,6 +1308,17 @@ impl CastStateMachine {
                 ),
                 cfg.rotate_consumable_zones_half_step,
             ),
+            PadCategory::Hardswaps => (
+                pad_hardswap_indices(
+                    side,
+                    cfg.left_pad_assignment,
+                    cfg.right_pad_assignment,
+                    recent_weapon_count,
+                    cfg.hardswap_max_weapons,
+                    cfg.primary_pad_max_hardswaps,
+                ),
+                cfg.rotate_hardswap_zones_half_step,
+            ),
         };
         let pad_slot_count = pad_slots.len();
 
@@ -1233,6 +1336,10 @@ impl CastStateMachine {
             .map(|idx| match category {
                 PadCategory::Spells => PadActionTarget::Spell(idx),
                 PadCategory::Consumables => PadActionTarget::Consumable(idx),
+                PadCategory::Hardswaps => PadActionTarget::Hardswap {
+                    weapon_index: idx,
+                    is_right_hand: cfg.hardswap_hand.resolve_is_right_hand(side),
+                },
             });
 
         if !sample.touched {
@@ -1265,10 +1372,10 @@ impl CastStateMachine {
             };
         }
 
-        let stage2_blocked_in_zone = cfg.trigger_mode == TriggerMode::TouchRelease
+        let stage2_blocked_in_zone = effective_trigger_mode == TriggerMode::TouchRelease
             && state.touch_release_stage2_zone_consumed;
 
-        let trigger = match cfg.trigger_mode {
+        let trigger = match effective_trigger_mode {
             TriggerMode::Click => {
                 if effective_clicked && !prev_clicked {
                     hovered_target.map(|target| PendingCast {
@@ -1352,6 +1459,7 @@ mod tests {
             charge_pressure_threshold: 0.85,
             full_charge_hold_ms: DEFAULT_FULL_CHARGE_HOLD_MS,
             min_cast_pulse_frames: 4,
+            ..StateConfig::default()
         }
     }
 
@@ -3683,6 +3791,200 @@ mod tests {
             CastAction::Inject(CastIntent {
                 source_pad: PadSide::Left,
                 target: PadActionTarget::Consumable(1),
+                is_new_press: true,
+                is_charge_locked: false,
+                charge_lock_engaged: false,
+            })
+        );
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn hardswaps_execute_across_all_trigger_modes_and_click_fallback_in_hover_only() {
+        // 1. Click mode (soft-press + hardware click, no Stage 2 charge latch) with MatchPad hand.
+        let click_cfg = StateConfig {
+            right_pad_assignment: PadAssignment::Hardswaps,
+            left_pad_assignment: PadAssignment::HardswapOverflow,
+            hardswap_hand: HardswapHand::MatchPad,
+            hardswap_max_weapons: 6,
+            primary_pad_max_hardswaps: 4,
+            trigger_mode: TriggerMode::Click,
+            pressure_click_threshold: 0.20,
+            hard_press_charge_enabled: true,
+            charge_pressure_threshold: 0.40,
+            min_cast_pulse_frames: 2,
+            ..StateConfig::default()
+        };
+        let mut sm = CastStateMachine::new();
+        // Light touch previews without swapping.
+        let hover = TouchpadState {
+            connected: true,
+            right: PadSample { touched: true, clicked: false, x: 0.0, y: -0.8, pressure: 0.10 },
+            ..Default::default()
+        };
+        assert_eq!(
+            sm.step_all_categories(&hover, &click_cfg, 4, 4, 8, true, 16.0, |_| true),
+            CastAction::None
+        );
+        assert_eq!(sm.right.hovered_hardswap_index(), Some(0));
+
+        // Heavy press past Stage 2 executes a crisp single Hardswap to Right Hand with NO charge lock.
+        let press_r = TouchpadState {
+            connected: true,
+            right: PadSample { touched: true, clicked: true, x: 0.0, y: -0.8, pressure: 0.90 },
+            ..Default::default()
+        };
+        assert_eq!(
+            sm.step_all_categories(&press_r, &click_cfg, 4, 4, 8, true, 16.0, |_| true),
+            CastAction::Inject(CastIntent {
+                source_pad: PadSide::Right,
+                target: PadActionTarget::Hardswap {
+                    weapon_index: 0,
+                    is_right_hand: true,
+                },
+                is_new_press: true,
+                is_charge_locked: false,
+                charge_lock_engaged: false,
+            })
+        );
+        // Frame 2 is pulse continuation (`is_new_press: false`), Frame 3 completes even if still clicked.
+        assert_eq!(
+            sm.step_all_categories(&press_r, &click_cfg, 4, 4, 8, true, 16.0, |_| true),
+            CastAction::Inject(CastIntent {
+                source_pad: PadSide::Right,
+                target: PadActionTarget::Hardswap {
+                    weapon_index: 0,
+                    is_right_hand: true,
+                },
+                is_new_press: false,
+                is_charge_locked: false,
+                charge_lock_engaged: false,
+            })
+        );
+        assert_eq!(
+            sm.step_all_categories(&press_r, &click_cfg, 4, 4, 8, true, 16.0, |_| true),
+            CastAction::None
+        );
+
+        // Overflow Left pad targets Left Hand under MatchPad and indexes weapon 4 (North of 2-item overflow).
+        let press_l = TouchpadState {
+            connected: true,
+            left: PadSample { touched: true, clicked: false, x: 0.0, y: -0.8, pressure: 0.25 },
+            ..Default::default()
+        };
+        assert_eq!(
+            sm.step_all_categories(&press_l, &click_cfg, 4, 4, 8, true, 16.0, |_| true),
+            CastAction::Inject(CastIntent {
+                source_pad: PadSide::Left,
+                target: PadActionTarget::Hardswap {
+                    weapon_index: 4,
+                    is_right_hand: false,
+                },
+                is_new_press: true,
+                is_charge_locked: false,
+                charge_lock_engaged: false,
+            })
+        );
+
+        // 2. HoverOnly mode: Spells pad hover-selects only (never casts), while Hardswaps pad
+        // falls back to Click (both soft-press and hardware click) and executes cleanly!
+        let hover_cfg = StateConfig {
+            right_pad_assignment: PadAssignment::Spells,
+            left_pad_assignment: PadAssignment::Hardswaps,
+            hardswap_hand: HardswapHand::LeftActive,
+            hardswap_max_weapons: 4,
+            trigger_mode: TriggerMode::HoverOnly,
+            pressure_click_threshold: 0.20,
+            lock_slot1_default_spell: false,
+            catalyst_heavy_casts_slot2: false,
+            min_cast_pulse_frames: 2,
+            ..StateConfig::default()
+        };
+        let mut sm_hover = CastStateMachine::new();
+        let right_click_left_hover = TouchpadState {
+            connected: true,
+            right: PadSample { touched: true, clicked: true, x: 0.8, y: 0.0, pressure: 0.80 },
+            left: PadSample { touched: true, clicked: false, x: 0.8, y: 0.0, pressure: 0.08 },
+            ..Default::default()
+        };
+        // Spells pad updates hover_select_spell(1) without casting; light touch on Hardswaps previews only.
+        assert_eq!(
+            sm_hover.step_all_categories(&right_click_left_hover, &hover_cfg, 4, 4, 6, true, 16.0, |_| true),
+            CastAction::None
+        );
+        assert_eq!(sm_hover.hover_select_spell(), Some(1));
+        assert_eq!(sm_hover.left.hovered_hardswap_index(), Some(1));
+
+        // Soft-press on Left Hardswaps pad executes weapon 1 into Active Left Hand even in HoverOnly!
+        let left_soft_press = TouchpadState {
+            connected: true,
+            right: PadSample { touched: true, clicked: true, x: 0.8, y: 0.0, pressure: 0.80 },
+            left: PadSample { touched: true, clicked: false, x: 0.8, y: 0.0, pressure: 0.25 },
+            ..Default::default()
+        };
+        assert_eq!(
+            sm_hover.step_all_categories(&left_soft_press, &hover_cfg, 4, 4, 6, true, 16.0, |_| true),
+            CastAction::Inject(CastIntent {
+                source_pad: PadSide::Left,
+                target: PadActionTarget::Hardswap {
+                    weapon_index: 1,
+                    is_right_hand: false,
+                },
+                is_new_press: true,
+                is_charge_locked: false,
+                charge_lock_engaged: false,
+            })
+        );
+
+        // 3. TouchRelease mode: lift swaps; returning to deadzone cancels.
+        let release_cfg = StateConfig {
+            trigger_mode: TriggerMode::TouchRelease,
+            right_pad_assignment: PadAssignment::Hardswaps,
+            left_pad_assignment: PadAssignment::Disabled,
+            hardswap_hand: HardswapHand::RightActive,
+            hardswap_max_weapons: 4,
+            min_cast_pulse_frames: 1,
+            ..StateConfig::default()
+        };
+        let mut sm_rel = CastStateMachine::new();
+        let touch_e = TouchpadState {
+            connected: true,
+            right: PadSample { touched: true, clicked: false, x: 0.8, y: 0.0, pressure: 0.1 },
+            ..Default::default()
+        };
+        assert_eq!(
+            sm_rel.step_all_categories(&touch_e, &release_cfg, 0, 0, 4, true, 16.0, |_| false),
+            CastAction::None
+        );
+        let lift = TouchpadState { connected: true, ..Default::default() };
+        assert_eq!(
+            sm_rel.step_all_categories(&lift, &release_cfg, 0, 0, 4, true, 16.0, |_| false),
+            CastAction::Inject(CastIntent {
+                source_pad: PadSide::Right,
+                target: PadActionTarget::Hardswap {
+                    weapon_index: 1,
+                    is_right_hand: true,
+                },
+                is_new_press: true,
+                is_charge_locked: false,
+                charge_lock_engaged: false,
+            })
+        );
+
+        // 4. TouchImmediate mode: entering zone fires immediately.
+        let imm_cfg = StateConfig {
+            trigger_mode: TriggerMode::TouchImmediate,
+            ..release_cfg
+        };
+        let mut sm_imm = CastStateMachine::new();
+        assert_eq!(
+            sm_imm.step_all_categories(&touch_e, &imm_cfg, 0, 0, 4, true, 16.0, |_| false),
+            CastAction::Inject(CastIntent {
+                source_pad: PadSide::Right,
+                target: PadActionTarget::Hardswap {
+                    weapon_index: 1,
+                    is_right_hand: true,
+                },
                 is_new_press: true,
                 is_charge_locked: false,
                 charge_lock_engaged: false,

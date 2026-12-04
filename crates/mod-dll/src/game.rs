@@ -31,7 +31,8 @@ use crate::items::{EquippedConsumableInfo, classify_goods_state, lookup_item_nam
 use crate::spells::{AttunedSpellInfo, SpellSchool, lookup_spell_name};
 use crate::state::{DiagnosticsInfo, SharedState};
 use crate::weapons::runtime::{
-    ARMAMENT_SLOTS, EquipGearFn, HardswapOutcome, execute_hardswap, resolve_equip_gear_fn,
+    ARMAMENT_SLOTS, EquipGearFn, HardswapOutcome, execute_hardswap, hardswap_lockout_reason,
+    resolve_equip_gear_fn,
 };
 use crate::weapons::{
     HardswapWeaponInfo, UNARMED_WEAPON_PARAM_ID, lookup_weapon_name, weapon_upgrade_level,
@@ -297,11 +298,12 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         .ok()
         .and_then(|mut m| m.take());
 
+    let hardswaps_assigned = cfg.has_category(PadCategory::Hardswaps);
     let (mut recent_weapons, weapon_names_loaded) = {
         let weapon_guard = shared.weapon_names.try_read().ok();
         let empty_names = BTreeMap::new();
         let weapon_names = weapon_guard.as_deref().unwrap_or(&empty_names);
-        let weapons = if settings_open || pending_manual_hs.is_some() {
+        let weapons = if settings_open || hardswaps_assigned || pending_manual_hs.is_some() {
             extract_recent_weapons(
                 &player_data.equipment,
                 solo_param,
@@ -383,9 +385,8 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         }
     }
 
-    let equip_magic = &mut *player_data.equipment.equip_magic_data;
-    let equip_item = &mut player_data.equipment.equip_item_data;
-    let raw_ids: [i32; 14] = std::array::from_fn(|i| equip_magic.entries[i].param_id);
+    let raw_ids: [i32; 14] =
+        std::array::from_fn(|i| player_data.equipment.equip_magic_data.entries[i].param_id);
     let compacted = compact_attuned_spells(&raw_ids);
 
     let attuned_spells: Vec<AttunedSpellInfo> = compacted
@@ -500,11 +501,12 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
     // Reserve Slot 2 off the trackpad wheel only while R2 can actually cast it with the
     // currently active pure catalyst; otherwise keep Slot 2 reachable on the wheel.
     state_cfg.catalyst_heavy_casts_slot2 &= heavy_slot2_button.is_some();
-    let cast_action = local.sm.step_with_slots(
+    let cast_action = local.sm.step_all_categories(
         &input,
         &state_cfg,
         attuned_spells.len(),
         equipped_consumables.len(),
+        recent_weapons.len(),
         allow_polling && !settings_open,
         dt_ms,
         |idx| {
@@ -560,6 +562,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
 
     let mut active_cast_for_hud = None;
     let mut active_item_for_hud = None;
+    let mut active_hardswap_for_hud = None;
     let mut active_cast_charge_locked = false;
     let mut cast_injected = false;
     let mut item_injected = false;
@@ -585,7 +588,8 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
                                 && inject_digital_key(in_game_pad, input_key)
                             {
                                 cast_injected = true;
-                                equip_magic.selected_slot = spell.raw_slot_index as i32;
+                                player_data.equipment.equip_magic_data.selected_slot =
+                                    spell.raw_slot_index as i32;
                                 active_cast_for_hud = Some((action.source_pad, compact_idx));
                                 active_cast_charge_locked = action.is_charge_locked;
                                 if action.from_state_machine {
@@ -680,7 +684,8 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
                         && inject_digital_key(in_game_pad, UserInputKey::UseItem)
                     {
                         item_injected = true;
-                        equip_item.selected_quick_slot = item.raw_slot_index as i32;
+                        player_data.equipment.equip_item_data.selected_quick_slot =
+                            item.raw_slot_index as i32;
                         active_item_for_hud = Some((action.source_pad, compact_idx));
                         if action.from_state_machine {
                             sm_action_succeeded = true;
@@ -701,6 +706,84 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
                     }
                 }
             }
+            PadActionTarget::Hardswap {
+                weapon_index,
+                is_right_hand,
+            } => {
+                if action.is_new_press {
+                    if let Some(wep) = recent_weapons.get(weapon_index).cloned() {
+                        let target_slot = if is_right_hand { right_slot } else { left_slot };
+                        let hand_label = if is_right_hand { "RH" } else { "LH" };
+                        match execute_hardswap(
+                            local.equip_gear_fn,
+                            player_ins,
+                            &mut player_data.equipment,
+                            target_slot,
+                            wep.inventory_slot,
+                            GaitemHandle(wep.gaitem_handle),
+                        ) {
+                            HardswapOutcome::Swapped => {
+                                active_hardswap_for_hud = Some((action.source_pad, weapon_index));
+                                if action.from_state_machine {
+                                    sm_action_succeeded = true;
+                                }
+                                local.last_cast_summary =
+                                    format!("Hardswap {hand_label}: {}", wep.name);
+                                debug!(
+                                    weapon = %wep.name,
+                                    hand = hand_label,
+                                    inv_slot = wep.inventory_slot,
+                                    "Executed trackpad weapon hardswap"
+                                );
+                                let refreshed_asm = &player_data.equipment.chr_asm;
+                                right_weapon_id =
+                                    refreshed_asm.equipment_param_ids[right_slot as usize];
+                                left_weapon_id =
+                                    refreshed_asm.equipment_param_ids[left_slot as usize];
+                                right_catalyst = inspect_catalyst(solo_param, right_weapon_id);
+                                left_catalyst = inspect_catalyst(solo_param, left_weapon_id);
+                                let w_guard = shared.weapon_names.try_read().ok();
+                                let empty_names = BTreeMap::new();
+                                let w_names = w_guard.as_deref().unwrap_or(&empty_names);
+                                recent_weapons = extract_recent_weapons(
+                                    &player_data.equipment,
+                                    solo_param,
+                                    right_slot,
+                                    left_slot,
+                                    w_names,
+                                    &cfg.custom_weapon_names,
+                                );
+                            }
+                            other => {
+                                if action.from_state_machine {
+                                    local.sm.cancel_active_cast();
+                                    sm_action_blocked = true;
+                                }
+                                local.last_cast_summary = match other {
+                                    HardswapOutcome::AlreadyEquipped => {
+                                        format!("Already in {hand_label}: {}", wep.name)
+                                    }
+                                    HardswapOutcome::LockedOut(reason) => {
+                                        format!("Hardswap blocked ({reason}): {}", wep.name)
+                                    }
+                                    HardswapOutcome::Unavailable => {
+                                        "Hardswap unavailable (EquipGear not resolved)".to_string()
+                                    }
+                                    HardswapOutcome::InvalidSlot => {
+                                        format!("Hardswap stale slot: {}", wep.name)
+                                    }
+                                    HardswapOutcome::Swapped => unreachable!(),
+                                };
+                            }
+                        }
+                    } else if action.from_state_machine {
+                        local.sm.cancel_active_cast();
+                        sm_action_blocked = true;
+                    }
+                } else {
+                    active_hardswap_for_hud = Some((action.source_pad, weapon_index));
+                }
+            }
         }
     }
 
@@ -719,7 +802,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         touchpad_cast_active: cast_injected,
         external_slot_override: local.sm.hover_select_spell().is_some(),
         lock_slot1_enabled: cfg.lock_slot1_default_spell && spells_assigned,
-        current_raw_slot: equip_magic.selected_slot,
+        current_raw_slot: player_data.equipment.equip_magic_data.selected_slot,
         slot2_raw_slot,
         min_pulse_frames: cfg.min_cast_pulse_frames,
         dt_ms,
@@ -739,7 +822,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
             && inject_digital_key(in_game_pad, cast_button_to_user_input_key(button))
         {
             heavy_cast_injected = true;
-            equip_magic.selected_slot = slot2.raw_slot_index as i32;
+            player_data.equipment.equip_magic_data.selected_slot = slot2.raw_slot_index as i32;
             if heavy_action.cast_started {
                 let btn = button.label();
                 local.last_cast_summary = format!(
@@ -763,10 +846,10 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         && attuned_spells
             .iter()
             .any(|s| s.raw_slot_index as i32 == restore_raw)
-        && equip_magic.selected_slot != restore_raw
+        && player_data.equipment.equip_magic_data.selected_slot != restore_raw
     {
-        let prev_raw_slot = equip_magic.selected_slot;
-        equip_magic.selected_slot = restore_raw;
+        let prev_raw_slot = player_data.equipment.equip_magic_data.selected_slot;
+        player_data.equipment.equip_magic_data.selected_slot = restore_raw;
         debug!(
             prev_raw_slot,
             raw_slot = restore_raw,
@@ -787,9 +870,9 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
     }) && let Some(spell) = attuned_spells.get(compact_idx)
     {
         let raw_slot = spell.raw_slot_index as i32;
-        let prev_raw_slot = equip_magic.selected_slot;
+        let prev_raw_slot = player_data.equipment.equip_magic_data.selected_slot;
         if prev_raw_slot != raw_slot {
-            equip_magic.selected_slot = raw_slot;
+            player_data.equipment.equip_magic_data.selected_slot = raw_slot;
             debug!(
                 spell = %spell.name,
                 prev_raw_slot,
@@ -814,9 +897,9 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
     }) && let Some(item) = equipped_consumables.get(compact_idx)
     {
         let raw_slot = item.raw_slot_index as i32;
-        let prev_raw_slot = equip_item.selected_quick_slot;
+        let prev_raw_slot = player_data.equipment.equip_item_data.selected_quick_slot;
         if prev_raw_slot != raw_slot {
-            equip_item.selected_quick_slot = raw_slot;
+            player_data.equipment.equip_item_data.selected_quick_slot = raw_slot;
             debug!(
                 item = %item.name,
                 prev_raw_slot,
@@ -841,8 +924,9 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         shared.send_haptic(pad, event, cfg.haptic_strength);
     }
 
-    let active_raw_slot = equip_magic.selected_slot;
-    let active_quick_raw_slot = equip_item.selected_quick_slot;
+    let active_raw_slot = player_data.equipment.equip_magic_data.selected_slot;
+    let active_quick_raw_slot = player_data.equipment.equip_item_data.selected_quick_slot;
+    let hardswap_lockout = hardswap_lockout_reason(player_ins);
     let active_charge_progress = if active_cast_charge_locked {
         local.sm.active_charge_progress()
     } else {
@@ -878,8 +962,12 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         hud.right_hovered_spell = local.sm.right.hovered_spell_index();
         hud.left_hovered_consumable = local.sm.left.hovered_consumable_index();
         hud.right_hovered_consumable = local.sm.right.hovered_consumable_index();
+        hud.left_hovered_hardswap = local.sm.left.hovered_hardswap_index();
+        hud.right_hovered_hardswap = local.sm.right.hovered_hardswap_index();
         hud.active_cast = active_cast_for_hud;
         hud.active_item = active_item_for_hud;
+        hud.active_hardswap = active_hardswap_for_hud;
+        hud.hardswap_lockout = hardswap_lockout;
         hud.active_cast_charge_locked = active_cast_charge_locked;
         hud.active_cast_charge_progress = active_charge_progress;
         hud.last_left_touch = local.last_left_touch;

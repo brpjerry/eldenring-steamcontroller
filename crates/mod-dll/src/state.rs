@@ -111,11 +111,17 @@ pub struct HudSnapshot {
     pub right_hovered_spell: Option<usize>,
     pub left_hovered_consumable: Option<usize>,
     pub right_hovered_consumable: Option<usize>,
+    pub left_hovered_hardswap: Option<usize>,
+    pub right_hovered_hardswap: Option<usize>,
 
     /// Currently casting `(source_pad, compacted_spell_index)`, if any.
     pub active_cast: Option<(PadSide, usize)>,
     /// Currently activating `(source_pad, compacted_consumable_index)`, if any.
     pub active_item: Option<(PadSide, usize)>,
+    /// Currently pulsing a completed Hardswap `(source_pad, compacted_weapon_index)`, if any.
+    pub active_hardswap: Option<(PadSide, usize)>,
+    /// Current vanilla menu-swap lockout reason (mid-dodge, ladder, mid-throw, etc.), if any.
+    pub hardswap_lockout: Option<&'static str>,
     /// True while `active_cast` is latched into a Stage 2 full-charge hold.
     pub active_cast_charge_locked: bool,
     /// Normalized `0.0..=1.0` elapsed progress of the latched Stage 2 full-charge hold.
