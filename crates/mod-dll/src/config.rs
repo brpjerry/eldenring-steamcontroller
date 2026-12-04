@@ -29,10 +29,11 @@ pub fn should_flush_auto_save(
 
 use er_sc_core::{
     CastHand, DEFAULT_CENTER_DEADZONE, DEFAULT_CHARGE_PRESSURE_THRESHOLD,
-    DEFAULT_FULL_CHARGE_HOLD_MS, DEFAULT_HAPTIC_STRENGTH, DEFAULT_PRESSURE_CLICK_THRESHOLD,
-    DEFAULT_PRIMARY_PAD_MAX_CONSUMABLES, DEFAULT_PRIMARY_PAD_MAX_SPELLS,
-    DEFAULT_TRACKPAD_CORNER_RATIO, MAX_PRIMARY_PAD_CONSUMABLES, MAX_PRIMARY_PAD_SPELLS,
-    PadAssignment, PadCategory, PadSide, StateConfig, TriggerMode, preferred_pad_for_category,
+    DEFAULT_FULL_CHARGE_HOLD_MS, DEFAULT_HAPTIC_STRENGTH, DEFAULT_HARDSWAP_MAX_WEAPONS,
+    DEFAULT_PRESSURE_CLICK_THRESHOLD, DEFAULT_PRIMARY_PAD_MAX_CONSUMABLES,
+    DEFAULT_PRIMARY_PAD_MAX_SPELLS, DEFAULT_TRACKPAD_CORNER_RATIO, HardswapHand,
+    MAX_HARDSWAP_WEAPONS, MAX_PRIMARY_PAD_CONSUMABLES, MAX_PRIMARY_PAD_SPELLS, PadAssignment,
+    PadCategory, PadSide, StateConfig, TriggerMode, preferred_pad_for_category,
 };
 use serde::{Deserialize, Serialize};
 
@@ -51,6 +52,14 @@ pub struct ModConfig {
     /// Maximum number of consumables placed on the primary Consumables trackpad when a
     /// `ConsumableOverflow` pad is assigned (`1..=10`); uncapped otherwise. Default: 4.
     pub primary_pad_max_consumables: usize,
+    /// Target hand swapped by Hardswaps trackpads (`RightActive`, `LeftActive`, or `MatchPad`).
+    pub hardswap_hand: HardswapHand,
+    /// Total top recent-acquisition weapons pulled into the Hardswaps pool (`1..=10`). Default: 4.
+    pub hardswap_max_weapons: usize,
+    /// Maximum number of weapons placed on the primary Hardswaps trackpad when a
+    /// `HardswapOverflow` pad is assigned (`1..=10`); uncapped up to `hardswap_max_weapons`
+    /// otherwise. Default: 4.
+    pub primary_pad_max_hardswaps: usize,
     /// How touchpad contact selects and/or activates slots (default: Click to cast/use, hold
     /// click to charge spells; `HoverOnly` switches the active slot for normal buttons).
     pub trigger_mode: TriggerMode,
@@ -68,12 +77,14 @@ pub struct ModConfig {
     pub rotate_spell_zones_half_step: bool,
     /// When true, rotate consumable sectors clockwise by `(360 / N) / 2` degrees. Default: false.
     pub rotate_consumable_zones_half_step: bool,
+    /// When true, rotate hardswap weapon sectors clockwise by `(360 / N) / 2` degrees. Default: false.
+    pub rotate_hardswap_zones_half_step: bool,
     /// Normalized center deadzone radius (`0.0..=0.75`, settings slider `0.0..=0.65`).
     pub center_deadzone: f32,
     /// Angular hysteresis in degrees to prevent boundary flicker near diagonals.
     pub hysteresis_deg: f32,
     /// Optional Click-mode pressure threshold (0.0 = disabled, hardware click bit only).
-    /// Ignored in non-Click trigger modes.
+    /// Ignored in non-Click trigger modes, except by Hardswaps pads in `HoverOnly` (Click fallback).
     pub pressure_click_threshold: f32,
     /// When true, pressing harder past `charge_pressure_threshold` automatically latches a
     /// full-charge cast on chargeable spells.
@@ -113,12 +124,16 @@ impl Default for ModConfig {
             cast_hand: CastHand::Auto,
             primary_pad_max_spells: DEFAULT_PRIMARY_PAD_MAX_SPELLS,
             primary_pad_max_consumables: DEFAULT_PRIMARY_PAD_MAX_CONSUMABLES,
+            hardswap_hand: HardswapHand::RightActive,
+            hardswap_max_weapons: DEFAULT_HARDSWAP_MAX_WEAPONS,
+            primary_pad_max_hardswaps: DEFAULT_HARDSWAP_MAX_WEAPONS,
             trigger_mode: TriggerMode::Click,
             lock_slot1_default_spell: true,
             lock_slot1_default_consumable: true,
             catalyst_heavy_casts_slot2: true,
             rotate_spell_zones_half_step: false,
             rotate_consumable_zones_half_step: false,
+            rotate_hardswap_zones_half_step: false,
             center_deadzone: DEFAULT_CENTER_DEADZONE,
             hysteresis_deg: 6.0,
             pressure_click_threshold: DEFAULT_PRESSURE_CLICK_THRESHOLD,
@@ -195,12 +210,18 @@ impl ModConfig {
             primary_pad_max_consumables: self
                 .primary_pad_max_consumables
                 .clamp(1, MAX_PRIMARY_PAD_CONSUMABLES),
+            hardswap_hand: self.hardswap_hand,
+            hardswap_max_weapons: self.hardswap_max_weapons.clamp(1, MAX_HARDSWAP_WEAPONS),
+            primary_pad_max_hardswaps: self
+                .primary_pad_max_hardswaps
+                .clamp(1, MAX_HARDSWAP_WEAPONS),
             trigger_mode: self.trigger_mode,
             lock_slot1_default_spell: self.lock_slot1_default_spell,
             lock_slot1_default_consumable: self.lock_slot1_default_consumable,
             catalyst_heavy_casts_slot2: self.catalyst_heavy_casts_slot2,
             rotate_spell_zones_half_step: self.rotate_spell_zones_half_step,
             rotate_consumable_zones_half_step: self.rotate_consumable_zones_half_step,
+            rotate_hardswap_zones_half_step: self.rotate_hardswap_zones_half_step,
             center_deadzone: self.center_deadzone,
             hysteresis_deg: self.hysteresis_deg,
             pressure_click_threshold: self.pressure_click_threshold,
@@ -300,13 +321,21 @@ pub struct OverlayConfig {
     /// Defaults to the center of Elden Ring's stock 16:9 bottom-left bottom Quick Item slot.
     pub consumable_anchor_x: f32,
     pub consumable_anchor_y: f32,
+    /// Normalized screen anchor `(x, y)` in `0.0..1.0` for Right-Hand Hardswaps wheels when `always_show == false`.
+    /// Defaults to the center of Elden Ring's stock 16:9 bottom-left Right-Hand Armament slot.
+    pub right_weapon_anchor_x: f32,
+    pub right_weapon_anchor_y: f32,
+    /// Normalized screen anchor `(x, y)` in `0.0..1.0` for Left-Hand Hardswaps wheels when `always_show == false`.
+    /// Defaults to the center of Elden Ring's stock 16:9 bottom-left Left-Hand Armament slot.
+    pub left_weapon_anchor_x: f32,
+    pub left_weapon_anchor_y: f32,
     /// Normalized screen anchor `(x, y)` in `0.0..1.0` for the Right pad when `always_show == true`.
     pub right_anchor_x: f32,
     pub right_anchor_y: f32,
     /// Normalized screen anchor `(x, y)` in `0.0..1.0` for the Left pad when `always_show == true`.
     pub left_anchor_x: f32,
     pub left_anchor_y: f32,
-    /// Show FP cost / item quantity pill on each slice.
+    /// Show FP cost / item quantity / upgrade level pill on each slice.
     pub show_fp_cost: bool,
     /// Show slot numbers and direction labels (`#1`, etc.).
     pub show_slot_badges: bool,
@@ -326,6 +355,10 @@ impl Default for OverlayConfig {
             spell_anchor_y: 0.791,
             consumable_anchor_x: 0.097,
             consumable_anchor_y: 0.900,
+            right_weapon_anchor_x: 0.142,
+            right_weapon_anchor_y: 0.846,
+            left_weapon_anchor_x: 0.052,
+            left_weapon_anchor_y: 0.846,
             right_anchor_x: 0.78,
             right_anchor_y: 0.62,
             left_anchor_x: 0.22,
@@ -676,5 +709,48 @@ mod tests {
             Some(short),
             Some(short)
         ));
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn hardswap_config_defaults_and_toml_round_trip() {
+        let def = ModConfig::default();
+        assert_eq!(def.hardswap_hand, HardswapHand::RightActive);
+        assert_eq!(def.hardswap_max_weapons, DEFAULT_HARDSWAP_MAX_WEAPONS);
+        assert_eq!(def.primary_pad_max_hardswaps, DEFAULT_HARDSWAP_MAX_WEAPONS);
+        assert!(!def.rotate_hardswap_zones_half_step);
+        assert!((def.overlay.right_weapon_anchor_x - 0.142).abs() < 1e-6);
+        assert!((def.overlay.right_weapon_anchor_y - 0.846).abs() < 1e-6);
+        assert!((def.overlay.left_weapon_anchor_x - 0.052).abs() < 1e-6);
+        assert!((def.overlay.left_weapon_anchor_y - 0.846).abs() < 1e-6);
+
+        let custom = ModConfig::from_toml_str(
+            "right_pad_assignment = \"Hardswaps\"\n\
+             left_pad_assignment = \"HardswapOverflow\"\n\
+             hardswap_hand = \"MatchPad\"\n\
+             hardswap_max_weapons = 8\n\
+             primary_pad_max_hardswaps = 5\n\
+             rotate_hardswap_zones_half_step = true\n\
+             [overlay]\n\
+             right_weapon_anchor_x = 0.155\n\
+             right_weapon_anchor_y = 0.850\n\
+             left_weapon_anchor_x = 0.060\n\
+             left_weapon_anchor_y = 0.848\n",
+        )
+        .expect("Hardswaps TOML config should parse cleanly");
+        assert_eq!(custom.right_pad_assignment, PadAssignment::Hardswaps);
+        assert_eq!(custom.left_pad_assignment, PadAssignment::HardswapOverflow);
+        assert_eq!(custom.hardswap_hand, HardswapHand::MatchPad);
+        assert_eq!(custom.hardswap_max_weapons, 8);
+        assert_eq!(custom.primary_pad_max_hardswaps, 5);
+        assert!(custom.rotate_hardswap_zones_half_step);
+        assert!((custom.overlay.right_weapon_anchor_x - 0.155).abs() < 1e-6);
+        assert!((custom.overlay.left_weapon_anchor_x - 0.060).abs() < 1e-6);
+
+        let state_cfg = custom.to_state_config();
+        assert_eq!(state_cfg.hardswap_hand, HardswapHand::MatchPad);
+        assert_eq!(state_cfg.hardswap_max_weapons, 8);
+        assert_eq!(state_cfg.primary_pad_max_hardswaps, 5);
+        assert!(state_cfg.rotate_hardswap_zones_half_step);
     }
 }

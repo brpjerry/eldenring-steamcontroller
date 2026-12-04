@@ -135,6 +135,44 @@ impl TriggerMode {
 pub enum PadCategory {
     Spells,
     Consumables,
+    Hardswaps,
+}
+
+/// Which hand's active armament slot a Hardswaps trackpad swaps into.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum HardswapHand {
+    /// Swap into whichever Right-Hand armament slot (`RH1..RH3`) is currently active. Default.
+    #[default]
+    RightActive,
+    /// Swap into whichever Left-Hand armament slot (`LH1..LH3`) is currently active.
+    LeftActive,
+    /// Right trackpad swaps Active Right Hand; Left trackpad swaps Active Left Hand.
+    MatchPad,
+}
+
+impl HardswapHand {
+    pub const ALL: [HardswapHand; 3] = [
+        HardswapHand::RightActive,
+        HardswapHand::LeftActive,
+        HardswapHand::MatchPad,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            HardswapHand::RightActive => "Active Right Hand",
+            HardswapHand::LeftActive => "Active Left Hand",
+            HardswapHand::MatchPad => "Match Pad (R->RH, L->LH)",
+        }
+    }
+
+    /// Resolves whether a swap triggered on `source_pad` targets Right Hand (`true`) or Left Hand (`false`).
+    pub const fn resolve_is_right_hand(self, source_pad: PadSide) -> bool {
+        match self {
+            HardswapHand::RightActive => true,
+            HardswapHand::LeftActive => false,
+            HardswapHand::MatchPad => matches!(source_pad, PadSide::Right),
+        }
+    }
 }
 
 /// Independent functional role assigned to either the Left or Right Steam Controller trackpad.
@@ -146,20 +184,28 @@ pub enum PadAssignment {
     /// Primary Quick Items (Consumables) wheel (all quick items if no `ConsumableOverflow`
     /// pad is assigned, otherwise up to `primary_pad_max_consumables`).
     Consumables,
+    /// Primary recent-acquisition weapon Hardswaps wheel (all pooled weapons up to
+    /// `hardswap_max_weapons` if no `HardswapOverflow` pad is assigned, otherwise up to
+    /// `primary_pad_max_hardswaps`).
+    Hardswaps,
     /// Overflow Attuned Spells beyond `primary_pad_max_spells`.
     SpellOverflow,
     /// Overflow Quick Items beyond `primary_pad_max_consumables`.
     ConsumableOverflow,
+    /// Overflow Hardswap weapons beyond `primary_pad_max_hardswaps`.
+    HardswapOverflow,
     /// Pad left completely inert by this mod (no hover, actions, haptics, or overlay).
     Disabled,
 }
 
 impl PadAssignment {
-    pub const ALL: [PadAssignment; 5] = [
+    pub const ALL: [PadAssignment; 7] = [
         PadAssignment::Spells,
         PadAssignment::Consumables,
+        PadAssignment::Hardswaps,
         PadAssignment::SpellOverflow,
         PadAssignment::ConsumableOverflow,
+        PadAssignment::HardswapOverflow,
         PadAssignment::Disabled,
     ];
 
@@ -167,8 +213,10 @@ impl PadAssignment {
         match self {
             PadAssignment::Spells => "Spells",
             PadAssignment::Consumables => "Consumables",
+            PadAssignment::Hardswaps => "Hardswaps",
             PadAssignment::SpellOverflow => "Spell Overflow",
             PadAssignment::ConsumableOverflow => "Consumable Overflow",
+            PadAssignment::HardswapOverflow => "Hardswap Overflow",
             PadAssignment::Disabled => "Disabled",
         }
     }
@@ -177,8 +225,10 @@ impl PadAssignment {
         match self {
             PadAssignment::Spells => "SPELLS",
             PadAssignment::Consumables => "ITEMS",
+            PadAssignment::Hardswaps => "SWAP",
             PadAssignment::SpellOverflow => "SPELLS+",
             PadAssignment::ConsumableOverflow => "ITEMS+",
+            PadAssignment::HardswapOverflow => "SWAP+",
             PadAssignment::Disabled => "OFF",
         }
     }
@@ -189,18 +239,26 @@ impl PadAssignment {
             PadAssignment::Consumables | PadAssignment::ConsumableOverflow => {
                 Some(PadCategory::Consumables)
             }
+            PadAssignment::Hardswaps | PadAssignment::HardswapOverflow => {
+                Some(PadCategory::Hardswaps)
+            }
             PadAssignment::Disabled => None,
         }
     }
 
     pub fn is_primary(self) -> bool {
-        matches!(self, PadAssignment::Spells | PadAssignment::Consumables)
+        matches!(
+            self,
+            PadAssignment::Spells | PadAssignment::Consumables | PadAssignment::Hardswaps
+        )
     }
 
     pub fn is_overflow(self) -> bool {
         matches!(
             self,
-            PadAssignment::SpellOverflow | PadAssignment::ConsumableOverflow
+            PadAssignment::SpellOverflow
+                | PadAssignment::ConsumableOverflow
+                | PadAssignment::HardswapOverflow
         )
     }
 
@@ -212,6 +270,7 @@ impl PadAssignment {
         match category {
             PadCategory::Spells => PadAssignment::Spells,
             PadCategory::Consumables => PadAssignment::Consumables,
+            PadCategory::Hardswaps => PadAssignment::Hardswaps,
         }
     }
 
@@ -219,6 +278,7 @@ impl PadAssignment {
         match category {
             PadCategory::Spells => PadAssignment::SpellOverflow,
             PadCategory::Consumables => PadAssignment::ConsumableOverflow,
+            PadCategory::Hardswaps => PadAssignment::HardswapOverflow,
         }
     }
 }
@@ -352,6 +412,30 @@ pub fn pad_consumable_indices(
         MAX_PRIMARY_PAD_CONSUMABLES,
     );
     wheel_items[slice_start..slice_start + slice_len].to_vec()
+}
+
+/// Returns the ordered compacted recent-acquisition weapon indices (`0..pool_len`) assigned to
+/// `pad` for Hardswaps, capping the total pool at `hardswap_max_weapons` (`1..=10`) and
+/// splitting at `primary_pad_max_hardswaps` when `HardswapOverflow` is also assigned.
+pub fn pad_hardswap_indices(
+    pad: PadSide,
+    left_assignment: PadAssignment,
+    right_assignment: PadAssignment,
+    recent_weapon_count: usize,
+    hardswap_max_weapons: usize,
+    primary_pad_max_hardswaps: usize,
+) -> Vec<usize> {
+    let pool_len = recent_weapon_count.min(hardswap_max_weapons.clamp(1, MAX_HARDSWAP_WEAPONS));
+    let (slice_start, slice_len) = pad_category_slot_slice(
+        pad,
+        left_assignment,
+        right_assignment,
+        PadCategory::Hardswaps,
+        pool_len,
+        primary_pad_max_hardswaps,
+        MAX_HARDSWAP_WEAPONS,
+    );
+    (slice_start..slice_start + slice_len).collect()
 }
 
 /// Returns the clockwise angular offset in degrees applied to all sectors when
@@ -1247,7 +1331,7 @@ mod tests {
 
     // Bugs caught: 0, False positives: 1
     #[test]
-    fn pad_category_slot_slice_covers_all_25_role_pairings_and_uncapped_primary() {
+    fn pad_category_slot_slice_covers_all_role_pairings_and_uncapped_primary() {
         // Primary + Overflow splits at primary_max.
         assert_eq!(
             pad_category_slot_slice(
@@ -1420,17 +1504,22 @@ mod tests {
             (12, 2)
         );
 
-        // Exhaustively verify every one of the 25 (left, right) pairings:
+        // Exhaustively verify every one of the 49 (left, right) pairings across all 3 categories:
         // - Primary + Overflow of the same category partitions 0..total with zero gap or overlap.
         // - Primary without matching Overflow gets the full 0..total slice.
         // - Identical roles mirror the exact same slice.
         // - Disabled or mismatched-category pads stay empty.
         for left in PadAssignment::ALL {
             for right in PadAssignment::ALL {
-                for cat in [PadCategory::Spells, PadCategory::Consumables] {
+                for cat in [
+                    PadCategory::Spells,
+                    PadCategory::Consumables,
+                    PadCategory::Hardswaps,
+                ] {
                     let max_cap = match cat {
                         PadCategory::Spells => MAX_PRIMARY_PAD_SPELLS,
                         PadCategory::Consumables => MAX_PRIMARY_PAD_CONSUMABLES,
+                        PadCategory::Hardswaps => MAX_HARDSWAP_WEAPONS,
                     };
                     let total = 7;
                     let cap = 4;
@@ -2475,5 +2564,110 @@ mod tests {
             scale,
         );
         assert!(zero_dz.base_side >= 62.0, "zero-dz 4-zone icon was {}", zero_dz.base_side);
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn hardswap_hand_and_indices_partition_and_respect_max_weapons() {
+        assert!(HardswapHand::RightActive.resolve_is_right_hand(PadSide::Right));
+        assert!(HardswapHand::RightActive.resolve_is_right_hand(PadSide::Left));
+        assert!(!HardswapHand::LeftActive.resolve_is_right_hand(PadSide::Right));
+        assert!(!HardswapHand::LeftActive.resolve_is_right_hand(PadSide::Left));
+        assert!(HardswapHand::MatchPad.resolve_is_right_hand(PadSide::Right));
+        assert!(!HardswapHand::MatchPad.resolve_is_right_hand(PadSide::Left));
+
+        // Single Hardswaps pad without HardswapOverflow gets all weapons up to hardswap_max_weapons.
+        assert_eq!(
+            pad_hardswap_indices(
+                PadSide::Left,
+                PadAssignment::Hardswaps,
+                PadAssignment::Spells,
+                10,
+                6,
+                4,
+            ),
+            vec![0, 1, 2, 3, 4, 5]
+        );
+        // Spells pad receives no hardswap weapons.
+        assert!(
+            pad_hardswap_indices(
+                PadSide::Right,
+                PadAssignment::Hardswaps,
+                PadAssignment::Spells,
+                10,
+                6,
+                4,
+            )
+            .is_empty()
+        );
+        // Primary Hardswaps + HardswapOverflow splits pool (capped at hardswap_max_weapons) cleanly.
+        assert_eq!(
+            pad_hardswap_indices(
+                PadSide::Right,
+                PadAssignment::HardswapOverflow,
+                PadAssignment::Hardswaps,
+                10,
+                7,
+                4,
+            ),
+            vec![0, 1, 2, 3]
+        );
+        assert_eq!(
+            pad_hardswap_indices(
+                PadSide::Left,
+                PadAssignment::HardswapOverflow,
+                PadAssignment::Hardswaps,
+                10,
+                7,
+                4,
+            ),
+            vec![4, 5, 6]
+        );
+        // hardswap_max_weapons clamps cleanly to 1..=10.
+        assert_eq!(
+            pad_hardswap_indices(
+                PadSide::Right,
+                PadAssignment::Disabled,
+                PadAssignment::Hardswaps,
+                10,
+                0,
+                4,
+            ),
+            vec![0]
+        );
+        assert_eq!(
+            pad_hardswap_indices(
+                PadSide::Right,
+                PadAssignment::Disabled,
+                PadAssignment::Hardswaps,
+                10,
+                99,
+                4,
+            ),
+            (0..10).collect::<Vec<_>>()
+        );
+        // Default 4/4 split gives empty overflow, and fewer owned weapons than max_weapons shrinks pool.
+        assert!(
+            pad_hardswap_indices(
+                PadSide::Left,
+                PadAssignment::HardswapOverflow,
+                PadAssignment::Hardswaps,
+                10,
+                4,
+                4,
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            pad_hardswap_indices(
+                PadSide::Right,
+                PadAssignment::Disabled,
+                PadAssignment::Hardswaps,
+                2,
+                6,
+                4,
+            ),
+            vec![0, 1]
+        );
     }
 }

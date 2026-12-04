@@ -9,12 +9,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use er_sc_core::{
-    CastHand, HapticEvent, MAX_FULL_CHARGE_HOLD_MS, MAX_PRESSURE, MAX_PRIMARY_PAD_CONSUMABLES,
-    MAX_PRIMARY_PAD_SPELLS, MIN_FULL_CHARGE_HOLD_MS, PadAssignment, PadCategory,
-    PadOverlayActivity, PadSample, PadSide, PadZoneSpec, TriggerMode, ZoneGeometry,
-    clamp_to_rounded_square, clamp_wheel_center_to_viewport, compute_banner_placement,
-    compute_icon_layout, dynamic_zones,
-    ease_out_fade_alpha, pad_consumable_indices, pad_spell_indices, preferred_pad_for_category,
+    CastHand, HapticEvent, HardswapHand, MAX_FULL_CHARGE_HOLD_MS, MAX_HARDSWAP_WEAPONS,
+    MAX_PRESSURE, MAX_PRIMARY_PAD_CONSUMABLES, MAX_PRIMARY_PAD_SPELLS, MIN_FULL_CHARGE_HOLD_MS,
+    PadAssignment, PadCategory, PadOverlayActivity, PadSample, PadSide, PadZoneSpec, TriggerMode,
+    ZoneGeometry, clamp_to_rounded_square, clamp_wheel_center_to_viewport,
+    compute_banner_placement, compute_icon_layout, dynamic_zones, ease_out_fade_alpha,
+    pad_consumable_indices, pad_hardswap_indices, pad_spell_indices, preferred_pad_for_category,
     resolve_cast_button, resolve_heavy_slot2_cast_button, rounded_square_boundary_point,
     rounded_square_sector_samples, select_shared_overlay_pad,
 };
@@ -35,6 +35,7 @@ use crate::icons::IconTextureManager;
 use crate::items::EquippedConsumableInfo;
 use crate::spells::{AttunedSpellInfo, SpellSchool};
 use crate::state::{HudSnapshot, SharedState};
+use crate::weapons::HardswapWeaponInfo;
 
 const NO_MOUSEMOVE_SENTINEL: u64 = u64::MAX;
 
@@ -48,6 +49,8 @@ const COL_SORCERY_RIM: [f32; 3] = [0.45, 0.74, 0.94];
 const COL_INCANT_RIM: [f32; 3] = [0.90, 0.75, 0.40];
 const COL_CONSUMABLE_RIM: [f32; 3] = [0.58, 0.74, 0.52];
 const COL_CONSUMABLE_BRONZE: [f32; 3] = [0.84, 0.74, 0.56];
+const COL_WEAPON_RIM: [f32; 3] = [0.68, 0.75, 0.84];
+const COL_WEAPON_SILVER: [f32; 3] = [0.88, 0.84, 0.72];
 const COL_LOW_FP: [f32; 3] = [0.88, 0.38, 0.34];
 
 pub struct SpellWheelOverlay {
@@ -65,6 +68,9 @@ pub struct SpellWheelOverlay {
     left_touch_seq: u64,
     right_touch_seq: u64,
     preview_category: Option<PadCategory>,
+    /// Optional hand override while previewing Hardswaps anchor sliders (`Some(true)` = RH,
+    /// `Some(false)` = LH) so dragging either weapon anchor previews that exact hand's slot.
+    preview_hardswap_right: Option<bool>,
     /// Tracks whether `WM_MOUSEMOVE` has delivered moving client coordinates while settings are
     /// open so we can suppress duplicate relative `WM_INPUT` mouse deltas from `hudhook`.
     first_mousemove_packed: AtomicU64,
@@ -89,6 +95,7 @@ impl SpellWheelOverlay {
             left_touch_seq: 0,
             right_touch_seq: 0,
             preview_category: None,
+            preview_hardswap_right: None,
             first_mousemove_packed: AtomicU64::new(NO_MOUSEMOVE_SENTINEL),
             os_cursor_unlocked: AtomicBool::new(false),
             pending_save_since: None,
@@ -233,6 +240,14 @@ impl ImguiRenderLoop for SpellWheelOverlay {
         if cur_h > 100.0 && self.font_init_height > 100.0 {
             ctx.io_mut().font_global_scale = (cur_h / self.font_init_height).clamp(0.5, 2.0);
         }
+        let hardswap_icon_cap = self
+            .shared
+            .config
+            .lock()
+            .ok()
+            .filter(|c| c.has_category(PadCategory::Hardswaps))
+            .map(|c| c.hardswap_max_weapons.clamp(1, MAX_HARDSWAP_WEAPONS))
+            .unwrap_or(0);
         let icon_ids: Vec<u16> = self
             .shared
             .hud
@@ -242,6 +257,12 @@ impl ImguiRenderLoop for SpellWheelOverlay {
                     .iter()
                     .filter_map(|s| s.icon_id)
                     .chain(hud.equipped_consumables.iter().filter_map(|i| i.icon_id))
+                    .chain(
+                        hud.recent_weapons
+                            .iter()
+                            .take(hardswap_icon_cap)
+                            .filter_map(|w| w.icon_id),
+                    )
                     .collect()
             })
             .unwrap_or_default();
@@ -401,6 +422,7 @@ impl SpellWheelOverlay {
         let acting_on = |side: PadSide| match cfg.pad_assignment(side).category() {
             Some(PadCategory::Spells) => snap.active_cast.is_some_and(|(p, _)| p == side),
             Some(PadCategory::Consumables) => snap.active_item.is_some_and(|(p, _)| p == side),
+            Some(PadCategory::Hardswaps) => snap.active_hardswap.is_some_and(|(p, _)| p == side),
             None => false,
         };
         let right_acting = acting_on(PadSide::Right);
@@ -443,6 +465,19 @@ impl SpellWheelOverlay {
         let preview_pad = self
             .preview_category
             .and_then(|cat| {
+                if cat == PadCategory::Hardswaps
+                    && cfg.hardswap_hand == HardswapHand::MatchPad
+                    && let Some(want_right) = self.preview_hardswap_right
+                {
+                    let target_side = if want_right {
+                        PadSide::Right
+                    } else {
+                        PadSide::Left
+                    };
+                    if cfg.pad_assignment(target_side).category() == Some(PadCategory::Hardswaps) {
+                        return Some(target_side);
+                    }
+                }
                 preferred_pad_for_category(cfg.left_pad_assignment, cfg.right_pad_assignment, cat)
             })
             .or_else(|| cfg.primary_spell_pad())
@@ -484,6 +519,19 @@ impl SpellWheelOverlay {
                     cfg.overlay.consumable_anchor_x,
                     cfg.overlay.consumable_anchor_y,
                 ),
+                PadCategory::Hardswaps => {
+                    if cfg.hardswap_hand.resolve_is_right_hand(side) {
+                        (
+                            cfg.overlay.right_weapon_anchor_x,
+                            cfg.overlay.right_weapon_anchor_y,
+                        )
+                    } else {
+                        (
+                            cfg.overlay.left_weapon_anchor_x,
+                            cfg.overlay.left_weapon_anchor_y,
+                        )
+                    }
+                }
             };
             let center = [disp_w * anchor_x, disp_h * anchor_y];
             draw_pad_overlay(
@@ -583,6 +631,10 @@ impl SpellWheelOverlay {
                 let has_consumable_primary = cfg.left_pad_assignment == PadAssignment::Consumables
                     || cfg.right_pad_assignment == PadAssignment::Consumables;
                 let has_consumable_overflow = cfg.has_overflow_for(PadCategory::Consumables);
+                let has_hardswaps = cfg.has_category(PadCategory::Hardswaps);
+                let has_hardswap_primary = cfg.left_pad_assignment == PadAssignment::Hardswaps
+                    || cfg.right_pad_assignment == PadAssignment::Hardswaps;
+                let has_hardswap_overflow = cfg.has_overflow_for(PadCategory::Hardswaps);
                 let any_pad_enabled = !cfg.left_pad_assignment.is_disabled()
                     || !cfg.right_pad_assignment.is_disabled();
 
@@ -602,6 +654,13 @@ impl SpellWheelOverlay {
                             ui.push_style_color(StyleColor::Text, [0.95, 0.78, 0.35, 0.95]);
                         ui.text_wrapped(
                             "Note: Consumable Overflow has no primary Consumables pad; showing slots after Primary Pad Max Consumables.",
+                        );
+                    }
+                    if has_hardswap_overflow && !has_hardswap_primary {
+                        let _col =
+                            ui.push_style_color(StyleColor::Text, [0.95, 0.78, 0.35, 0.95]);
+                        ui.text_wrapped(
+                            "Note: Hardswap Overflow has no primary Hardswaps pad; showing weapons after Primary Pad Max Hardswaps.",
                         );
                     }
                 }
@@ -735,10 +794,95 @@ impl SpellWheelOverlay {
                     }
                 }
 
-                if any_pad_enabled && cfg.trigger_mode.casts_from_touchpad() {
+                if has_hardswaps {
+                    ui.separator();
+                    ui.text("Hardswaps (Recent Weapons)");
+                    if !snap.diag.hardswap_ready {
+                        let _col = ui.push_style_color(StyleColor::Text, [0.95, 0.45, 0.40, 1.0]);
+                        ui.text_wrapped(format!(
+                            "Hardswaps unavailable: {}",
+                            snap.diag.hardswap_status
+                        ));
+                    }
+                    if cfg.trigger_mode == TriggerMode::HoverOnly {
+                        let _col = ui.push_style_color(StyleColor::Text, [0.95, 0.80, 0.35, 0.95]);
+                        ui.text_wrapped(
+                            "Hover Only mode: Hardswaps still execute on Click (soft-press or trackpad click).",
+                        );
+                    }
+                    if let Some(_combo) =
+                        ui.begin_combo("Target Hand", cfg.hardswap_hand.label())
+                    {
+                        for hand in HardswapHand::ALL {
+                            let selected = cfg.hardswap_hand == hand;
+                            if ui.selectable_config(hand.label()).selected(selected).build() {
+                                cfg.hardswap_hand = hand;
+                                self.preview_category = Some(PadCategory::Hardswaps);
+                                self.preview_hardswap_right = None;
+                                *dirty = true;
+                            }
+                        }
+                    }
+                    let mut max_weapons =
+                        cfg.hardswap_max_weapons.clamp(1, MAX_HARDSWAP_WEAPONS) as i32;
+                    if ui
+                        .slider_config(
+                            "Max Hardswap Weapons",
+                            1,
+                            MAX_HARDSWAP_WEAPONS as i32,
+                        )
+                        .display_format("%d")
+                        .build(&mut max_weapons)
+                    {
+                        cfg.hardswap_max_weapons =
+                            max_weapons.clamp(1, MAX_HARDSWAP_WEAPONS as i32) as usize;
+                        self.preview_category = Some(PadCategory::Hardswaps);
+                        *dirty = true;
+                    }
+                    if has_hardswap_overflow {
+                        let mut max_primary = cfg
+                            .primary_pad_max_hardswaps
+                            .clamp(1, MAX_HARDSWAP_WEAPONS)
+                            as i32;
+                        if ui
+                            .slider_config(
+                                "Primary Pad Max Hardswaps",
+                                1,
+                                MAX_HARDSWAP_WEAPONS as i32,
+                            )
+                            .display_format("%d")
+                            .build(&mut max_primary)
+                        {
+                            cfg.primary_pad_max_hardswaps =
+                                max_primary.clamp(1, MAX_HARDSWAP_WEAPONS as i32) as usize;
+                            self.preview_category = Some(PadCategory::Hardswaps);
+                            *dirty = true;
+                        }
+                        if max_weapons <= max_primary {
+                            let _col =
+                                ui.push_style_color(StyleColor::Text, [0.95, 0.78, 0.35, 0.95]);
+                            ui.text_wrapped(
+                                "Note: Hardswap Overflow stays empty until Max Hardswap Weapons exceeds Primary Pad Max Hardswaps.",
+                            );
+                        }
+                    }
+                    if ui.checkbox(
+                        "Rotate Hardswap Zones Half-Step (4 -> Corners)",
+                        &mut cfg.rotate_hardswap_zones_half_step,
+                    ) {
+                        self.preview_category = Some(PadCategory::Hardswaps);
+                        *dirty = true;
+                    }
+                }
+
+                let show_soft_press = cfg.trigger_mode == TriggerMode::Click
+                    || (has_hardswaps && cfg.trigger_mode == TriggerMode::HoverOnly);
+                let show_charge_tuning =
+                    has_spells && cfg.trigger_mode.casts_from_touchpad();
+                if any_pad_enabled && (show_soft_press || show_charge_tuning) {
                     ui.separator();
                     ui.text("Force & Charge Tuning");
-                    if cfg.trigger_mode == TriggerMode::Click
+                    if show_soft_press
                         && ui
                             .slider_config("Soft-Press Threshold", 0.0, 1.50)
                             .display_format("%.2f (0=click bit)")
@@ -746,7 +890,7 @@ impl SpellWheelOverlay {
                     {
                         *dirty = true;
                     }
-                    if has_spells {
+                    if show_charge_tuning {
                         if ui.checkbox(
                             "Press Harder to Charge Cast (Spells)",
                             &mut cfg.hard_press_charge_enabled,
@@ -857,7 +1001,7 @@ impl SpellWheelOverlay {
                 if ui.checkbox("Always Show", &mut cfg.overlay.always_show) {
                     *dirty = true;
                 }
-                if ui.checkbox("Show Cost / Quantity", &mut cfg.overlay.show_fp_cost) {
+                if ui.checkbox("Show Cost / Qty / +Lvl", &mut cfg.overlay.show_fp_cost) {
                     *dirty = true;
                 }
                 ui.same_line();
@@ -926,15 +1070,28 @@ impl SpellWheelOverlay {
                         }
                     }
                 } else {
-                    if has_spells && has_consumables {
+                    let active_categories =
+                        (has_spells as u8) + (has_consumables as u8) + (has_hardswaps as u8);
+                    if active_categories >= 2 {
                         ui.text("Preview Wheel:");
-                        ui.same_line();
-                        if ui.small_button("Spells##preview_spells") {
-                            self.preview_category = Some(PadCategory::Spells);
+                        if has_spells {
+                            ui.same_line();
+                            if ui.small_button("Spells##preview_spells") {
+                                self.preview_category = Some(PadCategory::Spells);
+                            }
                         }
-                        ui.same_line();
-                        if ui.small_button("Consumables##preview_consumables") {
-                            self.preview_category = Some(PadCategory::Consumables);
+                        if has_consumables {
+                            ui.same_line();
+                            if ui.small_button("Consumables##preview_consumables") {
+                                self.preview_category = Some(PadCategory::Consumables);
+                            }
+                        }
+                        if has_hardswaps {
+                            ui.same_line();
+                            if ui.small_button("Hardswaps##preview_hardswaps") {
+                                self.preview_category = Some(PadCategory::Hardswaps);
+                                self.preview_hardswap_right = None;
+                            }
                         }
                     }
                     if has_spells {
@@ -971,6 +1128,56 @@ impl SpellWheelOverlay {
                         {
                             self.preview_category = Some(PadCategory::Consumables);
                             *dirty = true;
+                        }
+                    }
+                    if has_hardswaps {
+                        let targets_rh = [PadSide::Left, PadSide::Right].into_iter().any(|s| {
+                            cfg.pad_assignment(s).category() == Some(PadCategory::Hardswaps)
+                                && cfg.hardswap_hand.resolve_is_right_hand(s)
+                        });
+                        let targets_lh = [PadSide::Left, PadSide::Right].into_iter().any(|s| {
+                            cfg.pad_assignment(s).category() == Some(PadCategory::Hardswaps)
+                                && !cfg.hardswap_hand.resolve_is_right_hand(s)
+                        });
+                        if targets_rh {
+                            if ui
+                                .slider_config("Right Weapon Anchor X", 0.020, 0.980)
+                                .display_format("%.3f")
+                                .build(&mut cfg.overlay.right_weapon_anchor_x)
+                            {
+                                self.preview_category = Some(PadCategory::Hardswaps);
+                                self.preview_hardswap_right = Some(true);
+                                *dirty = true;
+                            }
+                            if ui
+                                .slider_config("Right Weapon Anchor Y", 0.020, 0.980)
+                                .display_format("%.3f")
+                                .build(&mut cfg.overlay.right_weapon_anchor_y)
+                            {
+                                self.preview_category = Some(PadCategory::Hardswaps);
+                                self.preview_hardswap_right = Some(true);
+                                *dirty = true;
+                            }
+                        }
+                        if targets_lh {
+                            if ui
+                                .slider_config("Left Weapon Anchor X", 0.020, 0.980)
+                                .display_format("%.3f")
+                                .build(&mut cfg.overlay.left_weapon_anchor_x)
+                            {
+                                self.preview_category = Some(PadCategory::Hardswaps);
+                                self.preview_hardswap_right = Some(false);
+                                *dirty = true;
+                            }
+                            if ui
+                                .slider_config("Left Weapon Anchor Y", 0.020, 0.980)
+                                .display_format("%.3f")
+                                .build(&mut cfg.overlay.left_weapon_anchor_y)
+                            {
+                                self.preview_category = Some(PadCategory::Hardswaps);
+                                self.preview_hardswap_right = Some(false);
+                                *dirty = true;
+                            }
                         }
                     }
                 }
@@ -1240,6 +1447,14 @@ fn pad_slot_indices(
             cfg.primary_pad_max_consumables,
             cfg.lock_slot1_default_consumable,
         ),
+        PadCategory::Hardswaps => pad_hardswap_indices(
+            side,
+            cfg.left_pad_assignment,
+            cfg.right_pad_assignment,
+            snap.recent_weapons.len(),
+            cfg.hardswap_max_weapons,
+            cfg.primary_pad_max_hardswaps,
+        ),
     }
 }
 
@@ -1247,6 +1462,11 @@ fn pad_slot_indices(
 enum WheelSlot<'a> {
     Spell(&'a AttunedSpellInfo),
     Consumable(&'a EquippedConsumableInfo),
+    Weapon {
+        info: &'a HardswapWeaponInfo,
+        target_is_right: bool,
+        available: bool,
+    },
 }
 
 impl<'a> WheelSlot<'a> {
@@ -1254,6 +1474,7 @@ impl<'a> WheelSlot<'a> {
         match self {
             Self::Spell(s) => s.icon_id,
             Self::Consumable(c) => c.icon_id,
+            Self::Weapon { info, .. } => info.icon_id,
         }
     }
 
@@ -1261,6 +1482,7 @@ impl<'a> WheelSlot<'a> {
         match self {
             Self::Spell(s) => s.has_enough_fp,
             Self::Consumable(c) => c.can_use,
+            Self::Weapon { available, .. } => available,
         }
     }
 
@@ -1268,6 +1490,7 @@ impl<'a> WheelSlot<'a> {
         match self {
             Self::Spell(s) => &s.name,
             Self::Consumable(c) => &c.name,
+            Self::Weapon { info, .. } => &info.name,
         }
     }
 }
@@ -1333,6 +1556,7 @@ fn draw_pad_overlay(
     let rotate_half_step = match category {
         PadCategory::Spells => cfg.rotate_spell_zones_half_step,
         PadCategory::Consumables => cfg.rotate_consumable_zones_half_step,
+        PadCategory::Hardswaps => cfg.rotate_hardswap_zones_half_step,
     };
     let zones = dynamic_zones(slot_indices.len(), rotate_half_step);
 
@@ -1522,6 +1746,9 @@ fn draw_trackpad_overlay(
         anchor: [f32; 2],
     }
 
+    let hardswap_target_is_right = cfg.hardswap_hand.resolve_is_right_hand(side);
+    let hardswap_available = snap.diag.hardswap_ready && snap.hardswap_lockout.is_none();
+
     let prepared: Vec<PreparedZone<'_>> = zones
         .iter()
         .copied()
@@ -1535,6 +1762,13 @@ fn draw_trackpad_overlay(
                 PadCategory::Consumables => slot_idx
                     .and_then(|idx| snap.equipped_consumables.get(idx))
                     .map(WheelSlot::Consumable),
+                PadCategory::Hardswaps => slot_idx
+                    .and_then(|idx| snap.recent_weapons.get(idx))
+                    .map(|info| WheelSlot::Weapon {
+                        info,
+                        target_is_right: hardswap_target_is_right,
+                        available: hardswap_available,
+                    }),
             };
             let is_hovered = hovered_zone == Some(spec.zone_index);
             let is_acting = match category {
@@ -1544,11 +1778,25 @@ fn draw_trackpad_overlay(
                 PadCategory::Consumables => snap
                     .active_item
                     .is_some_and(|(p, ci)| p == side && slot_idx == Some(ci)),
+                PadCategory::Hardswaps => snap
+                    .active_hardswap
+                    .is_some_and(|(p, wi)| p == side && slot_idx == Some(wi)),
             };
             let is_selected_in_game = match slot {
                 Some(WheelSlot::Spell(s)) => s.raw_slot_index as i32 == snap.active_raw_slot,
                 Some(WheelSlot::Consumable(c)) => {
                     c.raw_slot_index as i32 == snap.active_quick_raw_slot
+                }
+                Some(WheelSlot::Weapon {
+                    info,
+                    target_is_right,
+                    ..
+                }) => {
+                    if target_is_right {
+                        info.equipped_right_active
+                    } else {
+                        info.equipped_left_active
+                    }
                 }
                 None => false,
             };
@@ -1706,6 +1954,7 @@ fn draw_trackpad_overlay(
     let pad_acting = match category {
         PadCategory::Spells => snap.active_cast.is_some_and(|(p, _)| p == side),
         PadCategory::Consumables => snap.active_item.is_some_and(|(p, _)| p == side),
+        PadCategory::Hardswaps => snap.active_hardswap.is_some_and(|(p, _)| p == side),
     };
     let pad_charge_locked =
         category == PadCategory::Spells && pad_acting && snap.active_cast_charge_locked;
@@ -1829,6 +2078,15 @@ fn draw_trackpad_overlay(
             PadSide::Right => snap.right_hovered_consumable,
         }
         .and_then(|i| snap.equipped_consumables.get(i))
+    } else {
+        None
+    };
+    let hovered_weapon_info = if category == PadCategory::Hardswaps {
+        match side {
+            PadSide::Left => snap.left_hovered_hardswap,
+            PadSide::Right => snap.right_hovered_hardswap,
+        }
+        .and_then(|i| snap.recent_weapons.get(i))
     } else {
         None
     };
@@ -1970,6 +2228,40 @@ fn draw_trackpad_overlay(
             });
             let unusable = banner_item.is_some_and(|it| !it.can_use);
             (title, sub, unusable, hovered_item_info.is_some())
+        }
+        PadCategory::Hardswaps => {
+            let banner_wep = hovered_weapon_info.or_else(|| {
+                prepared
+                    .iter()
+                    .find(|z| z.is_selected_in_game)
+                    .and_then(|z| match z.slot {
+                        Some(WheelSlot::Weapon { info, .. }) => Some(info),
+                        _ => None,
+                    })
+            });
+            let already_in_target = banner_wep.is_some_and(|w| {
+                if hardswap_target_is_right {
+                    w.equipped_right_active
+                } else {
+                    w.equipped_left_active
+                }
+            });
+            let hand_str = if hardswap_target_is_right { "RH" } else { "LH" };
+            let action_hint = if !snap.diag.hardswap_ready {
+                "UNAVAILABLE".to_string()
+            } else if snap.hardswap_lockout.is_some() {
+                "LOCKED".to_string()
+            } else if already_in_target {
+                format!("EQUIPPED {hand_str}")
+            } else if cfg.trigger_mode == TriggerMode::HoverOnly {
+                format!("SWAP {hand_str} (CLICK)")
+            } else {
+                format!("SWAP {hand_str}")
+            };
+            let sub = format!("{role_badge}  |  {action_hint}");
+            let title = banner_wep.map(|w| w.name.clone());
+            let unusable = !hardswap_available;
+            (title, sub, unusable, hovered_weapon_info.is_some())
         }
     };
 
@@ -2358,6 +2650,34 @@ fn draw_slot_sub_caption(
                 }
             }
         }
+        WheelSlot::Weapon {
+            info,
+            target_is_right,
+            ..
+        } => {
+            if cfg.overlay.show_slot_badges {
+                sub.push_str(&format!("#{}", info.compact_index + 1));
+            }
+            if cfg.overlay.show_fp_cost && info.upgrade_level > 0 {
+                if !sub.is_empty() {
+                    sub.push(' ');
+                }
+                sub.push_str(&format!("+{}", info.upgrade_level));
+            }
+            let opposite_tag = if target_is_right && info.equipped_left_active {
+                Some("LH")
+            } else if !target_is_right && info.equipped_right_active {
+                Some("RH")
+            } else {
+                None
+            };
+            if let Some(tag) = opposite_tag {
+                if !sub.is_empty() {
+                    sub.push(' ');
+                }
+                sub.push_str(tag);
+            }
+        }
     }
     if sub.is_empty() {
         return;
@@ -2401,6 +2721,13 @@ fn draw_slot_sub_caption(
                 rgb_a(COL_CONSUMABLE_BRONZE, 0.92 * alpha)
             }
         }
+        WheelSlot::Weapon { available, .. } => {
+            if !available {
+                rgb_a(COL_LOW_FP, 0.94 * alpha)
+            } else {
+                rgb_a(COL_WEAPON_SILVER, 0.92 * alpha)
+            }
+        }
     };
     draw_centered_text(draw, ui, center, &sub, sub_col, alpha);
 }
@@ -2440,6 +2767,7 @@ fn slice_fill_color(
         return match slot {
             WheelSlot::Spell(_) => rgba(0.30, 0.24, 0.12, 0.74 * alpha),
             WheelSlot::Consumable(_) => rgba(0.24, 0.25, 0.16, 0.74 * alpha),
+            WheelSlot::Weapon { .. } => rgba(0.24, 0.27, 0.31, 0.76 * alpha),
         };
     }
 
@@ -2450,6 +2778,7 @@ fn slice_fill_color(
             SpellSchool::Other => rgba(0.088, 0.082, 0.074, 0.50 * alpha),
         },
         WheelSlot::Consumable(_) => rgba(0.082, 0.104, 0.084, 0.54 * alpha),
+        WheelSlot::Weapon { .. } => rgba(0.088, 0.098, 0.114, 0.54 * alpha),
     }
 }
 
@@ -2465,6 +2794,7 @@ fn slot_rim_color(slot: Option<WheelSlot<'_>>, alpha: f32) -> Option<ImColor32> 
             SpellSchool::Other => None,
         },
         WheelSlot::Consumable(_) => Some(rgb_a(COL_CONSUMABLE_RIM, alpha)),
+        WheelSlot::Weapon { .. } => Some(rgb_a(COL_WEAPON_RIM, alpha)),
     }
 }
 

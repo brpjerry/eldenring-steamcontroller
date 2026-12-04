@@ -11,16 +11,16 @@ pub use catalyst::{
 pub use layout::{
     BannerPlacement, CastHand, DEFAULT_CENTER_DEADZONE, DEFAULT_HARDSWAP_MAX_WEAPONS,
     DEFAULT_PRIMARY_PAD_MAX_CONSUMABLES, DEFAULT_PRIMARY_PAD_MAX_SPELLS,
-    DEFAULT_TRACKPAD_CORNER_RATIO, MAX_HARDSWAP_WEAPONS, MAX_ICON_HOVER_BOOST,
+    DEFAULT_TRACKPAD_CORNER_RATIO, HardswapHand, MAX_HARDSWAP_WEAPONS, MAX_ICON_HOVER_BOOST,
     MAX_PRIMARY_PAD_CONSUMABLES, MAX_PRIMARY_PAD_SPELLS, PadAssignment, PadCategory, PadIconLayout,
     PadOverlayActivity, PadSide, PadZoneSpec, QuickItemSlotRef, SpellSlotRef, TriggerMode,
     WeaponInventoryCandidate, ZoneGeometry, clamp_to_rounded_square,
     clamp_wheel_center_to_viewport, compact_attuned_spells, compact_equipped_items,
     compute_banner_placement, compute_icon_layout, dynamic_zones, ease_out_fade_alpha,
-    pad_category_slot_slice, pad_consumable_indices, pad_spell_indices, preferred_pad_for_category,
-    ray_rounded_square_distance, resolve_zone, rounded_square_boundary_point,
-    rounded_square_sector_samples, select_recent_weapons, select_shared_overlay_pad,
-    zone_rotation_offset_deg,
+    pad_category_slot_slice, pad_consumable_indices, pad_hardswap_indices, pad_spell_indices,
+    preferred_pad_for_category, ray_rounded_square_distance, resolve_zone,
+    rounded_square_boundary_point, rounded_square_sector_samples, select_recent_weapons,
+    select_shared_overlay_pad, zone_rotation_offset_deg,
 };
 pub use state::{
     CastAction, CastIntent, CastStateMachine, DEFAULT_CHARGE_PRESSURE_THRESHOLD,
