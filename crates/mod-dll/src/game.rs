@@ -18,7 +18,7 @@ use eldenring::fd4::{FD4PadManager, FD4TaskData, InputType};
 use er_sc_core::{
     CastAction, CastButton, CastStateMachine, CatalystCapabilities, FrameHapticInput,
     HeavySlot2Controller, HeavySlot2Input, PadActionTarget, PadCategory,
-    PadSide, Slot1LockController, Slot1LockInput, SprintDodgeAction, SprintDodgeController,
+    PadSide, PerPad, Slot1LockController, Slot1LockInput, SprintDodgeAction, SprintDodgeController,
     SprintDodgeInput, SprintState, TouchpadState, WeaponInventoryCandidate, WeaponStance, active_cast_buttons,
     resolve_cast_button, resolve_heavy_slot2_cast_button, select_frame_haptic, select_recent_weapons,
 };
@@ -32,7 +32,7 @@ use crate::hardswap::runtime::{
 };
 use crate::items::{EquippedConsumableInfo, classify_goods_state, has_enough_fp, lookup_item_name};
 use crate::spells::{AttunedSpellInfo, SpellSchool, lookup_spell_name};
-use crate::state::{DiagnosticsInfo, SharedState};
+use crate::state::{DiagnosticsInfo, PadHud, SharedState};
 use crate::weapons::{
     HardswapWeaponInfo, UNARMED_WEAPON_PARAM_ID, lookup_weapon_name, unupgraded_id, weapon_row,
     weapon_upgrade_level,
@@ -51,10 +51,8 @@ struct GameTickState {
     /// `LiveHidState::owner_generation` as of the previous frame (`LiveHidState::frame_input`).
     hid_generation: u64,
     last_frame_at: Option<Instant>,
-    last_left_touch: Option<Instant>,
-    last_right_touch: Option<Instant>,
-    left_peak_pressure: f32,
-    right_peak_pressure: f32,
+    last_touch: PerPad<Option<Instant>>,
+    peak_pressure: PerPad<f32>,
     manual_pulse_remaining: u8,
     manual_pulse_target: Option<PadActionTarget>,
     manual_pulse_first: bool,
@@ -77,10 +75,8 @@ impl Default for GameTickState {
             sprint_dodge: SprintDodgeController::new(),
             hid_generation: 0,
             last_frame_at: None,
-            last_left_touch: None,
-            last_right_touch: None,
-            left_peak_pressure: 0.0,
-            right_peak_pressure: 0.0,
+            last_touch: PerPad::default(),
+            peak_pressure: PerPad::default(),
             manual_pulse_remaining: 0,
             manual_pulse_target: None,
             manual_pulse_first: false,
@@ -192,18 +188,14 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
     local.last_frame_at = Some(now);
 
     if shared.reset_peak_pressure.swap(false, Ordering::AcqRel) {
-        local.left_peak_pressure = 0.0;
-        local.right_peak_pressure = 0.0;
+        local.peak_pressure = PerPad::default();
     }
 
-    if input.connected {
-        if input.left.touched {
-            local.last_left_touch = Some(now);
-            local.left_peak_pressure = local.left_peak_pressure.max(input.left.pressure);
-        }
-        if input.right.touched {
-            local.last_right_touch = Some(now);
-            local.right_peak_pressure = local.right_peak_pressure.max(input.right.pressure);
+    for side in PadSide::BOTH {
+        let sample = input.pads[side];
+        if input.connected && sample.touched {
+            local.last_touch[side] = Some(now);
+            local.peak_pressure[side] = local.peak_pressure[side].max(sample.pressure);
         }
     }
 
@@ -244,8 +236,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         shared
             .sprint_suppress_sp_move
             .store(false, Ordering::Release);
-        local.last_left_touch = None;
-        local.last_right_touch = None;
+        local.last_touch = PerPad::default();
         local.manual_pulse_remaining = 0;
         local.manual_pulse_target = None;
         local.manual_pulse_first = false;
@@ -263,10 +254,10 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
             *hud = Default::default();
             hud.hid_attached = hid_attached;
             hud.controller_connected = input.connected;
-            hud.left_sample = input.left;
-            hud.right_sample = input.right;
-            hud.left_peak_pressure = local.left_peak_pressure;
-            hud.right_peak_pressure = local.right_peak_pressure;
+            for side in PadSide::BOTH {
+                hud.pads[side].state.sample = input.pads[side];
+                hud.pads[side].peak_pressure = local.peak_pressure[side];
+            }
             hud.diag.hid_backend = hid_backend;
             hud.diag.hid_open_devices = hid_open_devices;
             hud.diag.hid_reports_rx = hid_reports_rx;
@@ -617,9 +608,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         }
     };
 
-    let mut active_cast_for_hud = None;
-    let mut active_item_for_hud = None;
-    let mut active_hardswap_for_hud = None;
+    let mut active_for_hud = None;
     let mut active_cast_charge_locked = false;
     let mut cast_injected = false;
     let mut item_injected = false;
@@ -647,7 +636,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
                                 cast_injected = true;
                                 player_data.equipment.equip_magic_data.selected_slot =
                                     spell.raw_slot_index as i32;
-                                active_cast_for_hud = Some((action.source_pad, compact_idx));
+                                active_for_hud = Some((action.source_pad, action.target));
                                 active_cast_charge_locked = action.is_charge_locked;
                                 if action.from_state_machine {
                                     if spell.has_enough_fp {
@@ -743,7 +732,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
                         item_injected = true;
                         player_data.equipment.equip_item_data.selected_quick_slot =
                             item.raw_slot_index as i32;
-                        active_item_for_hud = Some((action.source_pad, compact_idx));
+                        active_for_hud = Some((action.source_pad, action.target));
                         if action.from_state_machine {
                             sm_action_succeeded = true;
                         }
@@ -780,7 +769,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
                             GaitemHandle(wep.gaitem_handle),
                         ) {
                             HardswapOutcome::Swapped => {
-                                active_hardswap_for_hud = Some((action.source_pad, weapon_index));
+                                active_for_hud = Some((action.source_pad, action.target));
                                 if action.from_state_machine {
                                     sm_action_succeeded = true;
                                 }
@@ -838,7 +827,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
                         sm_action_blocked = true;
                     }
                 } else {
-                    active_hardswap_for_hud = Some((action.source_pad, weapon_index));
+                    active_for_hud = Some((action.source_pad, action.target));
                 }
             }
         }
@@ -971,14 +960,12 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         }
     }
 
-    let primary_haptic_pad = Some(state_cfg.priority_pad());
     if let Some((pad, event)) = select_frame_haptic(FrameHapticInput {
         intent: sm_intent,
         cast_succeeded: sm_action_succeeded,
         cast_blocked: sm_action_blocked,
-        primary_pad: primary_haptic_pad,
-        left_zone_crossed: local.sm.left.zone_crossed,
-        right_zone_crossed: local.sm.right.zone_crossed,
+        primary_pad: state_cfg.priority_pad(),
+        zone_crossed: PerPad::from_fn(|side| local.sm.pads[side].zone_crossed),
         haptics_enabled: cfg.haptics_enabled,
         hover_ticks_enabled: cfg.haptic_hover_ticks,
     }) {
@@ -1058,32 +1045,15 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         hud.equipped_consumables = equipped_consumables;
         hud.recent_weapons = recent_weapons;
 
-        hud.left_sample = local.sm.left.sample;
-        hud.right_sample = local.sm.right.sample;
-        hud.left_effective_clicked = local.sm.left.effective_clicked;
-        hud.right_effective_clicked = local.sm.right.effective_clicked;
-        hud.left_charge_pressed = local.sm.left.effective_charge_pressed;
-        hud.right_charge_pressed = local.sm.right.effective_charge_pressed;
-        hud.left_charge_locked = local.sm.left.is_charge_locked;
-        hud.right_charge_locked = local.sm.right.is_charge_locked;
-        hud.left_peak_pressure = local.left_peak_pressure;
-        hud.right_peak_pressure = local.right_peak_pressure;
-        hud.left_hovered_zone = local.sm.left.hovered_zone;
-        hud.right_hovered_zone = local.sm.right.hovered_zone;
-        hud.left_hovered_spell = local.sm.left.hovered_spell_index();
-        hud.right_hovered_spell = local.sm.right.hovered_spell_index();
-        hud.left_hovered_consumable = local.sm.left.hovered_consumable_index();
-        hud.right_hovered_consumable = local.sm.right.hovered_consumable_index();
-        hud.left_hovered_hardswap = local.sm.left.hovered_hardswap_index();
-        hud.right_hovered_hardswap = local.sm.right.hovered_hardswap_index();
-        hud.active_cast = active_cast_for_hud;
-        hud.active_item = active_item_for_hud;
-        hud.active_hardswap = active_hardswap_for_hud;
+        hud.pads = PerPad::from_fn(|side| PadHud {
+            state: local.sm.pads[side],
+            peak_pressure: local.peak_pressure[side],
+            last_touch: local.last_touch[side],
+        });
+        hud.active = active_for_hud;
         hud.hardswap_lockout = hardswap_lockout;
         hud.active_cast_charge_locked = active_cast_charge_locked;
         hud.active_cast_charge_progress = active_charge_progress;
-        hud.last_left_touch = local.last_left_touch;
-        hud.last_right_touch = local.last_right_touch;
 
         hud.diag = DiagnosticsInfo {
             in_game: true,

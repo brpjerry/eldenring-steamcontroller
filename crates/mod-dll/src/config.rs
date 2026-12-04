@@ -5,7 +5,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use er_sc_core::{
-    BackPaddle, CastHand, DEFAULT_HAPTIC_STRENGTH, DEFAULT_TRACKPAD_CORNER_RATIO, StateConfig,
+    BackPaddle, CastHand, DEFAULT_HAPTIC_STRENGTH, DEFAULT_TRACKPAD_CORNER_RATIO, PadSide, PerPad,
+    StateConfig,
 };
 use serde::{Deserialize, Serialize};
 
@@ -239,6 +240,24 @@ pub struct OverlayConfig {
     pub show_slot_badges: bool,
 }
 
+impl OverlayConfig {
+    /// Each pad's wheel anchor `[x, y]` when `always_show` is on.
+    pub fn pad_anchors(&self) -> PerPad<[f32; 2]> {
+        PerPad {
+            left: [self.left_anchor_x, self.left_anchor_y],
+            right: [self.right_anchor_x, self.right_anchor_y],
+        }
+    }
+
+    /// `side`'s `always_show` anchor `[x, y]`, for the settings panel to edit in place.
+    pub fn pad_anchor_mut(&mut self, side: PadSide) -> [&mut f32; 2] {
+        match side {
+            PadSide::Left => [&mut self.left_anchor_x, &mut self.left_anchor_y],
+            PadSide::Right => [&mut self.right_anchor_x, &mut self.right_anchor_y],
+        }
+    }
+}
+
 impl Default for OverlayConfig {
     fn default() -> Self {
         Self {
@@ -312,6 +331,26 @@ mod tests {
     #[track_caller]
     fn assert_close(actual: f32, expected: f32) {
         assert!((actual - expected).abs() < 1e-6, "expected {expected}, got {actual}");
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn overlay_pad_anchors_index_the_flat_anchor_keys_by_side() {
+        let mut overlay = OverlayConfig {
+            left_anchor_x: 0.1,
+            left_anchor_y: 0.2,
+            right_anchor_x: 0.3,
+            right_anchor_y: 0.4,
+            ..OverlayConfig::default()
+        };
+        assert_eq!(overlay.pad_anchors(), PerPad { left: [0.1, 0.2], right: [0.3, 0.4] });
+
+        let [x, y] = overlay.pad_anchor_mut(PadSide::Left);
+        (*x, *y) = (0.5, 0.6);
+        let [x, y] = overlay.pad_anchor_mut(PadSide::Right);
+        (*x, *y) = (0.7, 0.8);
+        assert_eq!(overlay.pad_anchors(), PerPad { left: [0.5, 0.6], right: [0.7, 0.8] });
+        assert_eq!((overlay.left_anchor_x, overlay.right_anchor_y), (0.5, 0.8));
     }
 
     // Bugs caught: 0, False positives: 0
