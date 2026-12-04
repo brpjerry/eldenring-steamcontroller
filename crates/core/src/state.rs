@@ -787,8 +787,6 @@ impl CastStateMachine {
     pub fn cancel_active_cast(&mut self) {
         self.active_cast = None;
         self.pending_cast = None;
-        self.prev_hover_spell = None;
-        self.prev_hover_consumable = None;
         self.left.is_charge_locked = false;
         self.right.is_charge_locked = false;
     }
@@ -1514,9 +1512,10 @@ pub struct SprintDodgeAction {
 ///   sprinting (`movement_request_flags.dash` on foot; `Backstep` hold on Torrent/ladders) with
 ///   zero accidental roll when released early.
 /// - Whenever `allow_gameplay` is false (menus, dialogs, settings) or `enabled` is false
-///   (Steam Controller disconnected), toggled sprint cancels cleanly, all inputs pass through
-///   untouched, and any `B` press still held on the first resumed gameplay frame is suppressed
-///   until release so closing a menu never triggers an accidental roll.
+///   (Steam Controller disconnected), toggled sprint cancels cleanly and all inputs pass through
+///   untouched. A `B` press still held on the first gameplay frame after `allow_gameplay` was
+///   false is suppressed until release so closing a menu never triggers an accidental roll; a `B`
+///   held across a disconnect during gameplay passes through on reconnect without a new dodge.
 #[derive(Debug, Default)]
 pub struct SprintDodgeController {
     prev_face_dodge_held: bool,
@@ -1544,11 +1543,10 @@ impl SprintDodgeController {
         &mut self,
         input: SprintDodgeInput,
         prev_paddle_held: bool,
-        face_hold_active: bool,
         was_gameplay_allowed: bool,
     ) -> SprintDodgeAction {
         self.prev_face_dodge_held = input.physical_face_dodge_held;
-        self.face_hold_active = face_hold_active;
+        self.face_hold_active = false;
         self.was_gameplay_allowed = was_gameplay_allowed;
         self.prev_paddle_held = prev_paddle_held;
         self.prev_crouch_pressed = input.crouch_pressed;
@@ -1570,22 +1568,17 @@ impl SprintDodgeController {
         if !input.enabled {
             // `game.rs` reports the paddle as released while disconnected, so require a fresh
             // press after reconnecting instead of latching Toggle Sprint on a still-held paddle.
-            return self.sync_inactive(input, true, false, input.allow_gameplay);
+            return self.sync_inactive(input, true, input.allow_gameplay);
         }
 
         if !input.allow_gameplay {
-            // Remember if `B`/Circle is physically held while a menu closes so the first gameplay
-            // frame never treats that residual hold as a fresh dodge rising edge or sprint hold.
-            return self.sync_inactive(
-                input,
-                input.sprint_paddle_held,
-                input.physical_face_dodge_held,
-                false,
-            );
+            // Clearing `was_gameplay_allowed` arms the resume guard below, so a `B`/Circle still
+            // held when a menu closes is never treated as a fresh dodge rising edge.
+            return self.sync_inactive(input, input.sprint_paddle_held, false);
         }
 
-        // Guard both when `B` was observed held during `!allow_gameplay` and when `allow_gameplay`
-        // just resumed (`!was_gameplay_allowed`) with `B` already down on the first gameplay frame.
+        // First gameplay frame after `!allow_gameplay` with `B` already down (whether or not it
+        // was reported held during the menu): suppress that residual hold until release.
         let resumed_with_face_held = !self.was_gameplay_allowed && input.physical_face_dodge_held;
         self.was_gameplay_allowed = true;
 
@@ -2403,6 +2396,72 @@ mod tests {
         assert_eq!(sm.hover_select_spell(), Some(2));
     }
 
+    // Bugs caught: 1, False positives: 0
+    #[test]
+    fn hover_only_external_cancel_does_not_reselect_stationary_hover() {
+        // `game.rs` calls `cancel_active_cast()` when a Hardswap is blocked or already equipped.
+        // A thumb resting on a Spells/Consumables zone must not re-emit its hover edge afterwards,
+        // or it would override a D-pad selection made while the thumb stayed put.
+        for right_pad in [PadAssignment::Spells, PadAssignment::Consumables] {
+            let cfg = StateConfig {
+                right_pad_assignment: right_pad,
+                left_pad_assignment: PadAssignment::Hardswaps,
+                hardswap_hand: HardswapHand::LeftActive,
+                hardswap_max_weapons: 4,
+                trigger_mode: TriggerMode::HoverOnly,
+                pressure_click_threshold: 0.20,
+                ..test_base_cfg()
+            };
+            let hover_edge = |sm: &CastStateMachine| match right_pad {
+                PadAssignment::Spells => sm.hover_select_spell(),
+                _ => sm.hover_select_consumable(),
+            };
+            let frame = |left_pressure: f32| TouchpadState {
+                connected: true,
+                right: PadSample { touched: true, clicked: false, x: 0.8, y: 0.0, pressure: 0.08 },
+                left: PadSample { touched: true, clicked: false, x: 0.8, y: 0.0, pressure: left_pressure },
+                ..Default::default()
+            };
+            let mut sm = CastStateMachine::new();
+
+            // Rest on the East zone (index 1): one hover edge, then nothing while stationary.
+            let _ = sm.step_all_categories(&frame(0.08), &cfg, 4, 4, 6, true, 16.0, |_| true);
+            assert_eq!(hover_edge(&sm), Some(1), "{right_pad:?}");
+            let _ = sm.step_all_categories(&frame(0.08), &cfg, 4, 4, 6, true, 16.0, |_| true);
+            assert_eq!(hover_edge(&sm), None, "{right_pad:?}");
+
+            // Soft-press the Hardswaps pad; `game.rs` finds the weapon already equipped and cancels.
+            assert!(matches!(
+                sm.step_all_categories(&frame(0.25), &cfg, 4, 4, 6, true, 16.0, |_| true),
+                CastAction::Inject(i) if matches!(i.target, PadActionTarget::Hardswap { .. }) && i.is_new_press
+            ));
+            sm.cancel_active_cast();
+
+            // The resting thumb has not moved: no new hover edge, and the Hardswap does not refire.
+            for _ in 0..3 {
+                assert_eq!(
+                    sm.step_all_categories(&frame(0.25), &cfg, 4, 4, 6, true, 16.0, |_| true),
+                    CastAction::None
+                );
+                assert_eq!(hover_edge(&sm), None, "{right_pad:?}");
+                assert_eq!(sm.active_hover_spell().or(sm.active_hover_consumable()), Some(1));
+            }
+
+            // A disconnect also cancels: reconnecting on the same zone stays quiet, while moving
+            // to another zone (North, index 0) still emits an edge.
+            let disconnected = TouchpadState { connected: false, ..frame(0.08) };
+            let _ = sm.step_all_categories(&disconnected, &cfg, 4, 4, 6, true, 16.0, |_| true);
+            let _ = sm.step_all_categories(&frame(0.08), &cfg, 4, 4, 6, true, 16.0, |_| true);
+            assert_eq!(hover_edge(&sm), None, "{right_pad:?}");
+            let north = TouchpadState {
+                right: PadSample { x: 0.0, y: -0.8, ..frame(0.08).right },
+                ..frame(0.08)
+            };
+            let _ = sm.step_all_categories(&north, &cfg, 4, 4, 6, true, 16.0, |_| true);
+            assert_eq!(hover_edge(&sm), Some(0), "{right_pad:?}");
+        }
+    }
+
     // Bugs caught: 0, False positives: 0
     #[test]
     fn effective_charge_pressure_threshold_stays_strictly_above_stage1() {
@@ -2635,6 +2694,35 @@ mod tests {
             sm.step_with_timing(&released, &cfg, 4, true, 16.67, |_| true),
             CastAction::None
         );
+
+        // Latch spell 0 again, then the controller disconnects mid-hold: the cast stops at once,
+        // every charge flag clears, and reconnecting with the thumb lifted casts nothing.
+        assert!(matches!(
+            sm.step_with_timing(&hard_north, &cfg, 4, true, 16.67, |_| true),
+            CastAction::Inject(i) if i.target == PadActionTarget::Spell(0) && i.is_charge_locked && i.charge_lock_engaged
+        ));
+        assert!(sm.right.is_charge_locked);
+        assert!(matches!(
+            sm.step_with_timing(&hard_north, &cfg, 4, true, 16.67, |_| true),
+            CastAction::Inject(i) if i.target == PadActionTarget::Spell(0) && !i.is_new_press && i.is_charge_locked
+        ));
+        assert!(sm.active_charge_progress() > 0.0);
+        let disconnected = TouchpadState {
+            connected: false,
+            ..hard_north
+        };
+        assert_eq!(
+            sm.step_with_timing(&disconnected, &cfg, 4, true, 16.67, |_| true),
+            CastAction::None
+        );
+        assert!(!sm.left.is_charge_locked && !sm.right.is_charge_locked);
+        assert_eq!(sm.active_charge_progress(), 0.0);
+        for _ in 0..3 {
+            assert_eq!(
+                sm.step_with_timing(&released, &cfg, 4, true, 16.67, |_| true),
+                CastAction::None
+            );
+        }
     }
 
     // Bugs caught: 0, False positives: 0
@@ -3573,10 +3661,12 @@ mod tests {
             }),
             Some(3)
         );
+        // Keep `current_raw_slot` on Slot 2 past the 500ms grace: only the mid-hold override
+        // clearing `saved_raw_slot` (not the "slot changed elsewhere" drop) can prevent a restore.
         for _ in 0..6 {
             assert_eq!(
                 heavy.step(HeavySlot2Input {
-                    current_raw_slot: 3,
+                    current_raw_slot: 1,
                     ..base_heavy
                 }),
                 HeavySlot2Action::default()
