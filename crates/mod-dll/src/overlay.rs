@@ -869,7 +869,7 @@ impl SpellWheelOverlay {
                 pad.state.sample.touched as u8,
                 pad.state.sample.clicked as u8,
                 pad.state.effective_charge_pressed as u8,
-                pad.state.is_charge_locked as u8,
+                pad.charge_locked as u8,
                 pad.state.sample.x,
                 pad.state.sample.y,
                 pad.state.sample.pressure,

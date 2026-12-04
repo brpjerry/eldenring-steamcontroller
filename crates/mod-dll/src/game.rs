@@ -1070,6 +1070,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
 
         hud.pads = PerPad::from_fn(|side| PadHud {
             state: local.sm.pads[side],
+            charge_locked: local.sm.charge_locked_pad() == Some(side),
             peak_pressure: local.peak_pressure[side],
             last_touch: local.last_touch[side],
         });

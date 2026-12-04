@@ -316,13 +316,9 @@ pub struct PadRuntimeState {
     pub effective_clicked: bool,
     /// True while Stage 2 (hard-press charge threshold) is currently exceeded on this pad.
     pub effective_charge_pressed: bool,
-    /// True while this pad owns an active latched full-charge cast.
-    pub is_charge_locked: bool,
     /// True only on a frame where an active touch crossed a zone or center-deadzone boundary
     /// while actions are enabled (used for optional hover-tick haptics).
     pub zone_crossed: bool,
-    prev_touched: bool,
-    prev_clicked: bool,
     prev_armed_target: Option<PadActionTarget>,
     /// True once a Stage 2 hard press fired during the current touch contact in `TouchRelease`
     /// mode; cleared only on lift (`!sample.touched`) so sliding across zones before lifting
@@ -834,7 +830,6 @@ impl CastStateMachine {
     pub fn cancel_active_cast(&mut self) {
         self.active_cast = None;
         self.pending_cast = None;
-        self.sync_pad_charge_flags();
     }
 
     /// Returns a compacted spell index to select as Elden Ring's active default spell on this
@@ -860,6 +855,11 @@ impl CastStateMachine {
     /// when polling is enabled and a controller is connected.
     pub fn active_hover_consumable(&self) -> Option<usize> {
         self.consumable_hover.active
+    }
+
+    /// The pad whose cast is latched into a Stage 2 full-charge hold, if any.
+    pub fn charge_locked_pad(&self) -> Option<PadSide> {
+        self.active_cast.filter(|a| a.charge_locked).map(|a| a.source_pad)
     }
 
     /// Progress (`0.0..=1.0`) of an active Stage 2 full-charge hold, if one is engaged.
@@ -925,7 +925,6 @@ impl CastStateMachine {
                 .is_some_and(|a| a.target.category() != PadCategory::Hardswaps)
             {
                 self.active_cast = None;
-                self.sync_pad_charge_flags();
             }
             if self
                 .pending_cast
@@ -947,7 +946,6 @@ impl CastStateMachine {
             if self.active_cast.is_some() {
                 self.active_cast = None;
                 self.pending_cast = Some(trig);
-                self.sync_pad_charge_flags();
                 // The requeued action will emit its CastClick/ChargeLock on the next frame;
                 // suppress HoverTick on this release-gap frame so the two cues never double-fire.
                 self.pads.left.zone_crossed = false;
@@ -993,7 +991,6 @@ impl CastStateMachine {
         }
 
         let Some(mut active) = self.active_cast else {
-            self.sync_pad_charge_flags();
             return CastAction::None;
         };
 
@@ -1025,7 +1022,6 @@ impl CastStateMachine {
 
         if active.emitted_first_frame && active.remaining_min_frames == 0 && !still_holding {
             self.active_cast = None;
-            self.sync_pad_charge_flags();
             return CastAction::None;
         }
 
@@ -1048,7 +1044,6 @@ impl CastStateMachine {
         active.remaining_min_frames = active.remaining_min_frames.saturating_sub(1);
         active.hold_while_clicked &= pad_still_clicked;
         self.active_cast = Some(active);
-        self.sync_pad_charge_flags();
 
         CastAction::Inject(intent)
     }
@@ -1081,14 +1076,6 @@ impl CastStateMachine {
         }
     }
 
-    fn sync_pad_charge_flags(&mut self) {
-        for side in PadSide::BOTH {
-            self.pads[side].is_charge_locked = self
-                .active_cast
-                .is_some_and(|a| a.source_pad == side && a.charge_locked);
-        }
-    }
-
     fn update_pad(
         state: &mut PadRuntimeState,
         side: PadSide,
@@ -1099,17 +1086,13 @@ impl CastStateMachine {
     ) -> PadUpdate {
         let prev_zone = state.hovered_zone;
         let prev_armed_target = state.prev_armed_target;
-        let prev_touched = state.prev_touched;
-        let prev_clicked = state.prev_clicked;
+        let prev_touched = state.sample.touched;
+        let prev_clicked = state.effective_clicked;
         let prev_charge_pressed = state.effective_charge_pressed;
 
         // A Disabled pad has no wheel.
         let Some(wheel) = wheel else {
-            *state = PadRuntimeState {
-                sample,
-                prev_touched: sample.touched,
-                ..PadRuntimeState::default()
-            };
+            *state = PadRuntimeState { sample, ..PadRuntimeState::default() };
             return PadUpdate {
                 trigger: None,
                 stage2_rising: false,
@@ -1191,8 +1174,6 @@ impl CastStateMachine {
         state.effective_clicked = effective_clicked;
         state.effective_charge_pressed = effective_charge_pressed;
         state.zone_crossed = actions_enabled && sample.touched && hovered_zone != prev_zone;
-        state.prev_touched = sample.touched;
-        state.prev_clicked = effective_clicked;
         state.prev_armed_target =
             if actions_enabled && casts_from_pad && !state.touch_release_lift_consumed {
                 hovered_target
@@ -2072,7 +2053,7 @@ mod tests {
         assert_eq!(rig.sm.hover_select_spell(), Some(2));
         assert!(!rig.sm.pads.right.effective_clicked);
         assert!(!rig.sm.pads.right.effective_charge_pressed);
-        assert!(!rig.sm.pads.right.is_charge_locked);
+        assert_ne!(rig.sm.charge_locked_pad(), Some(Right));
         assert_eq!(rig.frame(lifted()), CastAction::None);
         assert_eq!(rig.sm.hover_select_spell(), None);
 
@@ -2112,7 +2093,7 @@ mod tests {
         rig.cfg = hover_only_cfg();
         assert_eq!(rig.frame(right(click(EAST))), CastAction::None);
         assert_eq!(rig.sm.hover_select_spell(), Some(2));
-        assert!(!rig.sm.pads.right.is_charge_locked);
+        assert_ne!(rig.sm.charge_locked_pad(), Some(Right));
     }
 
     // Bugs caught: 0, False positives: 0
@@ -2447,7 +2428,7 @@ mod tests {
                 rig.frame(right(click(NORTH).p(1.05))),
                 Inject(press(Right, Spell(0)).lock_engaged())
             );
-            assert!(rig.sm.pads.right.is_charge_locked);
+            assert_eq!(rig.sm.charge_locked_pad(), Some(Right));
 
             // Lift thumb immediately; charge must remain latched for ~1000ms regardless of FPS.
             let mut held_ms = 0.0_f32;
@@ -2462,7 +2443,7 @@ mod tests {
                 (held_ms - 1000.0).abs() <= dt_ms + 1.0,
                 "dt_ms={dt_ms}: expected ~1000ms hold, got {held_ms}ms"
             );
-            assert!(!rig.sm.pads.right.is_charge_locked);
+            assert_ne!(rig.sm.charge_locked_pad(), Some(Right));
             assert_eq!(rig.sm.active_charge_progress(), 0.0);
         }
     }
@@ -2485,7 +2466,7 @@ mod tests {
         // Escalate into Stage 2 on tick 9 (elapsed = 450ms) -> locks in-flight cast with NO
         // release gap.
         assert_eq!(rig.frame(stage2), Inject(hold(Right, Spell(0)).lock_engaged()));
-        assert!(rig.sm.pads.right.is_charge_locked);
+        assert_eq!(rig.sm.charge_locked_pad(), Some(Right));
 
         // Lift immediately; should only hold for the remaining ~550ms (10 ticks x 50ms ->
         // elapsed 950ms, then ends at 1000ms).
@@ -2498,7 +2479,7 @@ mod tests {
             assert!(remaining_ticks < 30);
         }
         assert_eq!(remaining_ticks, 10);
-        assert!(!rig.sm.pads.right.is_charge_locked);
+        assert_ne!(rig.sm.charge_locked_pad(), Some(Right));
     }
 
     // Bugs caught: 0, False positives: 0
@@ -2508,7 +2489,7 @@ mod tests {
 
         // Spell 1 is NOT chargeable -> must NOT latch full-charge hold.
         assert_eq!(rig.frame(right(click(EAST).p(1.20))), Inject(press(Right, Spell(1))));
-        assert!(!rig.sm.pads.right.is_charge_locked);
+        assert_ne!(rig.sm.charge_locked_pad(), Some(Right));
         assert_eq!(rig.frame(lifted()), Inject(hold(Right, Spell(1))));
         // Releases cleanly after min_cast_pulse_frames (2).
         assert_eq!(rig.frame(lifted()), CastAction::None);
@@ -2546,7 +2527,7 @@ mod tests {
 
         // Opening a menu immediately cancels the latched hold.
         assert_eq!(rig.frame_disabled(lifted()), CastAction::None);
-        assert!(!rig.sm.pads.right.is_charge_locked);
+        assert_ne!(rig.sm.charge_locked_pad(), Some(Right));
         assert_eq!(rig.frame(lifted()), CastAction::None);
         // The cancel leaves nothing behind: a new hard press latches again.
         assert_eq!(
@@ -2562,7 +2543,7 @@ mod tests {
         // every charge flag clears, and reconnecting with the thumb lifted casts nothing.
         let mut rig = rig_with_latched_north();
         let hard_north = right(click(NORTH).p(1.10));
-        assert!(rig.sm.pads.right.is_charge_locked);
+        assert_eq!(rig.sm.charge_locked_pad(), Some(Right));
         assert_eq!(rig.frame(hard_north), Inject(hold(Right, Spell(0)).locked()));
         assert!(rig.sm.active_charge_progress() > 0.0);
 
@@ -2570,7 +2551,7 @@ mod tests {
             rig.frame(TouchpadState { connected: false, ..hard_north }),
             CastAction::None
         );
-        assert!(!rig.sm.pads.left.is_charge_locked && !rig.sm.pads.right.is_charge_locked);
+        assert_eq!(rig.sm.charge_locked_pad(), None);
         assert_eq!(rig.sm.active_charge_progress(), 0.0);
         for _ in 0..3 {
             assert_eq!(rig.frame(lifted()), CastAction::None);
@@ -3419,7 +3400,7 @@ mod tests {
         let hard = left(click(NORTH).p(0.95));
         assert_eq!(rig.frame(hard), Inject(press(Left, Consumable(1))));
         assert!(!rig.sm.pads.left.effective_charge_pressed);
-        assert!(!rig.sm.pads.left.is_charge_locked);
+        assert_ne!(rig.sm.charge_locked_pad(), Some(Left));
         assert_eq!(rig.frame(hard), Inject(hold(Left, Consumable(1))));
         // Frame 3 while still holding click -> pulse ends cleanly (no held repeat!).
         assert_eq!(rig.frame(hard), CastAction::None);
@@ -3597,12 +3578,12 @@ mod tests {
             rig.frame(right(click(NORTH).p(0.90))),
             Inject(press(Right, Spell(0)).lock_engaged())
         );
-        assert!(rig.sm.pads.right.is_charge_locked);
+        assert_eq!(rig.sm.charge_locked_pad(), Some(Right));
 
         let left_interrupt = pads(click(EAST).p(0.50), click(NORTH).p(0.90));
         // Frame 1: 1-frame release gap cancels spell charge and queues consumable.
         assert_eq!(rig.frame(left_interrupt), CastAction::None);
-        assert!(!rig.sm.pads.right.is_charge_locked);
+        assert_ne!(rig.sm.charge_locked_pad(), Some(Right));
         // Frame 2: queued consumable fires cleanly.
         assert_eq!(rig.frame(left_interrupt), Inject(press(Left, Consumable(1))));
     }

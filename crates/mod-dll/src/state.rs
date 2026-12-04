@@ -127,6 +127,8 @@ pub struct PadHud {
     /// The state machine's view of the pad as of this game tick. With no player loaded, only
     /// `sample` is populated.
     pub state: PadRuntimeState,
+    /// True while this pad owns the state machine's latched full-charge cast.
+    pub charge_locked: bool,
     /// Highest pressure seen on the pad since the last "Reset Peak".
     pub peak_pressure: f32,
     /// When the pad was last touched in game; times the tap-to-show fade-out.
