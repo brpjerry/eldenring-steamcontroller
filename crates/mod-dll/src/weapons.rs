@@ -346,8 +346,10 @@ pub mod runtime {
         if modules.action_request.tae_cancels.cancel_disable() {
             return Some("action lockout");
         }
+        // `pause_menu_state()` is `true` when the player is allowed to open the pause/equipment
+        // menu and `false` while TAE Event 0 action 54 (`DISABLE_START_INPUTS`) locks it out.
         if let Ok(menu_man) = unsafe { CSMenuManImp::instance() }
-            && menu_man
+            && !menu_man
                 .player_menu_ctrl
                 .chr_menu_flags
                 .flags

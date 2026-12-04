@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use eldenring::cs::{
     CSInGamePad, CSMenuManImp, CSMouseMan, CSPad, CSTaskGroupIndex, CSTaskImp, ChrAsmArmStyle,
     ChrAsmSlot, EquipGameData, EquipParamGoods, EquipParamWeapon, GaitemHandle, GameDataMan,
-    ItemCategory, ItemId, LadderState, Magic, SoloParamRepository, UserInputKey, WorldChrMan,
+    ItemCategory, LadderState, Magic, SoloParamRepository, UserInputKey, WorldChrMan,
 };
 use eldenring::fd4::{FD4PadManager, FD4TaskData, InputType};
 use er_sc_core::{
@@ -1137,19 +1137,25 @@ fn extract_equipped_consumables(
         .into_iter()
         .map(|slot_ref| {
             let quick_slot = &equipment.equip_item_data.quick_slots[slot_ref.raw_slot_index];
+            let matches_goods = |entry: &eldenring::cs::EquipInventoryDataListEntry| {
+                entry.item_id.category() == ItemCategory::Goods
+                    && entry.item_id.param_id() == slot_ref.param_id
+            };
+            // Prefer O(1) direct inventory slot lookup; fall back to bounded slice scans rather
+            // than `InventoryItemsData::get_entry` (whose hash-chain walker has no cycle guard).
             let raw_quantity = u32::try_from(quick_slot.index)
                 .ok()
                 .and_then(|inv_slot| items_data.entry_at_slot(inv_slot))
                 .and_then(|entry| entry.as_option())
-                .filter(|entry| {
-                    entry.item_id.category() == ItemCategory::Goods
-                        && entry.item_id.param_id() == slot_ref.param_id
-                })
+                .filter(|entry| matches_goods(entry))
                 .map(|entry| entry.quantity)
                 .or_else(|| {
-                    ItemId::new(ItemCategory::Goods, slot_ref.param_id)
-                        .ok()
-                        .and_then(|id| items_data.get_entry(id))
+                    items_data
+                        .normal_entries()
+                        .iter()
+                        .chain(items_data.current_key_entries().iter())
+                        .filter_map(|e| e.as_option())
+                        .find(|entry| matches_goods(entry))
                         .map(|entry| entry.quantity)
                 })
                 .unwrap_or(0);
