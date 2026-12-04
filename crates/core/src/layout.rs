@@ -844,6 +844,32 @@ pub fn compact_attuned_spells(raw_param_ids: &[i32]) -> Vec<SpellSlotRef> {
     out
 }
 
+/// A single non-empty equipped Quick Item entry compacted from `ChrAsmEquipEntries.quick_tems[10]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuickItemSlotRef {
+    pub compact_index: usize,
+    pub raw_slot_index: usize,
+    pub param_id: u32,
+}
+
+/// Compacts raw Quick Item slots (skipping `None` / empty belt slots while preserving
+/// equipped items even at `0` quantity so trackpad muscle memory never shifts mid-combat).
+pub fn compact_equipped_items(raw_param_ids: &[Option<u32>]) -> Vec<QuickItemSlotRef> {
+    let mut out = Vec::new();
+    for (raw_idx, &maybe_id) in raw_param_ids.iter().enumerate() {
+        if let Some(param_id) = maybe_id
+            && param_id > 0
+        {
+            out.push(QuickItemSlotRef {
+                compact_index: out.len(),
+                raw_slot_index: raw_idx,
+                param_id,
+            });
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1545,6 +1571,54 @@ mod tests {
                 raw_slot_index: 6,
                 param_id: 6700
             }
+        );
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn compact_equipped_items_skips_gaps_and_preserves_belt_order() {
+        let raw = [
+            Some(1014),
+            None,
+            Some(1064),
+            Some(250),
+            Some(0),
+            None,
+            Some(1700),
+            None,
+            None,
+            Some(130),
+        ];
+        let compacted = compact_equipped_items(&raw);
+        assert_eq!(
+            compacted,
+            vec![
+                QuickItemSlotRef {
+                    compact_index: 0,
+                    raw_slot_index: 0,
+                    param_id: 1014,
+                },
+                QuickItemSlotRef {
+                    compact_index: 1,
+                    raw_slot_index: 2,
+                    param_id: 1064,
+                },
+                QuickItemSlotRef {
+                    compact_index: 2,
+                    raw_slot_index: 3,
+                    param_id: 250,
+                },
+                QuickItemSlotRef {
+                    compact_index: 3,
+                    raw_slot_index: 6,
+                    param_id: 1700,
+                },
+                QuickItemSlotRef {
+                    compact_index: 4,
+                    raw_slot_index: 9,
+                    param_id: 130,
+                },
+            ]
         );
     }
 
