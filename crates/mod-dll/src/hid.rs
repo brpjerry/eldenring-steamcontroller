@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 
 use er_sc_core::{
     ParsedReport, VALVE_VENDOR_ID, frame_hid_output_report, is_supported_valve_pid,
-    is_triton_puck, parse_hidraw_uevent, parse_report,
+    is_triton_puck, parse_hidraw_uevent, parse_report, report_id,
 };
 use tracing::{debug, info, warn};
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
@@ -294,7 +294,6 @@ fn run_device_read_loop(
             );
         }
 
-        let report_id = if buf[0] == 0x00 && n > 1 { buf[1] } else { buf[0] };
         let parsed = parse_report(dev.target.product_id, &buf[..n]);
         if let ParsedReport::Wireless { connected } = parsed {
             debug!(%path, connected, "Wireless link event");
@@ -303,7 +302,7 @@ fn run_device_read_loop(
         let now = Instant::now();
         let effect = shared.hid.lock().map_or(HidEffect::None, |mut hid| {
             hid.total_reports = hid.total_reports.saturating_add(1);
-            hid.last_report_id = Some(report_id);
+            hid.last_report_id = report_id(&buf[..n]);
             hid.apply_report(&dev.target, parsed, now)
         });
         shared.send_hid_effect(effect);

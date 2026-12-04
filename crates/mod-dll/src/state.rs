@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use er_sc_core::{
     BackPaddles, CatalystCapabilities, HapticEvent, PadSample, PadSide, ParsedReport, SprintState,
-    TRITON_HAPTIC_CMD_CLICK, TRITON_HAPTIC_CMD_TICK, TouchpadState, WeaponStance,
-    encode_triton_haptic_command, haptic_strength_to_gain_db, is_triton_pid,
+    TouchpadState, WeaponStance, encode_triton_haptic_command, haptic_strength_to_gain_db,
+    is_triton_pid,
 };
 
 use crate::config::ModConfig;
@@ -245,14 +245,7 @@ impl LiveHidState {
     ) -> HidEffect {
         let is_owner = self.owns(&src.path);
         match parsed {
-            ParsedReport::State {
-                left,
-                right,
-                left_grip_touched,
-                right_grip_touched,
-                back_paddles,
-                raw_buttons,
-            } => {
+            ParsedReport::State(state) => {
                 let claims = !is_owner
                     && self.active_target.as_ref().is_none_or(|owner| {
                         (is_triton_pid(src.product_id) && !is_triton_pid(owner.product_id))
@@ -263,15 +256,7 @@ impl LiveHidState {
                 if !is_owner && !claims {
                     return HidEffect::None;
                 }
-                self.state = TouchpadState {
-                    connected: true,
-                    left_grip_touched,
-                    right_grip_touched,
-                    back_paddles,
-                    raw_buttons,
-                    left,
-                    right,
-                };
+                self.state = state;
                 self.last_report_at = Some(now);
                 if claims {
                     self.active_target = Some(src.clone());
@@ -480,7 +465,7 @@ impl<H> HapticWriter<H> {
         {
             return Ok(());
         }
-        let result = triton_commands(req.event).iter().enumerate().try_for_each(
+        let result = req.event.triton_commands().iter().enumerate().try_for_each(
             |(i, &(command, offset_db))| {
                 if i > 0 {
                     std::thread::sleep(HAPTIC_DOUBLE_PULSE_GAP);
@@ -507,17 +492,6 @@ impl<H> HapticWriter<H> {
     /// diagnostics.
     pub fn status(&self) -> (bool, &'static str) {
         (self.verified, self.status)
-    }
-}
-
-/// The Triton `0x82` commands that play `event`, as (command, dB offset for
-/// `haptic_strength_to_gain_db`) pairs, `HAPTIC_DOUBLE_PULSE_GAP` apart.
-fn triton_commands(event: HapticEvent) -> &'static [(u8, i8)] {
-    match event {
-        HapticEvent::CastClick => &[(TRITON_HAPTIC_CMD_CLICK, 0)],
-        HapticEvent::ChargeLock => &[(TRITON_HAPTIC_CMD_CLICK, 0), (TRITON_HAPTIC_CMD_CLICK, 3)],
-        HapticEvent::HoverTick => &[(TRITON_HAPTIC_CMD_TICK, -6)],
-        HapticEvent::BlockedSoft => &[(TRITON_HAPTIC_CMD_TICK, -10)],
     }
 }
 
@@ -641,7 +615,8 @@ mod tests {
             y: -0.5,
             pressure: 1.0,
         };
-        ParsedReport::State {
+        ParsedReport::State(TouchpadState {
+            connected: true,
             left: pad,
             right: pad,
             left_grip_touched: true,
@@ -653,7 +628,7 @@ mod tests {
                 r5: true,
             },
             raw_buttons,
-        }
+        })
     }
 
     fn owner_path(hid: &LiveHidState) -> Option<&str> {
@@ -729,14 +704,10 @@ mod tests {
     fn interleaved_reports_from_two_devices_never_mix() {
         let t0 = Instant::now();
         let (a, b) = (device("a", PID_TRITON_PUCK), device("b", PID_TRITON_PUCK));
-        let untouched = ParsedReport::State {
-            left: PadSample::default(),
-            right: PadSample::default(),
-            left_grip_touched: false,
-            right_grip_touched: false,
-            back_paddles: BackPaddles::default(),
-            raw_buttons: 0,
-        };
+        let untouched = ParsedReport::State(TouchpadState {
+            connected: true,
+            ..TouchpadState::default()
+        });
         let mut hid = LiveHidState::default();
         let _ = hid.apply_report(&a, held(7), t0);
 
@@ -834,14 +805,11 @@ mod tests {
 
     /// A `State` report with only the right pad set.
     fn right_pad(right: PadSample) -> ParsedReport {
-        ParsedReport::State {
-            left: PadSample::default(),
+        ParsedReport::State(TouchpadState {
+            connected: true,
             right,
-            left_grip_touched: false,
-            right_grip_touched: false,
-            back_paddles: BackPaddles::default(),
-            raw_buttons: 0,
-        }
+            ..TouchpadState::default()
+        })
     }
 
     // Bugs caught: 0, False positives: 0
