@@ -504,6 +504,25 @@ mod tests {
         assert_eq!(m4.right_pad_assignment, PadAssignment::Consumables);
         assert_eq!(m4.left_pad_assignment, PadAssignment::Spells);
         assert!(!m4.rotate_spell_zones_half_step);
+
+        // Partial legacy configs: secondary_pad_enabled alone, rotate alone, and single new key + legacy.
+        let m5 = ModConfig::from_toml_str("secondary_pad_enabled = false\n")
+            .expect("secondary_pad_enabled alone should migrate");
+        assert_eq!(m5.right_pad_assignment, PadAssignment::Spells);
+        assert_eq!(m5.left_pad_assignment, PadAssignment::Disabled);
+
+        let m6 = ModConfig::from_toml_str("rotate_zones_half_step = true\n")
+            .expect("rotate_zones_half_step alone should migrate");
+        assert_eq!(m6.right_pad_assignment, PadAssignment::Spells);
+        assert_eq!(m6.left_pad_assignment, PadAssignment::SpellOverflow);
+        assert!(m6.rotate_spell_zones_half_step);
+
+        let m7 = ModConfig::from_toml_str(
+            "left_pad_assignment = \"Consumables\"\nsplit_order = \"LeftFirst\"\nsecondary_pad_enabled = false\n",
+        )
+        .expect("single new key skips legacy pad migration");
+        assert_eq!(m7.left_pad_assignment, PadAssignment::Consumables);
+        assert_eq!(m7.right_pad_assignment, PadAssignment::Spells);
     }
 
     // Bugs caught: 0, False positives: 0

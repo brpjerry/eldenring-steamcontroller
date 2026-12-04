@@ -761,8 +761,8 @@ pub struct PadOverlayActivity {
 pub fn select_shared_overlay_pad(
     left_assignment: PadAssignment,
     right_assignment: PadAssignment,
-    right: PadOverlayActivity,
     left: PadOverlayActivity,
+    right: PadOverlayActivity,
     base_opacity: f32,
 ) -> Option<(PadSide, f32)> {
     let right_eligible = !right_assignment.is_disabled() && right.has_spells;
@@ -1198,8 +1198,11 @@ mod tests {
             (12, 2)
         );
 
-        // Exhaustively verify every one of the 25 (left, right) pairings stays in-bounds
-        // and keeps Disabled or mismatched-category pads completely empty.
+        // Exhaustively verify every one of the 25 (left, right) pairings:
+        // - Primary + Overflow of the same category partitions 0..total with zero gap or overlap.
+        // - Primary without matching Overflow gets the full 0..total slice.
+        // - Identical roles mirror the exact same slice.
+        // - Disabled or mismatched-category pads stay empty.
         for left in PadAssignment::ALL {
             for right in PadAssignment::ALL {
                 for cat in [PadCategory::Spells, PadCategory::Consumables] {
@@ -1208,34 +1211,126 @@ mod tests {
                         PadCategory::Consumables => MAX_PRIMARY_PAD_CONSUMABLES,
                     };
                     let total = 7;
-                    let (ls, ll) =
-                        pad_category_slot_slice(PadSide::Left, left, right, cat, total, 4, max_cap);
+                    let cap = 4;
+                    let (ls, ll) = pad_category_slot_slice(
+                        PadSide::Left,
+                        left,
+                        right,
+                        cat,
+                        total,
+                        cap,
+                        max_cap,
+                    );
                     let (rs, rl) = pad_category_slot_slice(
                         PadSide::Right,
                         left,
                         right,
                         cat,
                         total,
-                        4,
+                        cap,
                         max_cap,
                     );
                     assert!(ls + ll <= total);
                     assert!(rs + rl <= total);
-                    if left.category() != Some(cat) {
-                        assert_eq!(ll, 0);
-                    }
-                    if right.category() != Some(cat) {
-                        assert_eq!(rl, 0);
-                    }
-                    if left.is_disabled() {
-                        assert_eq!(ll, 0);
-                    }
-                    if right.is_disabled() {
-                        assert_eq!(rl, 0);
+
+                    let pri = PadAssignment::primary_for(cat);
+                    let ovf = PadAssignment::overflow_for(cat);
+                    match (left == pri, left == ovf, right == pri, right == ovf) {
+                        (true, _, _, true) => {
+                            assert_eq!((ls, ll), (0, cap));
+                            assert_eq!((rs, rl), (cap, total - cap));
+                        }
+                        (_, true, true, _) => {
+                            assert_eq!((rs, rl), (0, cap));
+                            assert_eq!((ls, ll), (cap, total - cap));
+                        }
+                        (true, _, true, _) => {
+                            assert_eq!((ls, ll), (0, total));
+                            assert_eq!((rs, rl), (0, total));
+                        }
+                        (_, true, _, true) => {
+                            assert_eq!((ls, ll), (cap, total - cap));
+                            assert_eq!((rs, rl), (cap, total - cap));
+                        }
+                        (true, _, false, false) => {
+                            assert_eq!((ls, ll), (0, total));
+                            assert_eq!((rs, rl), (0, 0));
+                        }
+                        (false, false, true, _) => {
+                            assert_eq!((ls, ll), (0, 0));
+                            assert_eq!((rs, rl), (0, total));
+                        }
+                        (_, true, false, false) => {
+                            assert_eq!((ls, ll), (cap, total - cap));
+                            assert_eq!((rs, rl), (0, 0));
+                        }
+                        (false, false, _, true) => {
+                            assert_eq!((ls, ll), (0, 0));
+                            assert_eq!((rs, rl), (cap, total - cap));
+                        }
+                        (false, false, false, false) => {
+                            assert_eq!((ls, ll), (0, 0));
+                            assert_eq!((rs, rl), (0, 0));
+                        }
                     }
                 }
             }
         }
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn preferred_pad_for_category_handles_primary_overflow_ties_and_absent_roles() {
+        assert_eq!(
+            preferred_pad_for_category(
+                PadAssignment::SpellOverflow,
+                PadAssignment::Spells,
+                PadCategory::Spells
+            ),
+            Some(PadSide::Right)
+        );
+        assert_eq!(
+            preferred_pad_for_category(
+                PadAssignment::Spells,
+                PadAssignment::SpellOverflow,
+                PadCategory::Spells
+            ),
+            Some(PadSide::Left)
+        );
+        // Duplicate primary or duplicate overflow breaks ties in favor of Right.
+        assert_eq!(
+            preferred_pad_for_category(
+                PadAssignment::Spells,
+                PadAssignment::Spells,
+                PadCategory::Spells
+            ),
+            Some(PadSide::Right)
+        );
+        assert_eq!(
+            preferred_pad_for_category(
+                PadAssignment::SpellOverflow,
+                PadAssignment::SpellOverflow,
+                PadCategory::Spells
+            ),
+            Some(PadSide::Right)
+        );
+        // Single-category pad wins regardless of side; absent category returns None.
+        assert_eq!(
+            preferred_pad_for_category(
+                PadAssignment::Consumables,
+                PadAssignment::Spells,
+                PadCategory::Consumables
+            ),
+            Some(PadSide::Left)
+        );
+        assert_eq!(
+            preferred_pad_for_category(
+                PadAssignment::Disabled,
+                PadAssignment::Disabled,
+                PadCategory::Spells
+            ),
+            None
+        );
     }
 
     // Bugs caught: 0, False positives: 0
@@ -1552,13 +1647,13 @@ mod tests {
             Some((PadSide::Left, 0.92))
         );
 
-        // Releasing primary while still holding secondary switches cleanly to secondary.
+        // Releasing primary (Right) while still holding secondary (Left) switches cleanly to Left.
         assert_eq!(
             select_shared_overlay_pad(
                 r_pri_l_ovf.0,
                 r_pri_l_ovf.1,
-                active(false, 0.85),
                 active(true, 0.92),
+                active(false, 0.85),
                 0.92
             ),
             Some((PadSide::Left, 0.92))
@@ -1569,8 +1664,8 @@ mod tests {
             select_shared_overlay_pad(
                 r_pri_l_ovf.0,
                 r_pri_l_ovf.1,
-                active(false, 0.40),
                 active(false, 0.75),
+                active(false, 0.40),
                 0.92
             ),
             Some((PadSide::Left, 0.75))
@@ -1586,16 +1681,33 @@ mod tests {
             Some((PadSide::Right, 0.60))
         );
 
-        // Disabled pad is never selected even if touched with fade_alpha.
+        // Disabled pad (Left) is never selected even if touched with fade_alpha.
         assert_eq!(
             select_shared_overlay_pad(
                 PadAssignment::Disabled,
                 PadAssignment::Spells,
-                active(false, 0.0),
                 active(true, 0.92),
+                active(false, 0.0),
                 0.92
             ),
             None
+        );
+
+        // Ineligible primary partner (Left=Consumables with no items) still lets Right=SpellOverflow show.
+        assert_eq!(
+            select_shared_overlay_pad(
+                PadAssignment::Consumables,
+                PadAssignment::SpellOverflow,
+                PadOverlayActivity {
+                    has_spells: false,
+                    touched: true,
+                    casting: false,
+                    fade_alpha: 0.92
+                },
+                active(true, 0.92),
+                0.92
+            ),
+            Some((PadSide::Right, 0.92))
         );
 
         // Pad without assigned spells is never selected even if touched.
@@ -1603,13 +1715,13 @@ mod tests {
             select_shared_overlay_pad(
                 r_pri_l_ovf.0,
                 r_pri_l_ovf.1,
-                active(false, 0.0),
                 PadOverlayActivity {
                     has_spells: false,
                     touched: true,
                     casting: false,
                     fade_alpha: 0.92
                 },
+                active(false, 0.0),
                 0.92
             ),
             None
@@ -1619,18 +1731,18 @@ mod tests {
             None
         );
 
-        // Active casting pulse keeps pad visible even right after touch lift.
+        // Active casting pulse keeps pad (Right) visible even right after touch lift.
         assert_eq!(
             select_shared_overlay_pad(
                 r_pri_l_ovf.0,
                 r_pri_l_ovf.1,
+                active(true, 0.92),
                 PadOverlayActivity {
                     has_spells: true,
                     touched: false,
                     casting: true,
                     fade_alpha: 0.0
                 },
-                active(true, 0.92),
                 0.92
             ),
             Some((PadSide::Right, 0.92))

@@ -429,8 +429,8 @@ impl SpellWheelOverlay {
         let chosen = select_shared_overlay_pad(
             cfg.left_pad_assignment,
             cfg.right_pad_assignment,
-            right_activity,
             left_activity,
+            right_activity,
             base_opacity,
         )
         .or_else(|| {
@@ -653,6 +653,11 @@ impl SpellWheelOverlay {
                 if has_consumables {
                     ui.separator();
                     ui.text("Consumables");
+                    let _col = ui.push_style_color(StyleColor::Text, [0.95, 0.78, 0.35, 0.95]);
+                    ui.text_wrapped(
+                        "Consumables data & overlay are not wired yet; Consumables pads stay inert until enabled.",
+                    );
+                    drop(_col);
                     if ui.checkbox(
                         "Lock Slot 1 to Default Consumable",
                         &mut cfg.lock_slot1_default_consumable,
@@ -987,14 +992,17 @@ impl SpellWheelOverlay {
                     ));
 
                     ui.separator();
-                    let reserve_slot2 = slot2_reserved_for_heavy(cfg, snap);
+                    let reserve_slot2 = has_spells && slot2_reserved_for_heavy(cfg, snap);
                     for spell in &snap.attuned_spells {
                         let school_tag = match spell.school {
                             SpellSchool::Sorcery => "Sor",
                             SpellSchool::Incantation => "Inc",
                             SpellSchool::Other => "Mag",
                         };
-                        let lock_tag = if cfg.lock_slot1_default_spell && spell.compact_index == 0 {
+                        let lock_tag = if has_spells
+                            && cfg.lock_slot1_default_spell
+                            && spell.compact_index == 0
+                        {
                             " [LOCKED]"
                         } else if reserve_slot2 && spell.compact_index == 1 {
                             " [R2]"
@@ -1234,13 +1242,13 @@ fn draw_trackpad_overlay(
             PadSide::Right => "R",
             PadSide::Left => "L",
         };
-        let empty_label = match cfg.pad_assignment(side) {
-            PadAssignment::Spells => format!("{side_prefix} SPELLS (empty)"),
-            PadAssignment::SpellOverflow => format!("{side_prefix} SPELLS+ (overflow)"),
-            PadAssignment::Consumables => format!("{side_prefix} ITEMS (empty)"),
-            PadAssignment::ConsumableOverflow => format!("{side_prefix} ITEMS+ (overflow)"),
-            PadAssignment::Disabled => format!("{side_prefix} PAD (off)"),
+        let assignment = cfg.pad_assignment(side);
+        let state = if assignment.is_overflow() {
+            "overflow"
+        } else {
+            "empty"
         };
+        let empty_label = format!("{side_prefix} {} ({state})", assignment.short_tag());
         draw_centered_text(
             draw,
             ui,

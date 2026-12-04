@@ -137,23 +137,6 @@ pub struct StateConfig {
 }
 
 impl StateConfig {
-    pub fn pad_assignment(&self, side: PadSide) -> PadAssignment {
-        match side {
-            PadSide::Left => self.left_pad_assignment,
-            PadSide::Right => self.right_pad_assignment,
-        }
-    }
-
-    pub fn has_category(&self, category: PadCategory) -> bool {
-        self.left_pad_assignment.category() == Some(category)
-            || self.right_pad_assignment.category() == Some(category)
-    }
-
-    pub fn has_overflow_for(&self, category: PadCategory) -> bool {
-        let ovf = PadAssignment::overflow_for(category);
-        self.left_pad_assignment == ovf || self.right_pad_assignment == ovf
-    }
-
     pub fn primary_spell_pad(&self) -> Option<PadSide> {
         preferred_pad_for_category(
             self.left_pad_assignment,
