@@ -697,12 +697,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         }
     }
 
-    let primary_haptic_pad =
-        if cfg.left_pad_assignment.is_primary() && !cfg.right_pad_assignment.is_primary() {
-            Some(PadSide::Left)
-        } else {
-            Some(PadSide::Right)
-        };
+    let primary_haptic_pad = Some(state_cfg.priority_pad());
     if let Some((pad, event)) = select_frame_haptic(FrameHapticInput {
         intent: sm_intent,
         cast_succeeded: sm_action_succeeded,

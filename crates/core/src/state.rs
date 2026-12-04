@@ -1,4 +1,4 @@
-//! Touchpad samples and stateful touchpad-to-spell-cast machine.
+//! Touchpad samples and stateful touchpad-to-action (spell cast / Quick Item use) machine.
 
 use crate::layout::{
     DEFAULT_CENTER_DEADZONE, DEFAULT_PRIMARY_PAD_MAX_CONSUMABLES, DEFAULT_PRIMARY_PAD_MAX_SPELLS,
@@ -141,6 +141,15 @@ impl StateConfig {
         match side {
             PadSide::Left => self.left_pad_assignment,
             PadSide::Right => self.right_pad_assignment,
+        }
+    }
+
+    /// Pad that wins same-frame trigger and hover-tick ties: a lone primary Left pad, else Right.
+    pub fn priority_pad(&self) -> PadSide {
+        if self.left_pad_assignment.is_primary() && !self.right_pad_assignment.is_primary() {
+            PadSide::Left
+        } else {
+            PadSide::Right
         }
     }
 
@@ -403,8 +412,10 @@ impl Slot1LockController {
         self.deferred_hover_spell = None;
     }
 
-    /// Returns `Some(compact_spell_index)` when `EquipMagicData.selected_slot` should be set
-    /// to that compacted spell on this frame, or `None` to leave it untouched.
+    /// Returns `Some(compact_slot_index)` when Elden Ring's active slot
+    /// (`EquipMagicData.selected_slot` for Spells or `EquipItemData.selected_quick_slot`
+    /// for Quick Items) should be set to that compacted entry on this frame, or `None` to
+    /// leave it untouched.
     pub fn step(&mut self, input: Slot1LockInput) -> Option<usize> {
         let dt_ms = if input.dt_ms.is_finite() {
             input.dt_ms.clamp(0.0, MAX_STEP_DT_MS)
@@ -928,8 +939,7 @@ impl CastStateMachine {
         self.prev_hover_spell = spell_hover;
         self.prev_hover_consumable = consumable_hover;
 
-        let left_priority =
-            cfg.left_pad_assignment.is_primary() && !cfg.right_pad_assignment.is_primary();
+        let left_priority = cfg.priority_pad() == PadSide::Left;
         let pending = self.pending_cast.take();
         let pad_trigger = if left_priority {
             left_update.trigger.or(right_update.trigger)
@@ -1064,10 +1074,6 @@ impl CastStateMachine {
     ) -> Option<usize> {
         let primary_side =
             preferred_pad_for_category(cfg.left_pad_assignment, cfg.right_pad_assignment, category)?;
-        let secondary_side = match primary_side {
-            PadSide::Left => PadSide::Right,
-            PadSide::Right => PadSide::Left,
-        };
         let (primary_pad, secondary_pad) = match primary_side {
             PadSide::Left => (left, right),
             PadSide::Right => (right, left),
@@ -1099,10 +1105,9 @@ impl CastStateMachine {
         };
         if primary_count > 0 && primary_pad.sample.touched {
             extract(primary_pad)
-        } else if cfg.pad_assignment(secondary_side).category() == Some(category) {
-            extract(primary_pad).or_else(|| extract(secondary_pad))
         } else {
-            extract(primary_pad)
+            // A pad of another category (or Disabled) never yields a target for `category`.
+            extract(primary_pad).or_else(|| extract(secondary_pad))
         }
     }
 
@@ -3635,5 +3640,53 @@ mod tests {
             })
         );
         assert_eq!(sm2.right.hovered_consumable_index(), Some(4));
+
+        // Consumable trigger arriving mid-spell-charge inserts a 1-frame release gap,
+        // cancels the spell charge lock cleanly, and emits the consumable on the next tick.
+        let mut sm3 = CastStateMachine::new();
+        let charge_cfg = StateConfig {
+            hard_press_charge_enabled: true,
+            charge_pressure_threshold: 0.40,
+            ..cfg
+        };
+        let right_charge = TouchpadState {
+            connected: true,
+            right: PadSample { touched: true, clicked: true, x: 0.0, y: -0.8, pressure: 0.90 },
+            ..Default::default()
+        };
+        let spell_act = sm3.step_with_slots(&right_charge, &charge_cfg, 4, 4, true, 16.0, |_| true);
+        assert!(matches!(
+            spell_act,
+            CastAction::Inject(CastIntent {
+                target: PadActionTarget::Spell(0),
+                is_charge_locked: true,
+                ..
+            })
+        ));
+        assert!(sm3.right.is_charge_locked);
+
+        let left_interrupt = TouchpadState {
+            connected: true,
+            right: PadSample { touched: true, clicked: true, x: 0.0, y: -0.8, pressure: 0.90 },
+            left: PadSample { touched: true, clicked: true, x: 0.8, y: 0.0, pressure: 0.50 },
+            ..Default::default()
+        };
+        // Frame 1: 1-frame release gap cancels spell charge and queues consumable.
+        assert_eq!(
+            sm3.step_with_slots(&left_interrupt, &charge_cfg, 4, 4, true, 16.0, |_| true),
+            CastAction::None
+        );
+        assert!(!sm3.right.is_charge_locked);
+        // Frame 2: queued consumable fires cleanly.
+        assert_eq!(
+            sm3.step_with_slots(&left_interrupt, &charge_cfg, 4, 4, true, 16.0, |_| true),
+            CastAction::Inject(CastIntent {
+                source_pad: PadSide::Left,
+                target: PadActionTarget::Consumable(1),
+                is_new_press: true,
+                is_charge_locked: false,
+                charge_lock_engaged: false,
+            })
+        );
     }
 }
