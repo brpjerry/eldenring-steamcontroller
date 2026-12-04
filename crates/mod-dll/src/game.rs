@@ -235,7 +235,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
     let (Some(player_ins), Some(game_data_man)) = (main_player, game_data_man) else {
         let _ = local
             .sm
-            .step_with_timing(&input, &cfg.to_state_config(), 0, false, dt_ms, |_| false);
+            .step_with_timing(&input, &cfg.state, 0, false, dt_ms, |_| false);
         local.slot1_lock.reset();
         local.quick_slot1_lock.reset();
         local.heavy_slot2.reset();
@@ -333,7 +333,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         .ok()
         .and_then(|mut m| m.take());
 
-    let hardswaps_assigned = cfg.has_category(PadCategory::Hardswaps);
+    let hardswaps_assigned = cfg.state.has_category(PadCategory::Hardswaps);
     let (mut recent_weapons, weapon_names_loaded) = {
         let weapon_guard = shared.weapon_names.try_read().ok();
         let empty_names = BTreeMap::new();
@@ -538,21 +538,21 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         && let Some(idx) = manual.take()
     {
         local.manual_pulse_target = Some(PadActionTarget::Spell(idx));
-        local.manual_pulse_remaining = cfg.min_cast_pulse_frames.max(4);
+        local.manual_pulse_remaining = cfg.state.min_cast_pulse_frames.max(4);
         local.manual_pulse_first = true;
     }
     if let Ok(mut manual_item) = shared.manual_test_item.lock()
         && let Some(idx) = manual_item.take()
     {
         local.manual_pulse_target = Some(PadActionTarget::Consumable(idx));
-        local.manual_pulse_remaining = cfg.min_cast_pulse_frames.max(4);
+        local.manual_pulse_remaining = cfg.state.min_cast_pulse_frames.max(4);
         local.manual_pulse_first = true;
     }
 
     let heavy_slot2_button = attuned_spells.get(1).and_then(|slot2| {
         resolve_heavy_slot2_cast_button(stance, right_catalyst, left_catalyst, slot2.school)
     });
-    let mut state_cfg = cfg.to_state_config();
+    let mut state_cfg = cfg.state;
     // Reserve Slot 2 off the trackpad wheel only while R2 can actually cast it with the
     // currently active pure catalyst; otherwise keep Slot 2 reachable on the wheel.
     state_cfg.catalyst_heavy_casts_slot2 &= heavy_slot2_button.is_some();
@@ -673,7 +673,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
                                             spell = %spell.name,
                                             raw_slot = spell.raw_slot_index,
                                             button = btn,
-                                            hold_ms = state_cfg.effective_full_charge_hold_ms(),
+                                            hold_ms = state_cfg.full_charge_hold_ms,
                                             "Engaged Stage 2 full-charge cast lock"
                                         );
                                     } else {
@@ -842,7 +842,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         }
     }
 
-    let spells_assigned = cfg.has_category(PadCategory::Spells);
+    let spells_assigned = cfg.state.has_category(PadCategory::Spells);
     // With no Steam Controller connected the mod is inert: the slot locks and the R2 -> Slot 2
     // intercept reset and leave `selected_slot`, `selected_quick_slot` and `R2` to the game
     // (same passthrough rule as sprint). Injection is per frame, so nothing stays held.
@@ -852,7 +852,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         .map(|s| s.raw_slot_index as i32)
         .unwrap_or(-1);
     let heavy_action = local.heavy_slot2.step(HeavySlot2Input {
-        enabled: cfg.catalyst_heavy_casts_slot2 && spells_assigned,
+        enabled: cfg.state.catalyst_heavy_casts_slot2 && spells_assigned,
         allow_update: slot_control_allowed,
         attuned_spell_count: attuned_spells.len(),
         eligible: heavy_slot2_button.is_some(),
@@ -860,10 +860,10 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         physical_cast_held,
         touchpad_cast_active: cast_injected,
         external_slot_override: local.sm.hover_select_spell().is_some(),
-        lock_slot1_enabled: cfg.lock_slot1_default_spell && spells_assigned,
+        lock_slot1_enabled: cfg.state.lock_slot1_default_spell && spells_assigned,
         current_raw_slot: player_data.equipment.equip_magic_data.selected_slot,
         slot2_raw_slot,
-        min_pulse_frames: cfg.min_cast_pulse_frames,
+        min_pulse_frames: cfg.state.min_cast_pulse_frames,
         dt_ms,
     });
 
@@ -917,8 +917,8 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
     }
 
     if let Some(compact_idx) = local.slot1_lock.step(Slot1LockInput {
-        lock_enabled: cfg.lock_slot1_default_spell && spells_assigned,
-        trigger_mode: cfg.trigger_mode,
+        lock_enabled: cfg.state.lock_slot1_default_spell && spells_assigned,
+        trigger_mode: cfg.state.trigger_mode,
         attuned_spell_count: attuned_spells.len(),
         allow_update: slot_control_allowed,
         cast_active: cast_injected || heavy_cast_injected,
@@ -936,16 +936,16 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
                 spell = %spell.name,
                 prev_raw_slot,
                 raw_slot = spell.raw_slot_index,
-                lock_slot1 = cfg.lock_slot1_default_spell,
+                lock_slot1 = cfg.state.lock_slot1_default_spell,
                 "Updated active spell slot"
             );
         }
     }
 
-    let consumables_assigned = cfg.has_category(PadCategory::Consumables);
+    let consumables_assigned = cfg.state.has_category(PadCategory::Consumables);
     if let Some(compact_idx) = local.quick_slot1_lock.step(Slot1LockInput {
-        lock_enabled: cfg.lock_slot1_default_consumable && consumables_assigned,
-        trigger_mode: cfg.trigger_mode,
+        lock_enabled: cfg.state.lock_slot1_default_consumable && consumables_assigned,
+        trigger_mode: cfg.state.trigger_mode,
         attuned_spell_count: equipped_consumables.len(),
         allow_update: slot_control_allowed,
         cast_active: item_injected,
@@ -963,7 +963,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
                 item = %item.name,
                 prev_raw_slot,
                 raw_slot = item.raw_slot_index,
-                lock_slot1 = cfg.lock_slot1_default_consumable,
+                lock_slot1 = cfg.state.lock_slot1_default_consumable,
                 "Updated active Quick Item slot"
             );
         }

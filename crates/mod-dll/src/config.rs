@@ -5,12 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use er_sc_core::{
-    BackPaddle, CastHand, DEFAULT_CENTER_DEADZONE, DEFAULT_CHARGE_PRESSURE_THRESHOLD,
-    DEFAULT_FULL_CHARGE_HOLD_MS, DEFAULT_HAPTIC_STRENGTH, DEFAULT_HARDSWAP_MAX_WEAPONS,
-    DEFAULT_PRESSURE_CLICK_THRESHOLD, DEFAULT_PRIMARY_PAD_MAX_CONSUMABLES,
-    DEFAULT_PRIMARY_PAD_MAX_SPELLS, DEFAULT_TRACKPAD_CORNER_RATIO, HardswapHand,
-    MAX_HARDSWAP_WEAPONS, MAX_PRIMARY_PAD_CONSUMABLES, MAX_PRIMARY_PAD_SPELLS, PadAssignment,
-    PadCategory, PadSide, StateConfig, TriggerMode, preferred_pad_for_category,
+    BackPaddle, CastHand, DEFAULT_HAPTIC_STRENGTH, DEFAULT_TRACKPAD_CORNER_RATIO, StateConfig,
 };
 use serde::{Deserialize, Serialize};
 
@@ -40,61 +35,12 @@ pub fn should_flush_auto_save(
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ModConfig {
-    /// Functional role assigned to the Right Steam Controller trackpad (default: Spells).
-    pub right_pad_assignment: PadAssignment,
-    /// Functional role assigned to the Left Steam Controller trackpad (default: SpellOverflow).
-    pub left_pad_assignment: PadAssignment,
+    /// Pad roles and trigger/charge tuning shared with the core state machine. Flattened: its
+    /// fields are top-level keys of the TOML file, next to the ones below.
+    #[serde(flatten)]
+    pub state: StateConfig,
     /// Which hand casts spells triggered from the touchpads. Default: Auto.
     pub cast_hand: CastHand,
-    /// Maximum number of spells placed on the primary Spells trackpad when a `SpellOverflow`
-    /// pad is assigned (`1..=12`); uncapped when no `SpellOverflow` pad is assigned. Default: 4.
-    pub primary_pad_max_spells: usize,
-    /// Maximum number of consumables placed on the primary Consumables trackpad when a
-    /// `ConsumableOverflow` pad is assigned (`1..=10`); uncapped otherwise. Default: 4.
-    pub primary_pad_max_consumables: usize,
-    /// Target hand swapped by Hardswaps trackpads (`RightActive`, `LeftActive`, or `MatchPad`).
-    pub hardswap_hand: HardswapHand,
-    /// Total top recent-acquisition weapons pulled into the Hardswaps pool (`1..=10`). Default: 4.
-    pub hardswap_max_weapons: usize,
-    /// Maximum number of weapons placed on the primary Hardswaps trackpad when a
-    /// `HardswapOverflow` pad is assigned (`1..=10`); uncapped up to `hardswap_max_weapons`
-    /// otherwise. Default: 4.
-    pub primary_pad_max_hardswaps: usize,
-    /// How touchpad contact selects and/or activates slots (default: Click to cast/use, hold
-    /// click to charge spells; `HoverOnly` switches the active slot for normal buttons).
-    pub trigger_mode: TriggerMode,
-    /// When true, lock Elden Ring's default active spell to Slot 1 for regular shoulder-button
-    /// casts (reverting to Slot 1 on lift in `HoverOnly`) and hide Slot 1 from the wheel.
-    pub lock_slot1_default_spell: bool,
-    /// When true, lock Elden Ring's default active Quick Item to Slot 1 for `UseItem`
-    /// (`X`/Square) and hide Slot 1 from the consumable trackpad wheel. Default: true.
-    pub lock_slot1_default_consumable: bool,
-    /// When true, replace pure catalyst (Staff/Seal) Heavy Attack (`R2`) with casting & charging
-    /// Slot 2 and hide Slot 2 from the wheel. Normal melee weapons and weapon catalysts are untouched.
-    pub catalyst_heavy_casts_slot2: bool,
-    /// When true, rotate spell sectors clockwise by `(360 / N) / 2` degrees (e.g. 4 spells
-    /// align to NE/SE/SW/NW corner quadrants). Default: false.
-    pub rotate_spell_zones_half_step: bool,
-    /// When true, rotate consumable sectors clockwise by `(360 / N) / 2` degrees. Default: false.
-    pub rotate_consumable_zones_half_step: bool,
-    /// When true, rotate hardswap weapon sectors clockwise by `(360 / N) / 2` degrees. Default: false.
-    pub rotate_hardswap_zones_half_step: bool,
-    /// Normalized center deadzone radius (`0.0..=0.75`, settings slider `0.0..=0.65`).
-    pub center_deadzone: f32,
-    /// Angular hysteresis in degrees to prevent boundary flicker near diagonals.
-    pub hysteresis_deg: f32,
-    /// Optional Click-mode pressure threshold (0.0 = disabled, hardware click bit only).
-    /// Ignored in non-Click trigger modes, except by Hardswaps pads in `HoverOnly` (Click fallback).
-    pub pressure_click_threshold: f32,
-    /// When true, pressing harder past `charge_pressure_threshold` automatically latches a
-    /// full-charge cast on chargeable spells.
-    pub hard_press_charge_enabled: bool,
-    /// Stage 2 normalized pressure threshold (`0.05..=2.0`, strictly above Stage 1).
-    pub charge_pressure_threshold: f32,
-    /// Duration (milliseconds) to hold the cast input when Stage 2 full-charge lock engages.
-    pub full_charge_hold_ms: u32,
-    /// Minimum number of game ticks to hold the injected cast button on a tap.
-    pub min_cast_pulse_frames: u8,
     /// When true, emit direct Triton HID haptic pulses aligned 1:1 with cast and charge events.
     pub haptics_enabled: bool,
     /// When true (and `haptics_enabled`), emit subtle ticks when crossing zone/deadzone edges.
@@ -128,28 +74,8 @@ pub struct ModConfig {
 impl Default for ModConfig {
     fn default() -> Self {
         Self {
-            right_pad_assignment: PadAssignment::Spells,
-            left_pad_assignment: PadAssignment::SpellOverflow,
+            state: StateConfig::default(),
             cast_hand: CastHand::Auto,
-            primary_pad_max_spells: DEFAULT_PRIMARY_PAD_MAX_SPELLS,
-            primary_pad_max_consumables: DEFAULT_PRIMARY_PAD_MAX_CONSUMABLES,
-            hardswap_hand: HardswapHand::RightActive,
-            hardswap_max_weapons: DEFAULT_HARDSWAP_MAX_WEAPONS,
-            primary_pad_max_hardswaps: DEFAULT_HARDSWAP_MAX_WEAPONS,
-            trigger_mode: TriggerMode::Click,
-            lock_slot1_default_spell: true,
-            lock_slot1_default_consumable: true,
-            catalyst_heavy_casts_slot2: true,
-            rotate_spell_zones_half_step: false,
-            rotate_consumable_zones_half_step: false,
-            rotate_hardswap_zones_half_step: false,
-            center_deadzone: DEFAULT_CENTER_DEADZONE,
-            hysteresis_deg: 6.0,
-            pressure_click_threshold: DEFAULT_PRESSURE_CLICK_THRESHOLD,
-            hard_press_charge_enabled: true,
-            charge_pressure_threshold: DEFAULT_CHARGE_PRESSURE_THRESHOLD,
-            full_charge_hold_ms: DEFAULT_FULL_CHARGE_HOLD_MS,
-            min_cast_pulse_frames: 4,
             haptics_enabled: true,
             haptic_hover_ticks: true,
             haptic_strength: DEFAULT_HAPTIC_STRENGTH,
@@ -165,124 +91,66 @@ impl Default for ModConfig {
     }
 }
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-struct LegacyOverlayProbe {
-    spell_anchor_x: Option<toml::Value>,
-    spell_anchor_y: Option<toml::Value>,
-    shared_anchor_x: Option<f32>,
-    shared_anchor_y: Option<f32>,
+/// Moves `table[old]` to `table[new]`, unless `new` is already set (the newer key wins) or the
+/// legacy value has the wrong type (it stays behind and is ignored like any unknown key).
+fn rename_if_absent(
+    table: &mut toml::Table,
+    old: &str,
+    new: &str,
+    is_expected_type: fn(&toml::Value) -> bool,
+) {
+    if !table.contains_key(new)
+        && table.get(old).is_some_and(is_expected_type)
+        && let Some(value) = table.remove(old)
+    {
+        table.insert(new.to_string(), value);
+    }
 }
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-struct LegacyKeyProbe {
-    right_pad_assignment: Option<toml::Value>,
-    left_pad_assignment: Option<toml::Value>,
-    split_order: Option<String>,
-    secondary_pad_enabled: Option<bool>,
-    rotate_spell_zones_half_step: Option<toml::Value>,
-    rotate_zones_half_step: Option<bool>,
-    overlay: Option<LegacyOverlayProbe>,
+/// Rewrites keys written by older releases into their current names: `rotate_zones_half_step`,
+/// `overlay.shared_anchor_x/y`, and the `split_order` / `secondary_pad_enabled` pair that the
+/// per-pad roles replaced.
+fn migrate_legacy_keys(table: &mut toml::Table) {
+    rename_if_absent(
+        table,
+        "rotate_zones_half_step",
+        "rotate_spell_zones_half_step",
+        toml::Value::is_bool,
+    );
+    if let Some(overlay) = table.get_mut("overlay").and_then(toml::Value::as_table_mut) {
+        let is_number = |v: &toml::Value| v.is_float() || v.is_integer();
+        rename_if_absent(overlay, "shared_anchor_x", "spell_anchor_x", is_number);
+        rename_if_absent(overlay, "shared_anchor_y", "spell_anchor_y", is_number);
+    }
+    if table.contains_key("right_pad_assignment") || table.contains_key("left_pad_assignment") {
+        return;
+    }
+    let split_order = table.get("split_order").and_then(toml::Value::as_str);
+    let secondary_enabled = table.get("secondary_pad_enabled").and_then(toml::Value::as_bool);
+    if split_order.is_none() && secondary_enabled.is_none() {
+        return;
+    }
+    let secondary = if secondary_enabled.unwrap_or(true) { "SpellOverflow" } else { "Disabled" };
+    let (right, left) = if split_order == Some("LeftFirst") {
+        (secondary, "Spells")
+    } else {
+        ("Spells", secondary)
+    };
+    table.insert("right_pad_assignment".to_string(), right.into());
+    table.insert("left_pad_assignment".to_string(), left.into());
 }
 
 impl ModConfig {
-    pub fn pad_assignment(&self, side: PadSide) -> PadAssignment {
-        match side {
-            PadSide::Left => self.left_pad_assignment,
-            PadSide::Right => self.right_pad_assignment,
-        }
-    }
-
-    pub fn has_category(&self, category: PadCategory) -> bool {
-        self.left_pad_assignment.category() == Some(category)
-            || self.right_pad_assignment.category() == Some(category)
-    }
-
-    pub fn has_overflow_for(&self, category: PadCategory) -> bool {
-        let ovf = PadAssignment::overflow_for(category);
-        self.left_pad_assignment == ovf || self.right_pad_assignment == ovf
-    }
-
-    pub fn primary_spell_pad(&self) -> Option<PadSide> {
-        preferred_pad_for_category(
-            self.left_pad_assignment,
-            self.right_pad_assignment,
-            PadCategory::Spells,
-        )
-    }
-
-    pub fn to_state_config(&self) -> StateConfig {
-        StateConfig {
-            left_pad_assignment: self.left_pad_assignment,
-            right_pad_assignment: self.right_pad_assignment,
-            primary_pad_max_spells: self
-                .primary_pad_max_spells
-                .clamp(1, MAX_PRIMARY_PAD_SPELLS),
-            primary_pad_max_consumables: self
-                .primary_pad_max_consumables
-                .clamp(1, MAX_PRIMARY_PAD_CONSUMABLES),
-            hardswap_hand: self.hardswap_hand,
-            hardswap_max_weapons: self.hardswap_max_weapons.clamp(1, MAX_HARDSWAP_WEAPONS),
-            primary_pad_max_hardswaps: self
-                .primary_pad_max_hardswaps
-                .clamp(1, MAX_HARDSWAP_WEAPONS),
-            trigger_mode: self.trigger_mode,
-            lock_slot1_default_spell: self.lock_slot1_default_spell,
-            lock_slot1_default_consumable: self.lock_slot1_default_consumable,
-            catalyst_heavy_casts_slot2: self.catalyst_heavy_casts_slot2,
-            rotate_spell_zones_half_step: self.rotate_spell_zones_half_step,
-            rotate_consumable_zones_half_step: self.rotate_consumable_zones_half_step,
-            rotate_hardswap_zones_half_step: self.rotate_hardswap_zones_half_step,
-            center_deadzone: self.center_deadzone,
-            hysteresis_deg: self.hysteresis_deg,
-            pressure_click_threshold: self.pressure_click_threshold,
-            hard_press_charge_enabled: self.hard_press_charge_enabled,
-            charge_pressure_threshold: self.charge_pressure_threshold,
-            full_charge_hold_ms: self.full_charge_hold_ms,
-            min_cast_pulse_frames: self.min_cast_pulse_frames,
-        }
-    }
-
-    /// Parses a TOML config string, automatically migrating legacy `split_order`,
-    /// `secondary_pad_enabled`, `rotate_zones_half_step`, and `overlay.shared_anchor_x/y`
-    /// keys when the newer keys are not present.
+    /// Parses a TOML config string, migrating legacy keys (see [`migrate_legacy_keys`]) when the
+    /// newer keys are not present and clamping the bounded settings into range.
     pub fn from_toml_str(contents: &str) -> Result<Self, String> {
-        let mut cfg: Self = toml::from_str(contents).map_err(|e| e.to_string())?;
-        if let Ok(probe) = toml::from_str::<LegacyKeyProbe>(contents) {
-            if probe.right_pad_assignment.is_none()
-                && probe.left_pad_assignment.is_none()
-                && (probe.split_order.is_some() || probe.secondary_pad_enabled.is_some())
-            {
-                let left_first = probe.split_order.as_deref() == Some("LeftFirst");
-                let overflow_enabled = probe.secondary_pad_enabled.unwrap_or(true);
-                let (right, left) = match (left_first, overflow_enabled) {
-                    (false, true) => (PadAssignment::Spells, PadAssignment::SpellOverflow),
-                    (false, false) => (PadAssignment::Spells, PadAssignment::Disabled),
-                    (true, true) => (PadAssignment::SpellOverflow, PadAssignment::Spells),
-                    (true, false) => (PadAssignment::Disabled, PadAssignment::Spells),
-                };
-                cfg.right_pad_assignment = right;
-                cfg.left_pad_assignment = left;
-            }
-            if probe.rotate_spell_zones_half_step.is_none()
-                && let Some(legacy_rot) = probe.rotate_zones_half_step
-            {
-                cfg.rotate_spell_zones_half_step = legacy_rot;
-            }
-            if let Some(ov) = probe.overlay {
-                if ov.spell_anchor_x.is_none()
-                    && let Some(legacy_x) = ov.shared_anchor_x
-                {
-                    cfg.overlay.spell_anchor_x = legacy_x;
-                }
-                if ov.spell_anchor_y.is_none()
-                    && let Some(legacy_y) = ov.shared_anchor_y
-                {
-                    cfg.overlay.spell_anchor_y = legacy_y;
-                }
-            }
-        }
+        let mut table: toml::Table = toml::from_str(contents).map_err(|e| e.to_string())?;
+        migrate_legacy_keys(&mut table);
+        // serde reports a bad value inside the flattened `state` without its key, so check those
+        // keys through the plain struct first: its error names the key.
+        table.clone().try_into::<StateConfig>().map_err(|e| e.to_string())?;
+        let mut cfg: Self = table.try_into().map_err(|e| e.to_string())?;
+        cfg.state.sanitize();
         Ok(cfg)
     }
 
@@ -427,155 +295,99 @@ mod i32_key_map {
 
 #[cfg(test)]
 mod tests {
+    use er_sc_core::{
+        DEFAULT_HARDSWAP_MAX_WEAPONS, HardswapHand, MAX_FULL_CHARGE_HOLD_MS, MAX_HARDSWAP_WEAPONS,
+        MAX_PRIMARY_PAD_CONSUMABLES, MAX_PRIMARY_PAD_SPELLS, MIN_FULL_CHARGE_HOLD_MS,
+        PadAssignment, TriggerMode,
+    };
+
     use super::*;
+
+    #[track_caller]
+    fn assert_close(actual: f32, expected: f32) {
+        assert!((actual - expected).abs() < 1e-6, "expected {expected}, got {actual}");
+    }
 
     // Bugs caught: 0, False positives: 0
     #[test]
-    fn default_config_matches_auto_catalyst_and_per_pad_assignments() {
-        let mut cfg = ModConfig::default();
-        assert_eq!(cfg.to_state_config(), StateConfig::default());
-        assert_eq!(cfg.right_pad_assignment, PadAssignment::Spells);
-        assert_eq!(cfg.left_pad_assignment, PadAssignment::SpellOverflow);
+    fn defaults_match_the_core_state_defaults_and_documented_values() {
+        let cfg = ModConfig::default();
+        assert_eq!(cfg.state, StateConfig::default());
+        assert_eq!(cfg.state.right_pad_assignment, PadAssignment::Spells);
+        assert_eq!(cfg.state.left_pad_assignment, PadAssignment::SpellOverflow);
+        assert_eq!(cfg.state.primary_pad_max_spells, 4);
+        assert_eq!(cfg.state.primary_pad_max_consumables, 4);
+        assert_eq!(cfg.state.trigger_mode, TriggerMode::Click);
+        assert!(cfg.state.lock_slot1_default_spell);
+        assert!(cfg.state.lock_slot1_default_consumable);
+        assert!(cfg.state.catalyst_heavy_casts_slot2);
+        assert!(!cfg.state.rotate_spell_zones_half_step);
+        assert!(!cfg.state.rotate_consumable_zones_half_step);
+        assert_close(cfg.state.center_deadzone, 0.40);
+        assert_close(cfg.state.pressure_click_threshold, 0.20);
+        assert!(cfg.state.hard_press_charge_enabled);
+        assert_close(cfg.state.charge_pressure_threshold, 0.40);
+        assert_eq!(cfg.state.full_charge_hold_ms, 1800);
         assert_eq!(cfg.cast_hand, CastHand::Auto);
-        assert_eq!(cfg.primary_pad_max_spells, DEFAULT_PRIMARY_PAD_MAX_SPELLS);
-        assert_eq!(cfg.primary_pad_max_spells, 4);
-        assert_eq!(
-            cfg.primary_pad_max_consumables,
-            DEFAULT_PRIMARY_PAD_MAX_CONSUMABLES
-        );
-        assert_eq!(cfg.primary_pad_max_consumables, 4);
-        assert_eq!(cfg.trigger_mode, TriggerMode::Click);
-        assert!(cfg.lock_slot1_default_spell);
-        assert!(cfg.lock_slot1_default_consumable);
-        assert!(cfg.catalyst_heavy_casts_slot2);
-        assert!(!cfg.rotate_spell_zones_half_step);
-        assert!(!cfg.rotate_consumable_zones_half_step);
-        assert!((cfg.center_deadzone - DEFAULT_CENTER_DEADZONE).abs() < 1e-6);
-        assert!((cfg.center_deadzone - 0.40).abs() < 1e-6);
-        assert!((cfg.pressure_click_threshold - DEFAULT_PRESSURE_CLICK_THRESHOLD).abs() < 1e-6);
-        assert!((cfg.pressure_click_threshold - 0.20).abs() < 1e-6);
-        assert!(cfg.hard_press_charge_enabled);
-        assert!(
-            (cfg.charge_pressure_threshold - DEFAULT_CHARGE_PRESSURE_THRESHOLD).abs() < 1e-6
-        );
-        assert!((cfg.charge_pressure_threshold - 0.40).abs() < 1e-6);
-        assert_eq!(cfg.full_charge_hold_ms, DEFAULT_FULL_CHARGE_HOLD_MS);
         assert!(cfg.haptics_enabled);
         assert!(cfg.haptic_hover_ticks);
-        assert!((cfg.haptic_strength - DEFAULT_HAPTIC_STRENGTH).abs() < 1e-6);
+        assert_close(cfg.haptic_strength, DEFAULT_HAPTIC_STRENGTH);
         assert_eq!(cfg.settings_toggle_vk, 0x21);
-        assert!((cfg.overlay.wheel_radius_px - 110.0).abs() < 1e-6);
-        assert!((cfg.overlay.center_opacity - 0.0).abs() < 1e-6);
-        assert!((cfg.overlay.spell_anchor_x - 0.097).abs() < 1e-6);
-        assert!((cfg.overlay.spell_anchor_y - 0.791).abs() < 1e-6);
-        assert!((cfg.overlay.consumable_anchor_x - 0.097).abs() < 1e-6);
-        assert!((cfg.overlay.consumable_anchor_y - 0.893).abs() < 1e-6);
+        assert_close(cfg.overlay.wheel_radius_px, 110.0);
+        assert_close(cfg.overlay.center_opacity, 0.0);
+        assert_close(cfg.overlay.spell_anchor_x, 0.097);
+        assert_close(cfg.overlay.spell_anchor_y, 0.791);
+        assert_close(cfg.overlay.consumable_anchor_x, 0.097);
+        assert_close(cfg.overlay.consumable_anchor_y, 0.893);
+    }
 
-        cfg.right_pad_assignment = PadAssignment::Spells;
-        cfg.left_pad_assignment = PadAssignment::Consumables;
-        cfg.primary_pad_max_spells = 6;
-        cfg.primary_pad_max_consumables = 5;
-        cfg.overlay.center_opacity = 0.45;
-        cfg.overlay.spell_anchor_x = 0.111;
-        cfg.overlay.spell_anchor_y = 0.777;
-        cfg.overlay.consumable_anchor_x = 0.105;
-        cfg.overlay.consumable_anchor_y = 0.912;
-        cfg.trigger_mode = TriggerMode::HoverOnly;
-        cfg.lock_slot1_default_spell = false;
-        cfg.lock_slot1_default_consumable = false;
-        cfg.catalyst_heavy_casts_slot2 = false;
-        cfg.rotate_spell_zones_half_step = true;
-        cfg.rotate_consumable_zones_half_step = true;
-        cfg.hard_press_charge_enabled = false;
-        cfg.charge_pressure_threshold = 1.15;
-        cfg.full_charge_hold_ms = 2100;
-        cfg.haptics_enabled = false;
-        cfg.haptic_hover_ticks = false;
-        cfg.haptic_strength = 0.45;
-        Arc::make_mut(&mut cfg.custom_spell_names).insert(4000, "Custom Pebble".to_string());
-        Arc::make_mut(&mut cfg.custom_item_names).insert(1014, "Crimson Estus".to_string());
-        Arc::make_mut(&mut cfg.custom_weapon_names).insert(3_000_000, "Baemore".to_string());
-        let serialized = toml::to_string_pretty(&cfg).expect("config should serialize");
-        let parsed = ModConfig::from_toml_str(&serialized).expect("serialized config should parse");
-        assert_eq!(parsed.right_pad_assignment, PadAssignment::Spells);
-        assert_eq!(parsed.left_pad_assignment, PadAssignment::Consumables);
-        assert_eq!(parsed.cast_hand, CastHand::Auto);
-        assert_eq!(parsed.primary_pad_max_spells, 6);
-        assert_eq!(parsed.primary_pad_max_consumables, 5);
-        assert_eq!(parsed.trigger_mode, TriggerMode::HoverOnly);
-        assert!(!parsed.trigger_mode.casts_from_touchpad());
-        assert!(!parsed.lock_slot1_default_spell);
-        assert!(!parsed.lock_slot1_default_consumable);
-        assert!(!parsed.to_state_config().lock_slot1_default_spell);
-        assert!(!parsed.to_state_config().lock_slot1_default_consumable);
-        assert!(!parsed.catalyst_heavy_casts_slot2);
-        assert!(!parsed.to_state_config().catalyst_heavy_casts_slot2);
-        assert!(parsed.rotate_spell_zones_half_step);
-        assert!(parsed.rotate_consumable_zones_half_step);
-        assert!(parsed.to_state_config().rotate_spell_zones_half_step);
-        assert!(parsed.to_state_config().rotate_consumable_zones_half_step);
-        assert!(!parsed.hard_press_charge_enabled);
-        assert!((parsed.charge_pressure_threshold - 1.15).abs() < 1e-6);
-        assert_eq!(parsed.full_charge_hold_ms, 2100);
-        assert!(!parsed.haptics_enabled);
-        assert!(!parsed.haptic_hover_ticks);
-        assert!((parsed.haptic_strength - 0.45).abs() < 1e-6);
-        assert!((parsed.overlay.center_opacity - 0.45).abs() < 1e-6);
-        assert!((parsed.overlay.spell_anchor_x - 0.111).abs() < 1e-6);
-        assert!((parsed.overlay.spell_anchor_y - 0.777).abs() < 1e-6);
-        assert!((parsed.overlay.consumable_anchor_x - 0.105).abs() < 1e-6);
-        assert!((parsed.overlay.consumable_anchor_y - 0.912).abs() < 1e-6);
-        let parsed_state = parsed.to_state_config();
-        assert_eq!(parsed_state.trigger_mode, TriggerMode::HoverOnly);
-        assert!(!parsed_state.hard_press_charge_enabled);
-        assert!((parsed_state.charge_pressure_threshold - 1.15).abs() < 1e-6);
-        assert_eq!(parsed_state.full_charge_hold_ms, 2100);
-        assert_eq!(
-            parsed.custom_spell_names.get(&4000).map(String::as_str),
-            Some("Custom Pebble")
-        );
-        assert_eq!(
-            parsed.custom_item_names.get(&1014).map(String::as_str),
-            Some("Crimson Estus")
-        );
-        assert_eq!(
-            parsed.custom_weapon_names.get(&3_000_000).map(String::as_str),
-            Some("Baemore")
-        );
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn out_of_range_settings_are_clamped_on_load() {
+        let low = ModConfig::from_toml_str(
+            "primary_pad_max_spells = 0\nprimary_pad_max_consumables = 0\nhardswap_max_weapons = 0\nprimary_pad_max_hardswaps = 0\ncenter_deadzone = -1.0\nfull_charge_hold_ms = 5\n",
+        )
+        .expect("out-of-range values should load");
+        assert_eq!(low.state.primary_pad_max_spells, 1);
+        assert_eq!(low.state.primary_pad_max_consumables, 1);
+        assert_eq!(low.state.hardswap_max_weapons, 1);
+        assert_eq!(low.state.primary_pad_max_hardswaps, 1);
+        assert_close(low.state.center_deadzone, 0.0);
+        assert_eq!(low.state.full_charge_hold_ms, MIN_FULL_CHARGE_HOLD_MS);
 
-        // Legacy config files containing removed keys still load cleanly.
-        let legacy_toml = "cast_hand = \"Auto\"\ncenter_deadzone = 0.24\nswitch_spell_on_hover = true\nright_pad_layout = \"Radial8\"\nleft_pad_layout = \"Radial4\"\n";
-        let legacy = ModConfig::from_toml_str(legacy_toml)
-            .expect("legacy config keys should be ignored cleanly");
-        assert_eq!(legacy.right_pad_assignment, PadAssignment::Spells);
-        assert_eq!(legacy.left_pad_assignment, PadAssignment::SpellOverflow);
-        assert_eq!(legacy.primary_pad_max_spells, DEFAULT_PRIMARY_PAD_MAX_SPELLS);
-        assert!((legacy.center_deadzone - 0.24).abs() < 1e-6);
-        assert_eq!(legacy.trigger_mode, TriggerMode::Click);
-        assert!((legacy.overlay.center_opacity - 0.0).abs() < 1e-6);
+        let high = ModConfig::from_toml_str(
+            "primary_pad_max_spells = 99\nprimary_pad_max_consumables = 99\nhardswap_max_weapons = 99\nprimary_pad_max_hardswaps = 99\ncenter_deadzone = 5.0\nfull_charge_hold_ms = 99999\n",
+        )
+        .expect("out-of-range values should load");
+        assert_eq!(high.state.primary_pad_max_spells, MAX_PRIMARY_PAD_SPELLS);
+        assert_eq!(high.state.primary_pad_max_consumables, MAX_PRIMARY_PAD_CONSUMABLES);
+        assert_eq!(high.state.hardswap_max_weapons, MAX_HARDSWAP_WEAPONS);
+        assert_eq!(high.state.primary_pad_max_hardswaps, MAX_HARDSWAP_WEAPONS);
+        assert_close(high.state.center_deadzone, 0.75);
+        assert_eq!(high.state.full_charge_hold_ms, MAX_FULL_CHARGE_HOLD_MS);
+    }
 
-        // Out-of-range primary_pad_max_spells & consumables clamp safely in StateConfig.
-        let mut clamped = ModConfig {
-            primary_pad_max_spells: 0,
-            primary_pad_max_consumables: 0,
-            ..Default::default()
-        };
-        assert_eq!(clamped.to_state_config().primary_pad_max_spells, 1);
-        assert_eq!(clamped.to_state_config().primary_pad_max_consumables, 1);
-        clamped.primary_pad_max_spells = 99;
-        clamped.primary_pad_max_consumables = 99;
-        assert_eq!(
-            clamped.to_state_config().primary_pad_max_spells,
-            MAX_PRIMARY_PAD_SPELLS
-        );
-        assert_eq!(
-            clamped.to_state_config().primary_pad_max_consumables,
-            MAX_PRIMARY_PAD_CONSUMABLES
-        );
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn invalid_values_are_reported_with_their_key() {
+        for (contents, key) in [
+            ("trigger_mode = \"Bogus\"\n", "trigger_mode"),
+            ("primary_pad_max_spells = -3\n", "primary_pad_max_spells"),
+            ("cast_hand = \"NotAValidHand\"\n", "cast_hand"),
+            ("[overlay]\nopacity = \"x\"\n", "overlay.opacity"),
+        ] {
+            let err =
+                ModConfig::from_toml_str(contents).expect_err("an invalid value must be rejected");
+            assert!(err.contains(key), "error should name `{key}`: {err}");
+        }
+    }
 
-        let dup_toml = "[custom_spell_names]\n4000 = \"A\"\n04000 = \"B\"\n";
-        let dup_err = ModConfig::from_toml_str(dup_toml)
-            .expect_err("duplicate numeric spell IDs must be rejected");
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn duplicate_numeric_custom_spell_ids_are_rejected() {
+        let dup_err =
+            ModConfig::from_toml_str("[custom_spell_names]\n4000 = \"A\"\n04000 = \"B\"\n")
+                .expect_err("duplicate numeric spell IDs must be rejected");
         assert!(dup_err.contains("duplicate ID 4000"), "{dup_err}");
     }
 
@@ -628,6 +440,8 @@ mod tests {
     // Bugs caught: 0, False positives: 0
     #[test]
     fn released_default_config_loads_as_defaults() {
+        // If a default is changed on purpose later, expect the released value for that field
+        // here instead of editing the fixture.
         let loaded = ModConfig::from_toml_str(RELEASED_DEFAULT_TOML)
             .expect("released default config should load");
         assert_eq!(loaded, ModConfig::default());
@@ -635,10 +449,76 @@ mod tests {
 
     // Bugs caught: 0, False positives: 0
     #[test]
+    fn released_custom_config_loads_every_value() {
+        let loaded = ModConfig::from_toml_str(RELEASED_CUSTOM_TOML)
+            .expect("released custom config should load");
+        let expected = ModConfig {
+            state: StateConfig {
+                left_pad_assignment: PadAssignment::Consumables,
+                right_pad_assignment: PadAssignment::Hardswaps,
+                primary_pad_max_spells: 7,
+                primary_pad_max_consumables: 3,
+                hardswap_hand: HardswapHand::MatchPad,
+                hardswap_max_weapons: 9,
+                primary_pad_max_hardswaps: 6,
+                trigger_mode: TriggerMode::HoverOnly,
+                lock_slot1_default_spell: false,
+                lock_slot1_default_consumable: false,
+                catalyst_heavy_casts_slot2: false,
+                rotate_spell_zones_half_step: true,
+                rotate_consumable_zones_half_step: true,
+                rotate_hardswap_zones_half_step: true,
+                center_deadzone: 0.33,
+                hysteresis_deg: 4.5,
+                pressure_click_threshold: 0.35,
+                hard_press_charge_enabled: false,
+                charge_pressure_threshold: 1.15,
+                full_charge_hold_ms: 2100,
+                min_cast_pulse_frames: 6,
+            },
+            cast_hand: CastHand::Left,
+            haptics_enabled: false,
+            haptic_hover_ticks: false,
+            haptic_strength: 0.45,
+            split_sprint_dodge: true,
+            sprint_back_paddle: BackPaddle::L4,
+            toggle_sprint: true,
+            settings_toggle_vk: 0x22,
+            overlay: OverlayConfig {
+                enabled: false,
+                always_show: true,
+                fade_out_ms: 400,
+                wheel_radius_px: 96.5,
+                pad_corner_ratio: 0.21,
+                opacity: 0.8,
+                center_opacity: 0.45,
+                spell_anchor_x: 0.111,
+                spell_anchor_y: 0.777,
+                consumable_anchor_x: 0.105,
+                consumable_anchor_y: 0.912,
+                right_weapon_anchor_x: 0.155,
+                right_weapon_anchor_y: 0.85,
+                left_weapon_anchor_x: 0.06,
+                left_weapon_anchor_y: 0.848,
+                right_anchor_x: 0.7,
+                right_anchor_y: 0.6,
+                left_anchor_x: 0.3,
+                left_anchor_y: 0.65,
+                show_fp_cost: false,
+                show_slot_badges: false,
+            },
+            custom_spell_names: Arc::new(BTreeMap::from([(4000, "Custom Pebble".to_string())])),
+            custom_item_names: Arc::new(BTreeMap::from([(1014, "Crimson Estus".to_string())])),
+            custom_weapon_names: Arc::new(BTreeMap::from([(3_000_000, "Baemore".to_string())])),
+        };
+        assert_eq!(loaded, expected);
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
     fn released_configs_save_back_to_the_same_keys_and_values() {
         for released in [RELEASED_DEFAULT_TOML, RELEASED_CUSTOM_TOML] {
-            let loaded =
-                ModConfig::from_toml_str(released).expect("released config should load");
+            let loaded = ModConfig::from_toml_str(released).expect("released config should load");
             // Same flat key names, same tables, same values: only the key order may differ.
             assert_eq!(saved_table(&loaded), parse_table(released));
         }
@@ -704,6 +584,14 @@ mod tests {
         let loaded = ModConfig::from_toml_str(&text)
             .unwrap_or_else(|e| panic!("unknown keys should be ignored: {e}\n{text}"));
         assert_eq!(saved_table(&loaded), custom);
+
+        let legacy = ModConfig::from_toml_str(
+            "cast_hand = \"Auto\"\ncenter_deadzone = 0.24\nswitch_spell_on_hover = true\nright_pad_layout = \"Radial8\"\nleft_pad_layout = \"Radial4\"\n",
+        )
+        .expect("legacy config keys should be ignored cleanly");
+        let mut expected = ModConfig::default();
+        expected.state.center_deadzone = 0.24;
+        assert_eq!(legacy, expected);
     }
 
     // Bugs caught: 0, False positives: 0
@@ -716,7 +604,12 @@ mod tests {
         for released in [RELEASED_DEFAULT_TOML, RELEASED_CUSTOM_TOML] {
             let cfg = ModConfig::from_toml_str(released).expect("released config should load");
             let pretty = toml::to_string_pretty(&cfg).expect("config should serialize");
-            for table in ["[overlay]", "[custom_spell_names]", "[custom_item_names]", "[custom_weapon_names]"] {
+            for table in [
+                "[overlay]",
+                "[custom_spell_names]",
+                "[custom_item_names]",
+                "[custom_weapon_names]",
+            ] {
                 assert!(pretty.contains(table), "missing {table} in:\n{pretty}");
             }
             assert_eq!(ModConfig::from_toml_str(&pretty).expect("saved text should load"), cfg);
@@ -734,16 +627,14 @@ mod tests {
         let path = dir.join("er-steamcontroller.toml");
         fs::write(&path, "cast_hand = \"Left\"\n").expect("should seed existing config");
 
-        let mut cfg = ModConfig {
-            primary_pad_max_spells: 7,
-            ..Default::default()
-        };
+        let mut cfg = ModConfig::default();
+        cfg.state.primary_pad_max_spells = 7;
         Arc::make_mut(&mut cfg.custom_item_names).insert(1014, "Crimson Estus".to_string());
         cfg.save(&path).expect("save over an existing file should succeed");
 
         let reloaded = ModConfig::load_or_create(&path).expect("saved config should load");
         assert_eq!(reloaded.cast_hand, CastHand::Auto);
-        assert_eq!(reloaded.primary_pad_max_spells, 7);
+        assert_eq!(reloaded.state.primary_pad_max_spells, 7);
         assert_eq!(
             reloaded.custom_item_names.get(&1014).map(String::as_str),
             Some("Crimson Estus")
@@ -805,54 +696,54 @@ mod tests {
             "split_order = \"RightFirst\"\nsecondary_pad_enabled = false\nrotate_zones_half_step = true\n",
         )
         .expect("legacy right-first disabled should parse");
-        assert_eq!(m1.right_pad_assignment, PadAssignment::Spells);
-        assert_eq!(m1.left_pad_assignment, PadAssignment::Disabled);
-        assert!(m1.rotate_spell_zones_half_step);
-        assert!(!m1.rotate_consumable_zones_half_step);
+        assert_eq!(m1.state.right_pad_assignment, PadAssignment::Spells);
+        assert_eq!(m1.state.left_pad_assignment, PadAssignment::Disabled);
+        assert!(m1.state.rotate_spell_zones_half_step);
+        assert!(!m1.state.rotate_consumable_zones_half_step);
 
         // LeftFirst + secondary enabled -> Left = Spells, Right = SpellOverflow.
         let m2 = ModConfig::from_toml_str(
             "split_order = \"LeftFirst\"\nsecondary_pad_enabled = true\n",
         )
         .expect("legacy left-first enabled should parse");
-        assert_eq!(m2.left_pad_assignment, PadAssignment::Spells);
-        assert_eq!(m2.right_pad_assignment, PadAssignment::SpellOverflow);
+        assert_eq!(m2.state.left_pad_assignment, PadAssignment::Spells);
+        assert_eq!(m2.state.right_pad_assignment, PadAssignment::SpellOverflow);
 
         // LeftFirst + secondary disabled -> Left = Spells, Right = Disabled.
         let m3 = ModConfig::from_toml_str(
             "split_order = \"LeftFirst\"\nsecondary_pad_enabled = false\n",
         )
         .expect("legacy left-first disabled should parse");
-        assert_eq!(m3.left_pad_assignment, PadAssignment::Spells);
-        assert_eq!(m3.right_pad_assignment, PadAssignment::Disabled);
+        assert_eq!(m3.state.left_pad_assignment, PadAssignment::Spells);
+        assert_eq!(m3.state.right_pad_assignment, PadAssignment::Disabled);
 
         // Explicit new per-pad keys take precedence over lingering legacy keys.
         let m4 = ModConfig::from_toml_str(
             "right_pad_assignment = \"Consumables\"\nleft_pad_assignment = \"Spells\"\nsplit_order = \"RightFirst\"\nsecondary_pad_enabled = false\nrotate_spell_zones_half_step = false\nrotate_zones_half_step = true\n",
         )
         .expect("explicit new keys should override legacy keys");
-        assert_eq!(m4.right_pad_assignment, PadAssignment::Consumables);
-        assert_eq!(m4.left_pad_assignment, PadAssignment::Spells);
-        assert!(!m4.rotate_spell_zones_half_step);
+        assert_eq!(m4.state.right_pad_assignment, PadAssignment::Consumables);
+        assert_eq!(m4.state.left_pad_assignment, PadAssignment::Spells);
+        assert!(!m4.state.rotate_spell_zones_half_step);
 
         // Partial legacy configs: secondary_pad_enabled alone, rotate alone, and single new key + legacy.
         let m5 = ModConfig::from_toml_str("secondary_pad_enabled = false\n")
             .expect("secondary_pad_enabled alone should migrate");
-        assert_eq!(m5.right_pad_assignment, PadAssignment::Spells);
-        assert_eq!(m5.left_pad_assignment, PadAssignment::Disabled);
+        assert_eq!(m5.state.right_pad_assignment, PadAssignment::Spells);
+        assert_eq!(m5.state.left_pad_assignment, PadAssignment::Disabled);
 
         let m6 = ModConfig::from_toml_str("rotate_zones_half_step = true\n")
             .expect("rotate_zones_half_step alone should migrate");
-        assert_eq!(m6.right_pad_assignment, PadAssignment::Spells);
-        assert_eq!(m6.left_pad_assignment, PadAssignment::SpellOverflow);
-        assert!(m6.rotate_spell_zones_half_step);
+        assert_eq!(m6.state.right_pad_assignment, PadAssignment::Spells);
+        assert_eq!(m6.state.left_pad_assignment, PadAssignment::SpellOverflow);
+        assert!(m6.state.rotate_spell_zones_half_step);
 
         let m7 = ModConfig::from_toml_str(
             "left_pad_assignment = \"Consumables\"\nsplit_order = \"LeftFirst\"\nsecondary_pad_enabled = false\n",
         )
         .expect("single new key skips legacy pad migration");
-        assert_eq!(m7.left_pad_assignment, PadAssignment::Consumables);
-        assert_eq!(m7.right_pad_assignment, PadAssignment::Spells);
+        assert_eq!(m7.state.left_pad_assignment, PadAssignment::Consumables);
+        assert_eq!(m7.state.right_pad_assignment, PadAssignment::Spells);
 
         // Legacy overlay.shared_anchor_x/y migrate into spell_anchor_x/y when absent,
         // while explicit spell_anchor_x/y take precedence.
@@ -860,17 +751,31 @@ mod tests {
             "[overlay]\nshared_anchor_x = 0.145\nshared_anchor_y = 0.805\n",
         )
         .expect("legacy shared_anchor should migrate");
-        assert!((m8.overlay.spell_anchor_x - 0.145).abs() < 1e-6);
-        assert!((m8.overlay.spell_anchor_y - 0.805).abs() < 1e-6);
-        assert!((m8.overlay.consumable_anchor_x - 0.097).abs() < 1e-6);
-        assert!((m8.overlay.consumable_anchor_y - 0.893).abs() < 1e-6);
+        assert_close(m8.overlay.spell_anchor_x, 0.145);
+        assert_close(m8.overlay.spell_anchor_y, 0.805);
+        assert_close(m8.overlay.consumable_anchor_x, 0.097);
+        assert_close(m8.overlay.consumable_anchor_y, 0.893);
 
         let m9 = ModConfig::from_toml_str(
             "[overlay]\nshared_anchor_x = 0.145\nspell_anchor_x = 0.222\nshared_anchor_y = 0.805\n",
         )
         .expect("explicit spell_anchor_x should override legacy shared_anchor_x");
-        assert!((m9.overlay.spell_anchor_x - 0.222).abs() < 1e-6);
-        assert!((m9.overlay.spell_anchor_y - 0.805).abs() < 1e-6);
+        assert_close(m9.overlay.spell_anchor_x, 0.222);
+        assert_close(m9.overlay.spell_anchor_y, 0.805);
+    }
+
+    // Bugs caught: 1, False positives: 0
+    #[test]
+    fn mistyped_legacy_key_is_ignored_without_blocking_other_migrations() {
+        let cfg = ModConfig::from_toml_str(
+            "rotate_zones_half_step = \"yes\"\nsecondary_pad_enabled = false\n[overlay]\nshared_anchor_x = 0.145\nshared_anchor_y = \"low\"\n",
+        )
+        .expect("a mistyped legacy key should be ignored like any unknown key");
+        assert_eq!(cfg.state.right_pad_assignment, PadAssignment::Spells);
+        assert_eq!(cfg.state.left_pad_assignment, PadAssignment::Disabled);
+        assert!(!cfg.state.rotate_spell_zones_half_step);
+        assert_close(cfg.overlay.spell_anchor_x, 0.145);
+        assert_close(cfg.overlay.spell_anchor_y, 0.791);
     }
 
     // Bugs caught: 0, False positives: 0
@@ -956,14 +861,14 @@ mod tests {
     #[test]
     fn hardswap_config_defaults_and_toml_round_trip() {
         let def = ModConfig::default();
-        assert_eq!(def.hardswap_hand, HardswapHand::RightActive);
-        assert_eq!(def.hardswap_max_weapons, DEFAULT_HARDSWAP_MAX_WEAPONS);
-        assert_eq!(def.primary_pad_max_hardswaps, DEFAULT_HARDSWAP_MAX_WEAPONS);
-        assert!(!def.rotate_hardswap_zones_half_step);
-        assert!((def.overlay.right_weapon_anchor_x - 0.146).abs() < 1e-6);
-        assert!((def.overlay.right_weapon_anchor_y - 0.841).abs() < 1e-6);
-        assert!((def.overlay.left_weapon_anchor_x - 0.047).abs() < 1e-6);
-        assert!((def.overlay.left_weapon_anchor_y - 0.841).abs() < 1e-6);
+        assert_eq!(def.state.hardswap_hand, HardswapHand::RightActive);
+        assert_eq!(def.state.hardswap_max_weapons, DEFAULT_HARDSWAP_MAX_WEAPONS);
+        assert_eq!(def.state.primary_pad_max_hardswaps, DEFAULT_HARDSWAP_MAX_WEAPONS);
+        assert!(!def.state.rotate_hardswap_zones_half_step);
+        assert_close(def.overlay.right_weapon_anchor_x, 0.146);
+        assert_close(def.overlay.right_weapon_anchor_y, 0.841);
+        assert_close(def.overlay.left_weapon_anchor_x, 0.047);
+        assert_close(def.overlay.left_weapon_anchor_y, 0.841);
 
         let custom = ModConfig::from_toml_str(
             "right_pad_assignment = \"Hardswaps\"\n\
@@ -979,20 +884,14 @@ mod tests {
              left_weapon_anchor_y = 0.848\n",
         )
         .expect("Hardswaps TOML config should parse cleanly");
-        assert_eq!(custom.right_pad_assignment, PadAssignment::Hardswaps);
-        assert_eq!(custom.left_pad_assignment, PadAssignment::HardswapOverflow);
-        assert_eq!(custom.hardswap_hand, HardswapHand::MatchPad);
-        assert_eq!(custom.hardswap_max_weapons, 8);
-        assert_eq!(custom.primary_pad_max_hardswaps, 5);
-        assert!(custom.rotate_hardswap_zones_half_step);
-        assert!((custom.overlay.right_weapon_anchor_x - 0.155).abs() < 1e-6);
-        assert!((custom.overlay.left_weapon_anchor_x - 0.060).abs() < 1e-6);
-
-        let state_cfg = custom.to_state_config();
-        assert_eq!(state_cfg.hardswap_hand, HardswapHand::MatchPad);
-        assert_eq!(state_cfg.hardswap_max_weapons, 8);
-        assert_eq!(state_cfg.primary_pad_max_hardswaps, 5);
-        assert!(state_cfg.rotate_hardswap_zones_half_step);
+        assert_eq!(custom.state.right_pad_assignment, PadAssignment::Hardswaps);
+        assert_eq!(custom.state.left_pad_assignment, PadAssignment::HardswapOverflow);
+        assert_eq!(custom.state.hardswap_hand, HardswapHand::MatchPad);
+        assert_eq!(custom.state.hardswap_max_weapons, 8);
+        assert_eq!(custom.state.primary_pad_max_hardswaps, 5);
+        assert!(custom.state.rotate_hardswap_zones_half_step);
+        assert_close(custom.overlay.right_weapon_anchor_x, 0.155);
+        assert_close(custom.overlay.left_weapon_anchor_x, 0.060);
     }
 
     // Bugs caught: 0, False positives: 0

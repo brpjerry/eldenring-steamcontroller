@@ -31,6 +31,9 @@ pub const DEFAULT_TRACKPAD_CORNER_RATIO: f32 = 0.18;
 /// casting a spell, while framing Elden Ring's stock bottom-left top spell slot.
 pub const DEFAULT_CENTER_DEADZONE: f32 = 0.40;
 
+/// Largest normalized center deadzone radius a config may hold.
+pub const MAX_CENTER_DEADZONE: f32 = 0.75;
+
 /// Radial hysteresis applied when exiting an already-hovered zone inward toward the center
 /// deadzone, preventing boundary jitter from flickering between `None` and `Some(zone)`.
 const DEADZONE_RADIAL_HYSTERESIS: f32 = 0.03;
@@ -327,12 +330,14 @@ pub struct PadZoneSpec {
 ///
 /// Rules:
 /// - If `pad` is not assigned to `category` (or is `Disabled`), returns `(0, 0)`.
-/// - Primary + Overflow of the same category: primary receives `0..min(available, cap)` and
-///   overflow receives `min(available, cap)..available`.
+/// - Primary + Overflow of the same category: primary receives `0..min(available, primary_max)`
+///   and overflow receives `min(available, primary_max)..available`.
 /// - Primary WITHOUT a matching Overflow pad: primary receives **all** `0..available` slots
 ///   (never silently drops extra slots).
-/// - Overflow WITHOUT a matching Primary pad: receives `min(available, cap)..available`.
+/// - Overflow WITHOUT a matching Primary pad: receives `min(available, primary_max)..available`.
 /// - Duplicate identical roles on both pads mirror the same slice.
+///
+/// `primary_max` is used as given; `StateConfig::sanitize` keeps the configured caps in range.
 pub fn pad_category_slot_slice(
     pad: PadSide,
     left_assignment: PadAssignment,
@@ -340,7 +345,6 @@ pub fn pad_category_slot_slice(
     category: PadCategory,
     available_count: usize,
     primary_max: usize,
-    max_cap: usize,
 ) -> (usize, usize) {
     let (mine, other) = match pad {
         PadSide::Left => (left_assignment, right_assignment),
@@ -349,15 +353,14 @@ pub fn pad_category_slot_slice(
     if mine.category() != Some(category) {
         return (0, 0);
     }
-    let cap = primary_max.clamp(1, max_cap.max(1));
     if mine.is_primary() {
         if other == PadAssignment::overflow_for(category) {
-            (0, available_count.min(cap))
+            (0, available_count.min(primary_max))
         } else {
             (0, available_count)
         }
     } else {
-        let start = available_count.min(cap);
+        let start = available_count.min(primary_max);
         (start, available_count.saturating_sub(start))
     }
 }
@@ -384,7 +387,6 @@ pub fn pad_spell_indices(
         PadCategory::Spells,
         wheel_spells.len(),
         primary_pad_max_spells,
-        MAX_PRIMARY_PAD_SPELLS,
     );
     wheel_spells[slice_start..slice_start + slice_len].to_vec()
 }
@@ -409,7 +411,6 @@ pub fn pad_consumable_indices(
         PadCategory::Consumables,
         wheel_items.len(),
         primary_pad_max_consumables,
-        MAX_PRIMARY_PAD_CONSUMABLES,
     );
     wheel_items[slice_start..slice_start + slice_len].to_vec()
 }
@@ -425,7 +426,7 @@ pub fn pad_hardswap_indices(
     hardswap_max_weapons: usize,
     primary_pad_max_hardswaps: usize,
 ) -> Vec<usize> {
-    let pool_len = recent_weapon_count.min(hardswap_max_weapons.clamp(1, MAX_HARDSWAP_WEAPONS));
+    let pool_len = recent_weapon_count.min(hardswap_max_weapons);
     let (slice_start, slice_len) = pad_category_slot_slice(
         pad,
         left_assignment,
@@ -433,7 +434,6 @@ pub fn pad_hardswap_indices(
         PadCategory::Hardswaps,
         pool_len,
         primary_pad_max_hardswaps,
-        MAX_HARDSWAP_WEAPONS,
     );
     (slice_start..slice_start + slice_len).collect()
 }
@@ -541,15 +541,14 @@ pub fn resolve_zone(
     }
 
     let radius = sample.radius();
-    let deadzone = center_deadzone.clamp(0.0, 0.75);
     let has_valid_prev = previous_zone.is_some_and(|p| p < zone_count);
     let effective_deadzone = if has_valid_prev {
-        let margin = DEADZONE_RADIAL_HYSTERESIS.min(deadzone * 0.25);
-        deadzone - margin
+        let margin = DEADZONE_RADIAL_HYSTERESIS.min(center_deadzone * 0.25);
+        center_deadzone - margin
     } else {
-        deadzone
+        center_deadzone
     };
-    if deadzone > 0.0 && radius < effective_deadzone {
+    if center_deadzone > 0.0 && radius < effective_deadzone {
         return None;
     }
     if radius == 0.0 {
@@ -1341,7 +1340,6 @@ mod tests {
                 PadCategory::Spells,
                 6,
                 4,
-                MAX_PRIMARY_PAD_SPELLS
             ),
             (0, 4)
         );
@@ -1353,7 +1351,6 @@ mod tests {
                 PadCategory::Spells,
                 6,
                 4,
-                MAX_PRIMARY_PAD_SPELLS
             ),
             (4, 2)
         );
@@ -1373,7 +1370,6 @@ mod tests {
                     PadCategory::Spells,
                     10,
                     4,
-                    MAX_PRIMARY_PAD_SPELLS
                 ),
                 (0, 10),
                 "primary Spells without SpellOverflow should stay uncapped when Left={other:?}"
@@ -1393,7 +1389,6 @@ mod tests {
                     PadCategory::Consumables,
                     8,
                     4,
-                    MAX_PRIMARY_PAD_CONSUMABLES
                 ),
                 (0, 8),
                 "primary Consumables without ConsumableOverflow should stay uncapped when Right={other:?}"
@@ -1409,7 +1404,6 @@ mod tests {
                 PadCategory::Spells,
                 6,
                 4,
-                MAX_PRIMARY_PAD_SPELLS
             ),
             (0, 4)
         );
@@ -1421,7 +1415,6 @@ mod tests {
                 PadCategory::Spells,
                 6,
                 4,
-                MAX_PRIMARY_PAD_SPELLS
             ),
             (4, 2)
         );
@@ -1435,7 +1428,6 @@ mod tests {
                 PadCategory::Spells,
                 6,
                 4,
-                MAX_PRIMARY_PAD_SPELLS
             ),
             (4, 2)
         );
@@ -1449,59 +1441,8 @@ mod tests {
                 PadCategory::Spells,
                 2,
                 8,
-                MAX_PRIMARY_PAD_SPELLS
             ),
             (2, 0)
-        );
-
-        // Cap clamps cleanly to 1..=max_cap.
-        assert_eq!(
-            pad_category_slot_slice(
-                PadSide::Right,
-                PadAssignment::SpellOverflow,
-                PadAssignment::Spells,
-                PadCategory::Spells,
-                5,
-                0,
-                MAX_PRIMARY_PAD_SPELLS
-            ),
-            (0, 1)
-        );
-        assert_eq!(
-            pad_category_slot_slice(
-                PadSide::Left,
-                PadAssignment::SpellOverflow,
-                PadAssignment::Spells,
-                PadCategory::Spells,
-                5,
-                0,
-                MAX_PRIMARY_PAD_SPELLS
-            ),
-            (1, 4)
-        );
-        assert_eq!(
-            pad_category_slot_slice(
-                PadSide::Right,
-                PadAssignment::SpellOverflow,
-                PadAssignment::Spells,
-                PadCategory::Spells,
-                14,
-                99,
-                MAX_PRIMARY_PAD_SPELLS
-            ),
-            (0, 12)
-        );
-        assert_eq!(
-            pad_category_slot_slice(
-                PadSide::Left,
-                PadAssignment::SpellOverflow,
-                PadAssignment::Spells,
-                PadCategory::Spells,
-                14,
-                99,
-                MAX_PRIMARY_PAD_SPELLS
-            ),
-            (12, 2)
         );
 
         // Exhaustively verify every one of the 49 (left, right) pairings across all 3 categories:
@@ -1516,11 +1457,6 @@ mod tests {
                     PadCategory::Consumables,
                     PadCategory::Hardswaps,
                 ] {
-                    let max_cap = match cat {
-                        PadCategory::Spells => MAX_PRIMARY_PAD_SPELLS,
-                        PadCategory::Consumables => MAX_PRIMARY_PAD_CONSUMABLES,
-                        PadCategory::Hardswaps => MAX_HARDSWAP_WEAPONS,
-                    };
                     let total = 7;
                     let cap = 4;
                     let (ls, ll) = pad_category_slot_slice(
@@ -1530,7 +1466,6 @@ mod tests {
                         cat,
                         total,
                         cap,
-                        max_cap,
                     );
                     let (rs, rl) = pad_category_slot_slice(
                         PadSide::Right,
@@ -1539,7 +1474,6 @@ mod tests {
                         cat,
                         total,
                         cap,
-                        max_cap,
                     );
                     assert!(ls + ll <= total);
                     assert!(rs + rl <= total);
@@ -2645,29 +2579,6 @@ mod tests {
                 4,
             ),
             vec![4, 5, 6]
-        );
-        // hardswap_max_weapons clamps cleanly to 1..=10.
-        assert_eq!(
-            pad_hardswap_indices(
-                PadSide::Right,
-                PadAssignment::Disabled,
-                PadAssignment::Hardswaps,
-                10,
-                0,
-                4,
-            ),
-            vec![0]
-        );
-        assert_eq!(
-            pad_hardswap_indices(
-                PadSide::Right,
-                PadAssignment::Disabled,
-                PadAssignment::Hardswaps,
-                10,
-                99,
-                4,
-            ),
-            (0..10).collect::<Vec<_>>()
         );
         // Default 4/4 split gives empty overflow, and fewer owned weapons than max_weapons shrinks pool.
         assert!(
