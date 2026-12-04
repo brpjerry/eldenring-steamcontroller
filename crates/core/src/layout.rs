@@ -2230,8 +2230,8 @@ mod tests {
         }
 
         // Default Right Armament slot (0.146, 0.841) stays unshifted at default size, while the
-        // Left Armament slot (0.047, 0.841) is clamped right just enough to keep the left edge
-        // inside the viewport without shifting Y.
+        // Left Armament slot (0.047, 0.841) is clamped right just enough to keep the West icon
+        // inside the viewport without shifting Y (README quotes these numbers).
         let layout4 = compute_icon_layout(
             &dynamic_zones(4, false),
             half,
@@ -2251,12 +2251,32 @@ mod tests {
         let clamped_lh =
             clamp_wheel_center_to_viewport(left_wep_anchor, half, &layout4, disp_w, disp_h, scale);
         assert!(
-            clamped_lh[0] > left_wep_anchor[0] && clamped_lh[0] - half >= 4.0 - 1e-3,
-            "Left Armament default anchor should clamp right to stay on-screen: got {clamped_lh:?}"
+            (clamped_lh[0] - 132.0).abs() < 1.0,
+            "Left Armament at size 110 should clamp to x ~= 132 px (0.069): got {clamped_lh:?}"
         );
         assert!(
             (clamped_lh[1] - left_wep_anchor[1]).abs() < 1e-4,
             "Left Armament default Y should stay unshifted: got {clamped_lh:?}"
+        );
+        let small_half = 70.0_f32;
+        let layout4_small = compute_icon_layout(
+            &dynamic_zones(4, false),
+            small_half,
+            small_half * DEFAULT_CENTER_DEADZONE,
+            DEFAULT_TRACKPAD_CORNER_RATIO,
+            scale,
+        );
+        let clamped_lh_small = clamp_wheel_center_to_viewport(
+            left_wep_anchor,
+            small_half,
+            &layout4_small,
+            disp_w,
+            disp_h,
+            scale,
+        );
+        assert!(
+            (clamped_lh_small[0] - left_wep_anchor[0]).abs() < 1e-4,
+            "Left Armament at size 70 should sit on its anchor: got {clamped_lh_small:?}"
         );
 
         // Degenerate tiny viewport centers gracefully without panicking or inverting clamp bounds.
