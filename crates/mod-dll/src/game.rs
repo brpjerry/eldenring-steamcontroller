@@ -980,7 +980,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         haptics_enabled: cfg.haptics_enabled,
         hover_ticks_enabled: cfg.haptic_hover_ticks,
     }) {
-        shared.send_haptic(pad, event, cfg.haptic_strength);
+        shared.send_haptic(pad, event, cfg.haptic_strength, Some(local.hid_generation));
     }
 
     let sprint_action = if cfg.split_sprint_dodge {

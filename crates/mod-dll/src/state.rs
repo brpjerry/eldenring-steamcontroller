@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 
 use er_sc_core::{
     BackPaddles, CatalystCapabilities, HapticEvent, PadSample, PadSide, ParsedReport, SprintState,
-    TouchpadState, WeaponStance, is_triton_pid,
+    TouchpadState, WeaponStance, encode_triton_haptic_command, haptic_strength_to_gain_db,
+    is_triton_pid,
 };
 
 use crate::config::ModConfig;
@@ -28,6 +29,34 @@ pub const READER_RETRY_MIN: Duration = Duration::from_secs(2);
 /// Upper bound of the reader retry delay.
 pub const READER_RETRY_MAX: Duration = Duration::from_secs(60);
 
+/// Oldest a queued hover tick may be when the haptic writer reaches it; older ones are dropped.
+pub const STALE_HOVER_TICK_MAX_AGE: Duration = Duration::from_millis(40);
+/// Gap between the two commands of a double-pulse cue.
+pub const HAPTIC_DOUBLE_PULSE_GAP: Duration = Duration::from_millis(45);
+/// How long the haptic writer keeps the write handle closed after a failed write.
+pub const HAPTIC_WRITE_RETRY_BACKOFF: Duration = Duration::from_secs(5);
+
+const HAPTICS_IDLE: &str = "Idle (waiting for controller)";
+
+/// How a controller HID interface was discovered and is read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HidBackend {
+    /// SetupAPI + HidD device interface. Output reports are padded to the interface's
+    /// output report length.
+    Win32Hid,
+    /// `Z:\dev\hidrawN` under Wine / Proton, found through `Z:\sys\class\hidraw`.
+    WineHidraw,
+}
+
+impl HidBackend {
+    pub fn label(self) -> &'static str {
+        match self {
+            HidBackend::Win32Hid => "Win32-HID",
+            HidBackend::WineHidraw => "Wine-hidraw",
+        }
+    }
+}
+
 /// One controller HID interface with a reader thread. The interface that owns the live pad
 /// state (`LiveHidState::active_target`) is also the one targeted by haptic output.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,7 +64,7 @@ pub struct ActiveHapticTarget {
     pub path: String,
     pub product_id: u16,
     pub output_report_len: usize,
-    pub is_win32_hid: bool,
+    pub backend: HidBackend,
 }
 
 /// Non-blocking haptic pulse request sent from the game or UI thread to the HID writer thread.
@@ -45,16 +74,16 @@ pub struct HapticRequest {
     pub event: HapticEvent,
     pub strength: f32,
     pub created_at: Instant,
+    /// `LiveHidState::owner_generation` of the pad sample that produced the cue, which is
+    /// dropped once another owner has the pad state. `None` (the settings panel's test
+    /// buttons) plays on whichever controller owns it.
+    pub generation: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy)]
 pub enum HapticMessage {
-    /// Proactively open a write handle on the active Triton target without vibrating.
-    ProbeTarget,
-    /// Close any open write handle because the user disabled haptics (keeps active target).
-    CloseHandle,
-    /// Controller disconnected; close any cached write handle and reset failure caches.
-    Disconnect,
+    /// The pad state's owner or the haptics setting changed: reconcile the write handle.
+    Reconcile,
     /// Emit a discrete haptic cue on the active controller.
     Trigger(HapticRequest),
 }
@@ -182,20 +211,20 @@ impl Default for LiveHidState {
             active_target: None,
             owner_generation: 0,
             haptics_ok: false,
-            haptics_status: "Idle (waiting for controller)".to_string(),
+            haptics_status: HAPTICS_IDLE.to_string(),
         }
     }
 }
 
-/// What the caller must tell the haptic writer after a `LiveHidState` transition, once it has
-/// dropped the `hid` lock (`SharedState::send_hid_effect`).
+/// Whether a `LiveHidState` transition changed the owner the haptic writer must follow; the
+/// caller passes it on with `SharedState::send_hid_effect` once it has dropped the `hid` lock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[must_use]
 pub enum HidEffect {
     None,
-    /// A new device owns the pad state: retarget the write handle.
+    /// A new device owns the pad state.
     Probe,
-    /// Ownership was released: close the write handle.
+    /// Ownership was released.
     Disconnect,
 }
 
@@ -216,14 +245,7 @@ impl LiveHidState {
     ) -> HidEffect {
         let is_owner = self.owns(&src.path);
         match parsed {
-            ParsedReport::State {
-                left,
-                right,
-                left_grip_touched,
-                right_grip_touched,
-                back_paddles,
-                raw_buttons,
-            } => {
+            ParsedReport::State(state) => {
                 let claims = !is_owner
                     && self.active_target.as_ref().is_none_or(|owner| {
                         (is_triton_pid(src.product_id) && !is_triton_pid(owner.product_id))
@@ -234,15 +256,7 @@ impl LiveHidState {
                 if !is_owner && !claims {
                     return HidEffect::None;
                 }
-                self.state = TouchpadState {
-                    connected: true,
-                    left_grip_touched,
-                    right_grip_touched,
-                    back_paddles,
-                    raw_buttons,
-                    left,
-                    right,
-                };
+                self.state = state;
                 self.last_report_at = Some(now);
                 if claims {
                     self.active_target = Some(src.clone());
@@ -342,6 +356,147 @@ impl ReaderRetry {
     }
 }
 
+/// The haptic writer thread's write handle and the failures that keep it closed. All of it
+/// belongs to one `LiveHidState::owner_generation` and is dropped when that changes, so no
+/// handle, failure or queued cue outlives the owner it was for. Generic over the handle so the
+/// logic is tested without a device.
+#[derive(Debug)]
+pub struct HapticWriter<H> {
+    /// The owner generation everything below belongs to.
+    generation: u64,
+    handle: Option<H>,
+    /// Opening a write handle failed; not retried until the owner or the setting changes.
+    open_denied: bool,
+    /// A write failed; the handle is not reopened before this time.
+    retry_after: Option<Instant>,
+    /// A write through `handle` succeeded.
+    verified: bool,
+    status: &'static str,
+}
+
+impl<H> Default for HapticWriter<H> {
+    fn default() -> Self {
+        Self {
+            generation: 0,
+            handle: None,
+            open_denied: false,
+            retry_after: None,
+            verified: false,
+            status: HAPTICS_IDLE,
+        }
+    }
+}
+
+impl<H> HapticWriter<H> {
+    /// Closes the handle and shows `status`. `forget_failures` also clears a failed open and a
+    /// write backoff, so the next `ensure` opens again.
+    fn reset(&mut self, status: &'static str, forget_failures: bool) {
+        self.handle = None;
+        self.verified = false;
+        self.status = status;
+        if forget_failures {
+            self.open_denied = false;
+            self.retry_after = None;
+        }
+    }
+
+    /// Brings the handle in line with the haptics setting and the pad state's current owner,
+    /// `target` at `generation`. Called on every wake, so a control message the queue dropped
+    /// or delivered out of order leaves nothing stale. Opens the owner with `open` when it is a
+    /// Triton without a handle, unless that already failed for this owner or a write backoff
+    /// is running.
+    pub fn ensure(
+        &mut self,
+        enabled: bool,
+        generation: u64,
+        target: Option<&ActiveHapticTarget>,
+        now: Instant,
+        open: impl FnOnce(&ActiveHapticTarget) -> Option<H>,
+    ) {
+        if generation != self.generation {
+            self.generation = generation;
+            self.reset(HAPTICS_IDLE, true);
+        }
+        let Some(target) = target else {
+            return self.reset(HAPTICS_IDLE, true);
+        };
+        if !enabled {
+            return self.reset("Disabled (read-only)", true);
+        }
+        if !is_triton_pid(target.product_id) {
+            return self.reset("Read-Only (non-Triton controller)", false);
+        }
+        if target.backend == HidBackend::Win32Hid && target.output_report_len == 0 {
+            return self.reset("Read-Only (no output report)", false);
+        }
+        if self.handle.is_some() || self.open_denied || self.retry_after.is_some_and(|at| now < at)
+        {
+            return;
+        }
+        match open(target) {
+            Some(handle) => {
+                self.handle = Some(handle);
+                self.retry_after = None;
+                self.status = "Read-Write (untested)";
+            }
+            None => {
+                self.open_denied = true;
+                self.status = "Read-Only (write unavailable)";
+            }
+        }
+    }
+
+    /// Plays `req` through the handle `ensure` left open, one `write` per Triton command,
+    /// unless the cue is from an older owner or is a hover tick older than
+    /// `STALE_HOVER_TICK_MAX_AGE`. A failed write closes the handle for
+    /// `HAPTIC_WRITE_RETRY_BACKOFF` from when it returned, and is returned for logging. `now`
+    /// is read at each of those points, since opening the handle and a failing write can
+    /// each block.
+    pub fn emit(
+        &mut self,
+        req: &HapticRequest,
+        now: impl Fn() -> Instant,
+        mut write: impl FnMut(&H, &[u8]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let Some(handle) = &self.handle else {
+            return Ok(());
+        };
+        if req.generation.is_some_and(|g| g != self.generation)
+            || (req.event == HapticEvent::HoverTick
+                && now().saturating_duration_since(req.created_at) > STALE_HOVER_TICK_MAX_AGE)
+        {
+            return Ok(());
+        }
+        let result = req.event.triton_commands().iter().enumerate().try_for_each(
+            |(i, &(command, offset_db))| {
+                if i > 0 {
+                    std::thread::sleep(HAPTIC_DOUBLE_PULSE_GAP);
+                }
+                let gain_db = haptic_strength_to_gain_db(req.strength, offset_db);
+                write(handle, &encode_triton_haptic_command(req.side, command, gain_db))
+            },
+        );
+        match result {
+            Ok(()) if !self.verified => {
+                self.verified = true;
+                self.status = "Read-Write (Haptics OK)";
+            }
+            Ok(()) => {}
+            Err(_) => {
+                self.reset("Read-Only (write failed)", false);
+                self.retry_after = Some(now() + HAPTIC_WRITE_RETRY_BACKOFF);
+            }
+        }
+        result
+    }
+
+    /// Whether a write through the current handle succeeded, and the status text shown in
+    /// diagnostics.
+    pub fn status(&self) -> (bool, &'static str) {
+        (self.verified, self.status)
+    }
+}
+
 /// Shared state coordinated across the HID threads, game tick thread, and ImGui render thread.
 pub struct SharedState {
     pub config_path: PathBuf,
@@ -401,7 +556,14 @@ impl SharedState {
     }
 
     /// Queues a non-blocking Triton haptic cue for the background HID writer thread.
-    pub fn send_haptic(&self, side: PadSide, event: HapticEvent, strength: f32) {
+    /// `generation` is `HapticRequest::generation`.
+    pub fn send_haptic(
+        &self,
+        side: PadSide,
+        event: HapticEvent,
+        strength: f32,
+        generation: Option<u64>,
+    ) {
         if !strength.is_finite() || strength <= 0.001 {
             return;
         }
@@ -410,33 +572,22 @@ impl SharedState {
             event,
             strength: strength.clamp(0.0, 1.0),
             created_at: Instant::now(),
+            generation,
         }));
     }
 
-    /// Asks the haptic writer thread to open a write handle on the newly active controller
-    /// target when aligned haptics are enabled (stays read-only when disabled).
-    pub fn probe_haptics(&self) {
-        if self.config.lock().is_ok_and(|c| c.haptics_enabled) {
-            let _ = self.haptic_tx.try_send(HapticMessage::ProbeTarget);
-        } else {
-            let _ = self.haptic_tx.try_send(HapticMessage::CloseHandle);
-        }
-    }
-
-    /// Closes any cached HID write handle when the user disables aligned haptics.
-    pub fn disable_haptics_handle(&self) {
-        let _ = self.haptic_tx.try_send(HapticMessage::CloseHandle);
+    /// Wakes the haptic writer thread to follow a change of the haptics setting or of the pad
+    /// state's owner. If the queue is full the message is dropped, and the cues ahead of it
+    /// reconcile instead.
+    pub fn reconcile_haptics(&self) {
+        let _ = self.haptic_tx.try_send(HapticMessage::Reconcile);
     }
 
     /// Forwards the outcome of a `LiveHidState` transition to the haptic writer thread. Call it
     /// after dropping the `hid` lock.
     pub fn send_hid_effect(&self, effect: HidEffect) {
-        match effect {
-            HidEffect::None => {}
-            HidEffect::Probe => self.probe_haptics(),
-            HidEffect::Disconnect => {
-                let _ = self.haptic_tx.try_send(HapticMessage::Disconnect);
-            }
+        if effect != HidEffect::None {
+            self.reconcile_haptics();
         }
     }
 }
@@ -453,7 +604,7 @@ mod tests {
             path: path.to_string(),
             product_id,
             output_report_len: 64,
-            is_win32_hid: false,
+            backend: HidBackend::WineHidraw,
         }
     }
 
@@ -466,7 +617,8 @@ mod tests {
             y: -0.5,
             pressure: 1.0,
         };
-        ParsedReport::State {
+        ParsedReport::State(TouchpadState {
+            connected: true,
             left: pad,
             right: pad,
             left_grip_touched: true,
@@ -478,7 +630,7 @@ mod tests {
                 r5: true,
             },
             raw_buttons,
-        }
+        })
     }
 
     fn owner_path(hid: &LiveHidState) -> Option<&str> {
@@ -554,14 +706,10 @@ mod tests {
     fn interleaved_reports_from_two_devices_never_mix() {
         let t0 = Instant::now();
         let (a, b) = (device("a", PID_TRITON_PUCK), device("b", PID_TRITON_PUCK));
-        let untouched = ParsedReport::State {
-            left: PadSample::default(),
-            right: PadSample::default(),
-            left_grip_touched: false,
-            right_grip_touched: false,
-            back_paddles: BackPaddles::default(),
-            raw_buttons: 0,
-        };
+        let untouched = ParsedReport::State(TouchpadState {
+            connected: true,
+            ..TouchpadState::default()
+        });
         let mut hid = LiveHidState::default();
         let _ = hid.apply_report(&a, held(7), t0);
 
@@ -659,14 +807,11 @@ mod tests {
 
     /// A `State` report with only the right pad set.
     fn right_pad(right: PadSample) -> ParsedReport {
-        ParsedReport::State {
-            left: PadSample::default(),
+        ParsedReport::State(TouchpadState {
+            connected: true,
             right,
-            left_grip_touched: false,
-            right_grip_touched: false,
-            back_paddles: BackPaddles::default(),
-            raw_buttons: 0,
-        }
+            ..TouchpadState::default()
+        })
     }
 
     // Bugs caught: 0, False positives: 0
@@ -786,6 +931,231 @@ mod tests {
         let stale = t0 + STALE_HID_TIMEOUT + Duration::from_millis(1);
         assert_eq!(hid.frame_input(stale, &mut seen), TouchpadState::default());
         assert_eq!(seen, hid.owner_generation);
+    }
+
+    /// The haptic writer thread's loop (`hid.rs::spawn_haptic_worker`) with handles named
+    /// after the path they were opened on.
+    #[derive(Default)]
+    struct WriterHarness {
+        writer: HapticWriter<String>,
+        /// Every path an open was attempted on.
+        opened: Vec<String>,
+        /// Paths whose open fails.
+        deny: Vec<&'static str>,
+        fail_writes: bool,
+        /// (handle, report) per write.
+        written: Vec<(String, Vec<u8>)>,
+    }
+
+    impl WriterHarness {
+        fn wake(
+            &mut self,
+            enabled: bool,
+            generation: u64,
+            owner: Option<&ActiveHapticTarget>,
+            now: Instant,
+            cue: Option<HapticRequest>,
+        ) {
+            self.writer.ensure(enabled, generation, owner, now, |target| {
+                self.opened.push(target.path.clone());
+                (!self.deny.contains(&target.path.as_str())).then(|| target.path.clone())
+            });
+            if let Some(cue) = cue {
+                let _ = self.writer.emit(&cue, || now, |handle, report| {
+                    if self.fail_writes {
+                        return Err("device gone".to_string());
+                    }
+                    self.written.push((handle.clone(), report.to_vec()));
+                    Ok(())
+                });
+            }
+        }
+
+        fn status(&self) -> &'static str {
+            self.writer.status().1
+        }
+    }
+
+    fn cue(event: HapticEvent, created_at: Instant, generation: Option<u64>) -> HapticRequest {
+        HapticRequest {
+            side: PadSide::Right,
+            event,
+            strength: 1.0,
+            created_at,
+            generation,
+        }
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn haptic_writer_failures_last_only_as_long_as_the_owner() {
+        let t0 = Instant::now();
+        let (a, b) = (device("a", PID_TRITON_PUCK), device("b", PID_TRITON_PUCK));
+        let deck = device("deck", PID_STEAM_DECK);
+        let mut h = WriterHarness {
+            deny: vec!["a"],
+            ..WriterHarness::default()
+        };
+
+        // A denied open is not retried while the same owner stays.
+        h.wake(true, 1, Some(&a), t0, None);
+        h.wake(true, 1, Some(&a), t0, Some(cue(HapticEvent::CastClick, t0, Some(1))));
+        assert_eq!(h.opened, ["a"]);
+        assert_eq!(h.status(), "Read-Only (write unavailable)");
+        assert!(h.written.is_empty());
+
+        // A non-Triton takes over and the denied Triton disconnects meanwhile; no `Disconnect`
+        // reaches the writer for it. Back as owner with write access, it opens again.
+        h.wake(true, 2, Some(&deck), t0, None);
+        assert_eq!(h.status(), "Read-Only (non-Triton controller)");
+        h.deny.clear();
+        h.wake(true, 3, Some(&a), t0, None);
+        assert_eq!(h.opened, ["a", "a"]);
+        assert_eq!(h.status(), "Read-Write (untested)");
+
+        // The open handle is reused for the same owner and replaced on a new one, even when a
+        // release and a reclaim of the same path happened between two wakes.
+        h.wake(true, 3, Some(&a), t0, None);
+        h.wake(true, 4, Some(&b), t0, None);
+        h.wake(true, 6, Some(&b), t0, None);
+        assert_eq!(h.opened, ["a", "a", "b", "b"]);
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn haptic_writer_follows_the_setting_and_owner_whatever_woke_it() {
+        let t0 = Instant::now();
+        let a = device("a", PID_TRITON_PUCK);
+        let mut h = WriterHarness {
+            deny: vec!["a"],
+            ..WriterHarness::default()
+        };
+        h.wake(true, 1, Some(&a), t0, None);
+        assert_eq!(h.status(), "Read-Only (write unavailable)");
+
+        // Disabling closes; enabling again retries a denied open.
+        h.deny.clear();
+        h.wake(false, 1, Some(&a), t0, Some(cue(HapticEvent::CastClick, t0, None)));
+        assert_eq!(h.status(), "Disabled (read-only)");
+        assert!(h.written.is_empty());
+        h.wake(true, 1, Some(&a), t0, None);
+        assert_eq!(h.opened, ["a", "a"]);
+        assert_eq!(h.status(), "Read-Write (untested)");
+
+        // A cue that arrives after the owner was released, ahead of any control message, still
+        // closes the handle and is not played.
+        h.wake(true, 2, None, t0, Some(cue(HapticEvent::CastClick, t0, None)));
+        assert_eq!(h.status(), "Idle (waiting for controller)");
+        assert!(h.written.is_empty());
+
+        // A Win32 interface without an output report is never opened.
+        let no_output = ActiveHapticTarget {
+            output_report_len: 0,
+            backend: HidBackend::Win32Hid,
+            ..device("w", PID_TRITON_WIRED)
+        };
+        h.wake(true, 3, Some(&no_output), t0, None);
+        assert_eq!(h.status(), "Read-Only (no output report)");
+        assert_eq!(h.opened, ["a", "a"]);
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn haptic_writer_drops_cues_of_older_owners_and_stale_ticks_after_retargeting() {
+        let t0 = Instant::now();
+        let (a, b, c) = (
+            device("a", PID_TRITON_PUCK),
+            device("b", PID_TRITON_PUCK),
+            device("c", PID_TRITON_PUCK),
+        );
+        let mut h = WriterHarness::default();
+        let click = |generation| cue(HapticEvent::CastClick, t0, generation);
+
+        h.wake(true, 1, Some(&a), t0, Some(click(Some(1))));
+        assert_eq!(h.written.len(), 1);
+        assert_eq!(h.written[0].0, "a");
+
+        // `a`'s cue dequeued after `b` took over retargets the handle but is not played on `b`.
+        h.wake(true, 2, Some(&b), t0, Some(click(Some(1))));
+        assert_eq!(h.opened, ["a", "b"]);
+        assert_eq!(h.written.len(), 1);
+        h.wake(true, 2, Some(&b), t0, Some(click(Some(2))));
+        h.wake(true, 2, Some(&b), t0, Some(click(None)));
+        assert_eq!(h.written.len(), 3);
+        assert!(h.written[1..].iter().all(|(handle, _)| handle == "b"));
+
+        // An expired hover tick still retargets before it is dropped.
+        let late = t0 + STALE_HOVER_TICK_MAX_AGE + Duration::from_millis(1);
+        h.wake(true, 3, Some(&c), late, Some(cue(HapticEvent::HoverTick, t0, Some(3))));
+        assert_eq!(h.opened, ["a", "b", "c"]);
+        assert_eq!(h.written.len(), 3);
+        let fresh = t0 + STALE_HOVER_TICK_MAX_AGE;
+        h.wake(true, 3, Some(&c), fresh, Some(cue(HapticEvent::HoverTick, t0, Some(3))));
+        assert_eq!(h.written.len(), 4);
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn haptic_writer_plays_each_event_and_backs_off_after_a_failed_write() {
+        let t0 = Instant::now();
+        let a = device("a", PID_TRITON_PUCK);
+        let mut h = WriterHarness::default();
+        h.wake(true, 1, Some(&a), t0, None);
+        assert_eq!(h.writer.status(), (false, "Read-Write (untested)"));
+
+        // One `0x82` report per command: right side, tick (1) or click (2), and the gain of
+        // strength 1.0 (+3 dB) plus the event's offset, capped at +6 dB.
+        for (event, reports) in [
+            (HapticEvent::CastClick, vec![[0x82, 0x02, 2, 3]]),
+            (HapticEvent::ChargeLock, vec![[0x82, 0x02, 2, 3], [0x82, 0x02, 2, 6]]),
+            (HapticEvent::HoverTick, vec![[0x82, 0x02, 1, (-3i8) as u8]]),
+            (HapticEvent::BlockedSoft, vec![[0x82, 0x02, 1, (-7i8) as u8]]),
+        ] {
+            h.written.clear();
+            h.wake(true, 1, Some(&a), t0, Some(cue(event, t0, Some(1))));
+            let written: Vec<_> = h.written.iter().map(|(_, report)| report.clone()).collect();
+            assert_eq!(written, reports, "{event:?}");
+        }
+        assert_eq!(h.writer.status(), (true, "Read-Write (Haptics OK)"));
+
+        h.fail_writes = true;
+        h.wake(true, 1, Some(&a), t0, Some(cue(HapticEvent::CastClick, t0, Some(1))));
+        assert_eq!(h.writer.status(), (false, "Read-Only (write failed)"));
+        h.wake(true, 1, Some(&a), t0 + HAPTIC_WRITE_RETRY_BACKOFF / 2, None);
+        assert_eq!(h.opened, ["a"]);
+        h.wake(true, 1, Some(&a), t0 + HAPTIC_WRITE_RETRY_BACKOFF, None);
+        assert_eq!(h.opened, ["a", "a"]);
+        assert_eq!(h.status(), "Read-Write (untested)");
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn haptic_write_backoff_starts_when_a_slow_write_fails() {
+        let t0 = Instant::now();
+        let clock = std::cell::Cell::new(t0);
+        let a = device("a", PID_TRITON_PUCK);
+        let mut writer = HapticWriter::default();
+        writer.ensure(true, 1, Some(&a), t0, |_| Some(()));
+        let click = cue(HapticEvent::CastClick, t0, Some(1));
+        let failed = writer.emit(&click, || clock.get(), |_, _| {
+            // The write blocks for a whole backoff period before it fails.
+            clock.set(t0 + HAPTIC_WRITE_RETRY_BACKOFF);
+            Err("timed out".to_string())
+        });
+        assert!(failed.is_err());
+
+        let mut opens = 0;
+        let after_write = t0 + HAPTIC_WRITE_RETRY_BACKOFF;
+        writer.ensure(true, 1, Some(&a), after_write, |_| {
+            opens += 1;
+            Some(())
+        });
+        assert_eq!(opens, 0, "backoff measured from before the write");
+        writer.ensure(true, 1, Some(&a), after_write + HAPTIC_WRITE_RETRY_BACKOFF, |_| {
+            opens += 1;
+            Some(())
+        });
+        assert_eq!(opens, 1);
     }
 
     // Bugs caught: 0, False positives: 0

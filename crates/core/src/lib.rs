@@ -41,5 +41,5 @@ pub use triton::{
     TRITON_HAPTIC_SIDE_BOTH, TRITON_HAPTIC_SIDE_LEFT, TRITON_HAPTIC_SIDE_RIGHT, VALVE_VENDOR_ID,
     ValveUeventInfo, encode_triton_haptic_command, encode_triton_haptic_pulse,
     frame_hid_output_report, haptic_strength_to_gain_db, is_supported_valve_pid, is_triton_pid,
-    is_triton_puck, parse_hidraw_uevent, parse_report, triton_haptic_side,
+    is_triton_puck, parse_hidraw_uevent, parse_report, report_id, triton_haptic_side,
 };
