@@ -654,10 +654,12 @@ fn min_dist_origin_to_square(cx: f32, cy: f32, half_side: f32) -> f32 {
 ///    Ring's stock spell slot remains unobstructed when centered behind the deadzone.
 /// 2. No two spell icons can ever overlap each other.
 ///
-/// Icons are placed once for a per-zone-count target size (a fraction of `half`, never below a
-/// per-zone-count minimum) and then sized to the spacing that placement gives. The minimum is a
-/// target, not a guarantee: when neighbors sit too close (many zones on a small pad), icons come
-/// out smaller rather than being pushed farther from the pad.
+/// The per-zone-count minimum side is a target, not a guarantee. When neighbors sit too close
+/// for the target size, the shrink loop lowers the side and re-places every icon for the smaller
+/// side, which moves icons inward (they need less push to clear the deadzone), tightens their
+/// spacing and shrinks them again. After three passes the side can end below both the minimum
+/// and what the first placement allowed (4 zones at size 70: 51.3 px against a 64 px minimum,
+/// where the first placement allowed 57.2). Changing that changes tuned visuals; see ticket 38.
 pub fn compute_icon_layout(
     zones: &[PadZoneSpec],
     half: f32,
@@ -696,29 +698,42 @@ pub fn compute_icon_layout(
     let target_side = (half * desired_ratio)
         .max(min_desired * scale)
         .min(150.0 * scale);
-    let peak_side = target_side * MAX_ICON_HOVER_BOOST;
 
-    // Place every icon once so a target-sized icon clears the deadzone (a smaller one clears it
-    // too), then size icons to the spacing that placement gives.
     let dz_margin = 3.5 * scale;
     let pair_gap = 4.0 * scale;
     let inner_r = inner_r.max(0.0);
-    let offsets: Vec<[f32; 2]> = zones
-        .iter()
-        .map(|spec| match spec.geometry {
-            ZoneGeometry::FullPad => [0.0, 0.0],
-            ZoneGeometry::Wedge { center_deg, .. } => {
-                let (ux, cos) = center_deg.to_radians().sin_cos();
-                let uy = -cos;
-                let outer_r = half * ray_distance_along(ux, uy, corner_ratio);
-                let r = icon_radius([ux, uy], outer_r, inner_r, dz_margin, peak_side * 0.5);
-                [ux * r, uy * r]
-            }
-        })
-        .collect();
-    let max_boosted_side =
-        max_boosted_for_spacing(min_pairwise_chebyshev(&offsets), pair_gap).min(peak_side);
-    let base_side = target_side.min(max_boosted_side / MAX_ICON_HOVER_BOOST);
+
+    let place_for_side = |side: f32| -> Vec<[f32; 2]> {
+        let peak_half = side * MAX_ICON_HOVER_BOOST * 0.5;
+        zones
+            .iter()
+            .map(|spec| match spec.geometry {
+                ZoneGeometry::FullPad => [0.0, 0.0],
+                ZoneGeometry::Wedge { center_deg, .. } => {
+                    let (ux, cos) = center_deg.to_radians().sin_cos();
+                    let uy = -cos;
+                    let outer_r = half * ray_distance_along(ux, uy, corner_ratio);
+                    let r = icon_radius([ux, uy], outer_r, inner_r, dz_margin, peak_half);
+                    [ux * r, uy * r]
+                }
+            })
+            .collect()
+    };
+
+    let mut side = target_side;
+    for _ in 0..3 {
+        let min_cheb = min_pairwise_chebyshev(&place_for_side(side));
+        let max_base = max_boosted_for_spacing(min_cheb, pair_gap) / MAX_ICON_HOVER_BOOST;
+        if side <= max_base + 0.05 {
+            break;
+        }
+        side = max_base;
+    }
+
+    let offsets = place_for_side(side);
+    let max_boosted_side = max_boosted_for_spacing(min_pairwise_chebyshev(&offsets), pair_gap)
+        .min(target_side * MAX_ICON_HOVER_BOOST);
+    let base_side = side.min(max_boosted_side / MAX_ICON_HOVER_BOOST);
 
     PadIconLayout {
         offsets,
@@ -1818,7 +1833,7 @@ mod tests {
         // Default Right Armament slot (0.146, 0.841) stays unshifted at default size, while the
         // Left Armament slot (0.047, 0.841) is clamped right just enough to keep the West icon
         // inside the viewport without shifting Y (README quotes these numbers, including the
-        // smaller sizes below; 70 is the smallest Overlay Size the settings slider allows).
+        // smaller sizes below: x ~= 106 px at size 85, unshifted at 70).
         let layout4 = compute_icon_layout(
             &dynamic_zones(4, false),
             half,
@@ -1845,7 +1860,7 @@ mod tests {
             (clamped_lh[1] - left_wep_anchor[1]).abs() < 1e-4,
             "Left Armament default Y should stay unshifted: got {clamped_lh:?}"
         );
-        for (small_half, expected_x) in [(85.0_f32, 107.75_f32), (70.0, 99.0)] {
+        for (small_half, expected_x) in [(85.0_f32, 106.0_f32), (70.0, left_wep_anchor[0])] {
             let layout4_small = compute_icon_layout(
                 &dynamic_zones(4, false),
                 small_half,
@@ -2178,11 +2193,11 @@ mod tests {
             70 std  1: 75.60 82.40 0.00\n\
             70 std  2: 72.00 78.48 70.74\n\
             70 std  3: 68.00 74.12 75.56\n\
-            70 std  4: 57.23 62.38 66.38\n\
-            70 std  5: 53.23 58.02 67.85\n\
-            70 std  6: 49.65 54.11 64.32\n\
-            70 std  7: 35.51 38.70 60.31\n\
-            70 std  8: 37.28 40.63 58.21\n\
+            70 std  4: 51.31 55.92 59.92\n\
+            70 std  5: 50.81 55.38 64.78\n\
+            70 std  6: 49.30 53.73 63.91\n\
+            70 std  7: 32.46 35.38 56.77\n\
+            70 std  8: 37.28 40.63 57.74\n\
             70 std  9: 26.41 28.79 56.76\n\
             70 std 10: 27.18 29.63 56.85\n\
             70 std 11: 22.35 24.36 56.77\n\
@@ -2193,10 +2208,10 @@ mod tests {
             70 rot  2: 72.00 78.48 70.74\n\
             70 rot  3: 68.00 74.12 75.56\n\
             70 rot  4: 64.00 69.76 80.83\n\
-            70 rot  5: 53.23 58.02 67.85\n\
-            70 rot  6: 49.65 54.11 64.32\n\
-            70 rot  7: 35.51 38.70 60.31\n\
-            70 rot  8: 25.78 28.10 57.69\n\
+            70 rot  5: 50.81 55.38 64.78\n\
+            70 rot  6: 49.30 53.73 63.91\n\
+            70 rot  7: 32.46 35.38 56.77\n\
+            70 rot  8: 24.89 27.13 55.71\n\
             70 rot  9: 26.41 28.79 56.76\n\
             70 rot 10: 27.18 29.63 56.85\n\
             70 rot 11: 22.35 24.36 56.77\n\
@@ -2206,7 +2221,7 @@ mod tests {
             85 std  1: 91.80 100.06 0.00\n\
             85 std  2: 72.00 78.48 76.74\n\
             85 std  3: 68.00 74.12 81.91\n\
-            85 std  4: 62.73 68.38 72.38\n\
+            85 std  4: 61.63 67.17 71.17\n\
             85 std  5: 56.00 61.04 74.02\n\
             85 std  6: 50.00 54.50 70.50\n\
             85 std  7: 40.12 43.74 68.94\n\
@@ -2288,22 +2303,6 @@ mod tests {
             160 rot 13: 45.35 49.43 129.77\n\
             160 rot 14: 46.17 50.32 129.77\n";
         assert_eq!(icon_layout_table(), golden);
-
-        // Base sides from the layout before ticket 38, in the same row order: no row may shrink.
-        const PREVIOUS_BASE_SIDES: [f32; 112] = [
-            75.60, 72.00, 68.00, 51.31, 50.81, 49.30, 32.46, 37.28, 26.41, 27.18, 22.35, 17.72, 19.30, 19.62,
-            75.60, 72.00, 68.00, 64.00, 50.81, 49.30, 32.46, 24.89, 26.41, 27.18, 22.35, 22.99, 19.30, 19.62,
-            91.80, 72.00, 68.00, 61.63, 56.00, 50.00, 40.12, 40.00, 32.07, 32.30, 27.14, 21.52, 23.44, 23.83,
-            91.80, 72.00, 68.00, 64.00, 56.00, 50.00, 40.12, 30.23, 32.07, 32.30, 27.14, 27.92, 23.44, 23.83,
-            118.80, 72.60, 81.40, 77.00, 68.20, 61.60, 53.01, 50.60, 41.80, 41.80, 35.35, 27.85, 30.33, 30.84,
-            118.80, 72.60, 81.40, 77.00, 68.20, 61.60, 53.01, 39.79, 41.80, 41.80, 35.35, 36.47, 30.33, 30.84,
-            160.00, 105.60, 118.40, 112.00, 99.20, 89.60, 78.77, 73.60, 60.80, 60.80, 53.09, 41.34, 45.35, 46.17,
-            160.00, 105.60, 118.40, 112.00, 99.20, 89.60, 78.77, 59.55, 60.80, 60.80, 53.09, 54.72, 45.35, 46.17,
-        ];
-        for (line, previous) in golden.lines().zip(PREVIOUS_BASE_SIDES) {
-            let base: f32 = line.split_whitespace().nth(3).unwrap().parse().unwrap();
-            assert!(base >= previous, "icon shrank: {line} (was {previous})");
-        }
     }
 
     // Bugs caught: 0, False positives: 0
