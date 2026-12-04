@@ -536,9 +536,15 @@ fn shortest_angular_distance_deg(a: f32, b: f32) -> f32 {
 ///
 /// `corner_ratio` is the corner radius as a fraction of full side length (`0.0..=0.5`).
 pub fn ray_rounded_square_distance(angle_deg: f32, corner_ratio: f32) -> f32 {
-    let rad = angle_deg.to_radians();
-    let ax = rad.sin().abs();
-    let ay = (-rad.cos()).abs();
+    let (sin, cos) = angle_deg.to_radians().sin_cos();
+    ray_distance_along(sin, cos, corner_ratio)
+}
+
+/// [`ray_rounded_square_distance`] along the unit direction `(dx, dy)`; only the magnitudes of
+/// the components matter, since the rounded square is symmetric about both axes.
+fn ray_distance_along(dx: f32, dy: f32, corner_ratio: f32) -> f32 {
+    let ax = dx.abs();
+    let ay = dy.abs();
     let t_box = 1.0 / ax.max(ay);
 
     let c = (corner_ratio.clamp(0.0, 0.5)) * 2.0;
@@ -559,9 +565,9 @@ pub fn ray_rounded_square_distance(angle_deg: f32, corner_ratio: f32) -> f32 {
 /// Returns the normalized point `[x, y]` in `[-1, 1] x [-1, 1]` where the ray at `angle_deg`
 /// intersects the rounded-square trackpad perimeter.
 pub fn rounded_square_boundary_point(angle_deg: f32, corner_ratio: f32) -> [f32; 2] {
-    let rad = angle_deg.to_radians();
-    let dist = ray_rounded_square_distance(angle_deg, corner_ratio);
-    [rad.sin() * dist, -rad.cos() * dist]
+    let (sin, cos) = angle_deg.to_radians().sin_cos();
+    let dist = ray_distance_along(sin, cos, corner_ratio);
+    [sin * dist, -cos * dist]
 }
 
 /// Clamps a raw normalized touchpad sample `(x, y)` cleanly inside the rounded-square trackpad
@@ -577,7 +583,7 @@ pub fn clamp_to_rounded_square(x: f32, y: f32, corner_ratio: f32) -> [f32; 2] {
     if cx.abs() > k && cy.abs() > k {
         // Project radially so the on-screen cursor angle always matches `resolve_zone`.
         let r = (cx * cx + cy * cy).sqrt();
-        let d = ray_rounded_square_distance(cx.atan2(-cy).to_degrees(), corner_ratio);
+        let d = ray_distance_along(cx / r, cy / r, corner_ratio);
         if r > d {
             return [cx * (d / r), cy * (d / r)];
         }
@@ -586,45 +592,36 @@ pub fn clamp_to_rounded_square(x: f32, y: f32, corner_ratio: f32) -> [f32; 2] {
 }
 
 /// Samples ordered angles `(angle_deg, [x, y])` along the rounded-square perimeter for a sector
-/// spanning `[start_deg, end_deg]`, preserving exact endpoints and any diagonal corners inside.
+/// spanning `[start_deg, end_deg]` (`start_deg <= end_deg`), preserving exact endpoints and any
+/// diagonal corners inside.
 pub fn rounded_square_sector_samples(
     start_deg: f32,
     end_deg: f32,
     corner_ratio: f32,
 ) -> Vec<(f32, [f32; 2])> {
-    let span = (end_deg - start_deg).abs();
+    let span = end_deg - start_deg;
     let steps = (span / 4.0).ceil().clamp(6.0, 64.0) as usize;
     let mut angles = Vec::with_capacity(steps + 5);
     for i in 0..=steps {
         let t = i as f32 / steps as f32;
-        angles.push(start_deg + (end_deg - start_deg) * t);
+        angles.push(start_deg + span * t);
     }
 
     // Include exact 45-degree diagonal corners inside `(start_deg, end_deg)` so sharp/low-radius
     // corners never clip off vertices.
-    let lo = start_deg.min(end_deg);
-    let hi = start_deg.max(end_deg);
-    let k_start = ((lo - 45.0) / 90.0).floor() as i32;
-    let k_end = ((hi - 45.0) / 90.0).ceil() as i32;
+    let k_start = ((start_deg - 45.0) / 90.0).floor() as i32;
+    let k_end = ((end_deg - 45.0) / 90.0).ceil() as i32;
     for k in k_start..=k_end {
         let corner = 45.0 + 90.0 * k as f32;
-        if corner > lo + 0.05 && corner < hi - 0.05 {
+        if corner > start_deg + 0.05 && corner < end_deg - 0.05 {
             angles.push(corner);
         }
     }
 
     angles.sort_by(|a, b| a.total_cmp(b));
-    let mut deduped: Vec<f32> = Vec::with_capacity(angles.len());
-    for a in angles {
-        if deduped.last().is_none_or(|&prev| (a - prev).abs() > 0.02) {
-            deduped.push(a);
-        }
-    }
-    if end_deg < start_deg {
-        deduped.reverse();
-    }
+    angles.dedup_by(|a, prev| (*a - *prev).abs() <= 0.02);
 
-    deduped
+    angles
         .into_iter()
         .map(|a| (a, rounded_square_boundary_point(a, corner_ratio)))
         .collect()
@@ -703,10 +700,9 @@ pub fn compute_icon_layout(
             .map(|spec| match spec.geometry {
                 ZoneGeometry::FullPad => [0.0, 0.0],
                 ZoneGeometry::Wedge { center_deg, .. } => {
-                    let rad = center_deg.to_radians();
-                    let ux = rad.sin();
-                    let uy = -rad.cos();
-                    let outer_r = half * ray_rounded_square_distance(center_deg, corner_ratio);
+                    let (ux, cos) = center_deg.to_radians().sin_cos();
+                    let uy = -cos;
+                    let outer_r = half * ray_distance_along(ux, uy, corner_ratio);
                     let mut r = if clamped_inner_r > 0.0 {
                         clamped_inner_r + (outer_r - clamped_inner_r).max(0.0) * 0.58
                     } else {
