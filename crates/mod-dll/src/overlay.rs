@@ -311,17 +311,13 @@ impl ImguiRenderLoop for SpellWheelOverlay {
                 let now = Instant::now();
                 self.pending_save_since.get_or_insert(now);
                 self.last_edit_at = Some(now);
-                let mut haptics_transition = None;
+                let mut haptics_toggled = false;
                 if let Ok(mut guard) = self.shared.config.lock() {
-                    if guard.haptics_enabled != cfg.haptics_enabled {
-                        haptics_transition = Some(cfg.haptics_enabled);
-                    }
+                    haptics_toggled = guard.haptics_enabled != cfg.haptics_enabled;
                     *guard = cfg.clone();
                 }
-                match haptics_transition {
-                    Some(true) => self.shared.probe_haptics(),
-                    Some(false) => self.shared.disable_haptics_handle(),
-                    None => {}
+                if haptics_toggled {
+                    self.shared.reconcile_haptics();
                 }
             }
             if !settings_open {
@@ -973,6 +969,7 @@ impl SpellWheelOverlay {
                             PadSide::Left,
                             HapticEvent::CastClick,
                             cfg.haptic_strength,
+                            None,
                         );
                     }
                     ui.same_line();
@@ -981,6 +978,7 @@ impl SpellWheelOverlay {
                             PadSide::Right,
                             HapticEvent::CastClick,
                             cfg.haptic_strength,
+                            None,
                         );
                     }
                     ui.same_line();
