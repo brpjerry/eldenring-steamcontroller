@@ -144,6 +144,16 @@ mod tests {
 
     // Bugs caught: 0, False positives: 0
     #[test]
+    fn has_enough_fp_treats_non_positive_costs_as_free_and_exact_fp_as_enough() {
+        assert!(has_enough_fp(-1, 0));
+        assert!(has_enough_fp(0, 0));
+        assert!(has_enough_fp(6, 6));
+        assert!(!has_enough_fp(6, 5));
+        assert!(has_enough_fp(i16::MAX, i16::MAX as u32));
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
     fn lookup_item_name_prefers_custom_over_fmg_over_fallback() {
         let mut fmg = BTreeMap::new();
         fmg.insert(1014, "Flask of Crimson Tears +12".to_string());

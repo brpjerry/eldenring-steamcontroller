@@ -129,7 +129,7 @@ pub mod runtime {
     /// uniquely resolved on a future patch.
     pub fn resolve_equip_gear_fn() -> Result<EquipGearFn, String> {
         let program = Program::current();
-        let mut resolved: Option<*const u8> = None;
+        let mut resolved: Option<(*const u8, usize)> = None;
 
         for section in program.section_headers() {
             if section.Characteristics & IMAGE_SCN_MEM_EXECUTE == 0 || section.VirtualSize < 0x100 {
@@ -146,11 +146,7 @@ pub mod runtime {
                         );
                     }
                     let rva = section.VirtualAddress as usize + func_off;
-                    info!(
-                        rva = format!("0x{rva:x}"),
-                        "Resolved native Elden Ring EquipGear function for Hardswaps"
-                    );
-                    resolved = Some(code[func_off..].as_ptr());
+                    resolved = Some((code[func_off..].as_ptr(), rva));
                 }
                 Err(err @ (EquipGearScanError::Ambiguous | EquipGearScanError::InvalidPrologue)) => {
                     return Err(err.to_string());
@@ -159,8 +155,14 @@ pub mod runtime {
             }
         }
 
-        let entry = resolved
+        // Logged only once every section has been checked, so a later ambiguity or error never
+        // follows a "resolved" line.
+        let (entry, rva) = resolved
             .ok_or_else(|| "EquipGear AOB pattern not found in executable sections".to_string())?;
+        info!(
+            rva = format!("0x{rva:x}"),
+            "Resolved native Elden Ring EquipGear function for Hardswaps"
+        );
         Ok(unsafe { std::mem::transmute::<*const u8, EquipGearFn>(entry) })
     }
 
