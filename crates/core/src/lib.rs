@@ -9,13 +9,15 @@ pub use catalyst::{
 };
 
 pub use layout::{
-    CastHand, DEFAULT_CENTER_DEADZONE, DEFAULT_PRIMARY_PAD_MAX_SPELLS,
-    DEFAULT_TRACKPAD_CORNER_RATIO, MAX_ICON_HOVER_BOOST, MAX_PRIMARY_PAD_SPELLS, PadIconLayout,
-    PadOverlayActivity, PadSide, PadSplitOrder, PadZoneSpec, SpellSlotRef, TriggerMode,
-    ZoneGeometry, clamp_to_rounded_square, compact_attuned_spells, compute_icon_layout,
-    dynamic_zones, ease_out_fade_alpha, pad_spell_indices, pad_spell_slice,
-    ray_rounded_square_distance, resolve_zone, rounded_square_boundary_point,
-    rounded_square_sector_samples, select_shared_overlay_pad, zone_rotation_offset_deg,
+    CastHand, DEFAULT_CENTER_DEADZONE, DEFAULT_PRIMARY_PAD_MAX_CONSUMABLES,
+    DEFAULT_PRIMARY_PAD_MAX_SPELLS, DEFAULT_TRACKPAD_CORNER_RATIO, MAX_ICON_HOVER_BOOST,
+    MAX_PRIMARY_PAD_CONSUMABLES, MAX_PRIMARY_PAD_SPELLS, PadAssignment, PadCategory, PadIconLayout,
+    PadOverlayActivity, PadSide, PadZoneSpec, SpellSlotRef, TriggerMode, ZoneGeometry,
+    clamp_to_rounded_square, compact_attuned_spells, compute_icon_layout, dynamic_zones,
+    ease_out_fade_alpha, pad_category_slot_slice, pad_consumable_indices, pad_spell_indices,
+    preferred_pad_for_category, ray_rounded_square_distance, resolve_zone,
+    rounded_square_boundary_point, rounded_square_sector_samples, select_shared_overlay_pad,
+    zone_rotation_offset_deg,
 };
 pub use state::{
     CastAction, CastIntent, CastStateMachine, DEFAULT_CHARGE_PRESSURE_THRESHOLD,

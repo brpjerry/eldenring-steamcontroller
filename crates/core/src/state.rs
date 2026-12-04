@@ -1,8 +1,9 @@
 //! Touchpad samples and stateful touchpad-to-spell-cast machine.
 
 use crate::layout::{
-    DEFAULT_CENTER_DEADZONE, DEFAULT_PRIMARY_PAD_MAX_SPELLS, PadSide, PadSplitOrder, TriggerMode,
-    pad_spell_indices, resolve_zone,
+    DEFAULT_CENTER_DEADZONE, DEFAULT_PRIMARY_PAD_MAX_CONSUMABLES, DEFAULT_PRIMARY_PAD_MAX_SPELLS,
+    PadAssignment, PadCategory, PadSide, TriggerMode, pad_spell_indices,
+    preferred_pad_for_category, resolve_zone,
 };
 use crate::triton::HapticEvent;
 
@@ -93,21 +94,31 @@ pub struct TouchpadState {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StateConfig {
-    /// Maximum number of spells assigned to the primary pad (`1..=12`); extras overflow to secondary.
+    /// Functional role assigned to the Left Steam Controller trackpad.
+    pub left_pad_assignment: PadAssignment,
+    /// Functional role assigned to the Right Steam Controller trackpad.
+    pub right_pad_assignment: PadAssignment,
+    /// Maximum number of spells assigned to the primary Spells pad when a `SpellOverflow` pad
+    /// is also assigned (`1..=12`); uncapped when no `SpellOverflow` pad is assigned.
     pub primary_pad_max_spells: usize,
-    /// Whether overflow spells beyond `primary_pad_max_spells` activate the secondary pad.
-    pub secondary_pad_enabled: bool,
-    pub split_order: PadSplitOrder,
+    /// Maximum number of consumables assigned to the primary Consumables pad when a
+    /// `ConsumableOverflow` pad is also assigned (`1..=10`); uncapped otherwise.
+    pub primary_pad_max_consumables: usize,
     pub trigger_mode: TriggerMode,
     /// When true, lock Elden Ring's default active spell to Slot 1 (`compact_index == 0`) for
     /// shoulder-button casts and exclude Slot 1 from the trackpad wheel.
     pub lock_slot1_default_spell: bool,
+    /// When true, lock Elden Ring's default active Quick Item to Slot 1 (`compact_index == 0`)
+    /// for `UseItem` (`X`/Square) and exclude Slot 1 from the consumable trackpad wheel.
+    pub lock_slot1_default_consumable: bool,
     /// When true, replace pure catalyst Heavy Attack (`R2`) with casting/charging Slot 2
     /// (`compact_index == 1`) and exclude Slot 2 from the trackpad wheel.
     pub catalyst_heavy_casts_slot2: bool,
-    /// When true, rotate all spell sectors clockwise by `(360 / N) / 2` degrees (e.g. 4 spells
+    /// When true, rotate spell sectors clockwise by `(360 / N) / 2` degrees (e.g. 4 spells
     /// align to NE/SE/SW/NW corner quadrants).
-    pub rotate_zones_half_step: bool,
+    pub rotate_spell_zones_half_step: bool,
+    /// When true, rotate consumable sectors clockwise by `(360 / N) / 2` degrees.
+    pub rotate_consumable_zones_half_step: bool,
     pub center_deadzone: f32,
     pub hysteresis_deg: f32,
     /// Optional Click-mode pressure threshold (0.0 = disabled, use hardware click bit only).
@@ -126,6 +137,14 @@ pub struct StateConfig {
 }
 
 impl StateConfig {
+    pub fn primary_spell_pad(&self) -> Option<PadSide> {
+        preferred_pad_for_category(
+            self.left_pad_assignment,
+            self.right_pad_assignment,
+            PadCategory::Spells,
+        )
+    }
+
     /// Returns the lower bound for Stage 2's pressure threshold.
     ///
     /// In [`TriggerMode::Click`] with a positive `pressure_click_threshold`, Stage 2 stays
@@ -157,13 +176,16 @@ impl StateConfig {
 impl Default for StateConfig {
     fn default() -> Self {
         Self {
+            left_pad_assignment: PadAssignment::SpellOverflow,
+            right_pad_assignment: PadAssignment::Spells,
             primary_pad_max_spells: DEFAULT_PRIMARY_PAD_MAX_SPELLS,
-            secondary_pad_enabled: true,
-            split_order: PadSplitOrder::RightFirst,
+            primary_pad_max_consumables: DEFAULT_PRIMARY_PAD_MAX_CONSUMABLES,
             trigger_mode: TriggerMode::Click,
             lock_slot1_default_spell: true,
+            lock_slot1_default_consumable: true,
             catalyst_heavy_casts_slot2: true,
-            rotate_zones_half_step: false,
+            rotate_spell_zones_half_step: false,
+            rotate_consumable_zones_half_step: false,
             center_deadzone: DEFAULT_CENTER_DEADZONE,
             hysteresis_deg: 6.0,
             pressure_click_threshold: DEFAULT_PRESSURE_CLICK_THRESHOLD,
@@ -770,19 +792,20 @@ impl CastStateMachine {
             casting_enabled,
         );
 
+        let preferred_spell_pad = cfg.primary_spell_pad().unwrap_or(PadSide::Right);
         let primary_count = pad_spell_indices(
-            cfg.split_order.primary_pad(),
+            preferred_spell_pad,
+            cfg.left_pad_assignment,
+            cfg.right_pad_assignment,
             attuned_spell_count,
             cfg.primary_pad_max_spells,
-            cfg.split_order,
-            cfg.secondary_pad_enabled,
             cfg.lock_slot1_default_spell,
             cfg.catalyst_heavy_casts_slot2,
         )
         .len();
-        let (primary_pad, secondary_pad) = match cfg.split_order {
-            PadSplitOrder::RightFirst => (&self.right, &self.left),
-            PadSplitOrder::LeftFirst => (&self.left, &self.right),
+        let (primary_pad, secondary_pad) = match preferred_spell_pad {
+            PadSide::Right => (&self.right, &self.left),
+            PadSide::Left => (&self.left, &self.right),
         };
         let hover_candidate = if primary_count > 0 && primary_pad.sample.touched {
             primary_pad.hovered_spell_index
@@ -813,9 +836,9 @@ impl CastStateMachine {
         self.prev_hover_target = hover_candidate;
 
         let pending = self.pending_cast.take();
-        let pad_trigger = match cfg.split_order {
-            PadSplitOrder::RightFirst => right_update.trigger.or(left_update.trigger),
-            PadSplitOrder::LeftFirst => left_update.trigger.or(right_update.trigger),
+        let pad_trigger = match preferred_spell_pad {
+            PadSide::Right => right_update.trigger.or(left_update.trigger),
+            PadSide::Left => left_update.trigger.or(right_update.trigger),
         };
         let new_trigger = pad_trigger.or(pending);
 
@@ -846,10 +869,10 @@ impl CastStateMachine {
             // If no cast is active (e.g. thumb clicked in deadzone, slid into a zone, then
             // pressed past Stage 2, or pressed Stage 2 after a TouchImmediate pulse ended),
             // start a fresh cast on Stage 2 rising edge.
-            let stage2_candidate = match cfg.split_order {
-                PadSplitOrder::RightFirst => Self::stage2_start_candidate(PadSide::Right, right_update)
+            let stage2_candidate = match preferred_spell_pad {
+                PadSide::Right => Self::stage2_start_candidate(PadSide::Right, right_update)
                     .or_else(|| Self::stage2_start_candidate(PadSide::Left, left_update)),
-                PadSplitOrder::LeftFirst => Self::stage2_start_candidate(PadSide::Left, left_update)
+                PadSide::Left => Self::stage2_start_candidate(PadSide::Left, left_update)
                     .or_else(|| Self::stage2_start_candidate(PadSide::Right, right_update)),
             };
             if let Some((pad, spell_index)) = stage2_candidate {
@@ -993,10 +1016,10 @@ impl CastStateMachine {
 
         let pad_spells = pad_spell_indices(
             side,
+            cfg.left_pad_assignment,
+            cfg.right_pad_assignment,
             attuned_spell_count,
             cfg.primary_pad_max_spells,
-            cfg.split_order,
-            cfg.secondary_pad_enabled,
             cfg.lock_slot1_default_spell,
             cfg.catalyst_heavy_casts_slot2,
         );
@@ -1008,7 +1031,7 @@ impl CastStateMachine {
             cfg.center_deadzone,
             cfg.hysteresis_deg,
             prev_zone,
-            cfg.rotate_zones_half_step,
+            cfg.rotate_spell_zones_half_step,
         );
 
         let hovered_spell_index = hovered_zone.and_then(|z| pad_spells.get(z).copied());
@@ -1111,13 +1134,16 @@ mod tests {
     /// used by unit tests exercising individual state-machine behaviors independently.
     fn test_base_cfg() -> StateConfig {
         StateConfig {
+            left_pad_assignment: PadAssignment::SpellOverflow,
+            right_pad_assignment: PadAssignment::Spells,
             primary_pad_max_spells: 8,
-            secondary_pad_enabled: true,
-            split_order: PadSplitOrder::RightFirst,
+            primary_pad_max_consumables: 4,
             trigger_mode: TriggerMode::Click,
             lock_slot1_default_spell: false,
+            lock_slot1_default_consumable: false,
             catalyst_heavy_casts_slot2: false,
-            rotate_zones_half_step: false,
+            rotate_spell_zones_half_step: false,
+            rotate_consumable_zones_half_step: false,
             center_deadzone: 0.35,
             hysteresis_deg: 6.0,
             pressure_click_threshold: 0.0,
@@ -1428,11 +1454,12 @@ mod tests {
 
     // Bugs caught: 0, False positives: 0
     #[test]
-    fn primary_pad_max_spells_routes_overflow_to_secondary_pad() {
+    fn primary_pad_max_spells_routes_overflow_and_disabled_pad_stays_inert() {
         let mut sm = CastStateMachine::new();
         let cfg = StateConfig {
+            left_pad_assignment: PadAssignment::SpellOverflow,
+            right_pad_assignment: PadAssignment::Spells,
             primary_pad_max_spells: 4,
-            split_order: PadSplitOrder::RightFirst,
             trigger_mode: TriggerMode::Click,
             min_cast_pulse_frames: 1,
             ..test_base_cfg()
@@ -1453,9 +1480,9 @@ mod tests {
             CastAction::Inject(plain_intent(PadSide::Left, 5, true))
         );
 
-        // When secondary_pad_enabled is false, clicking the secondary pad never casts overflow spells.
+        // When Left pad is Disabled, clicking Left never casts or hovers, AND Right gets all 6 spells uncapped!
         let disabled_overflow = StateConfig {
-            secondary_pad_enabled: false,
+            left_pad_assignment: PadAssignment::Disabled,
             ..cfg
         };
         assert_eq!(
@@ -1467,6 +1494,22 @@ mod tests {
             CastAction::None
         );
         assert_eq!(sm.left.hovered_zone, None);
+        assert!(!sm.left.zone_crossed);
+        // Right pad with 6 spells uncapped -> South (180 deg) is spell 3 (index 3 of 6: 0, 60, 120, 180, 240, 300).
+        assert_eq!(
+            sm.step(&state_right(true, true, 0.0, 0.8), &disabled_overflow, 6, true),
+            CastAction::Inject(plain_intent(PadSide::Right, 3, true))
+        );
+        let _ = sm.step(&state_right(false, false, 0.0, 0.0), &disabled_overflow, 6, true);
+        // 300 deg (NW) is spell 5 — reachable directly on Right pad without an overflow pad!
+        let nw = {
+            let rad = 300.0_f32.to_radians();
+            state_right(true, true, rad.sin() * 0.8, -rad.cos() * 0.8)
+        };
+        assert_eq!(
+            sm.step(&nw, &disabled_overflow, 6, true),
+            CastAction::Inject(plain_intent(PadSide::Right, 5, true))
+        );
     }
 
     // Bugs caught: 0, False positives: 0
@@ -1715,7 +1758,7 @@ mod tests {
         let mut rot_sm = CastStateMachine::new();
         let rot_cfg = StateConfig {
             trigger_mode: TriggerMode::HoverOnly,
-            rotate_zones_half_step: true,
+            rotate_spell_zones_half_step: true,
             ..test_base_cfg()
         };
         assert_eq!(
@@ -1737,8 +1780,9 @@ mod tests {
     fn hover_only_respects_primary_pad_precedence() {
         let mut sm = CastStateMachine::new();
         let cfg = StateConfig {
+            left_pad_assignment: PadAssignment::SpellOverflow,
+            right_pad_assignment: PadAssignment::Spells,
             primary_pad_max_spells: 4,
-            split_order: PadSplitOrder::RightFirst,
             trigger_mode: TriggerMode::HoverOnly,
             ..test_base_cfg()
         };
@@ -1786,13 +1830,14 @@ mod tests {
         let _ = sm.step(&state_left(true, false, 0.0, 0.8), &cfg, 6, true);
         assert_eq!(sm.hover_select_spell(), Some(5));
 
-        // LeftFirst reverses precedence so Left wins when both pads are hovered.
+        // Left = Spells, Right = SpellOverflow reverses precedence so Left wins when both pads are hovered.
         let left_first = StateConfig {
-            split_order: PadSplitOrder::LeftFirst,
+            left_pad_assignment: PadAssignment::Spells,
+            right_pad_assignment: PadAssignment::SpellOverflow,
             ..cfg
         };
         let _ = sm.step(&both_hovered, &left_first, 6, true);
-        // Under LeftFirst, Left gets 0..4 (South = 2) and Right gets 4..6.
+        // Under Left = Spells, Left gets 0..4 (South = 2) and Right gets 4..6.
         assert_eq!(sm.hover_select_spell(), Some(2));
     }
 

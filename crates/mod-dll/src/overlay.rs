@@ -9,12 +9,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use er_sc_core::{
-    CastHand, HapticEvent, MAX_FULL_CHARGE_HOLD_MS, MAX_PRESSURE, MAX_PRIMARY_PAD_SPELLS,
-    MIN_FULL_CHARGE_HOLD_MS, PadOverlayActivity, PadSample, PadSide,
-    PadSplitOrder, PadZoneSpec, TriggerMode, ZoneGeometry, clamp_to_rounded_square,
-    compute_icon_layout, dynamic_zones, ease_out_fade_alpha, pad_spell_indices,
-    resolve_cast_button, resolve_heavy_slot2_cast_button, rounded_square_boundary_point,
-    rounded_square_sector_samples, select_shared_overlay_pad,
+    CastHand, HapticEvent, MAX_FULL_CHARGE_HOLD_MS, MAX_PRESSURE, MAX_PRIMARY_PAD_CONSUMABLES,
+    MAX_PRIMARY_PAD_SPELLS, MIN_FULL_CHARGE_HOLD_MS, PadAssignment, PadCategory,
+    PadOverlayActivity, PadSample, PadSide, PadZoneSpec, TriggerMode, ZoneGeometry,
+    clamp_to_rounded_square, compute_icon_layout, dynamic_zones, ease_out_fade_alpha,
+    pad_spell_indices, resolve_cast_button, resolve_heavy_slot2_cast_button,
+    rounded_square_boundary_point, rounded_square_sector_samples, select_shared_overlay_pad,
 };
 use hudhook::imgui::{
     Condition, Context, DrawListMut, FontConfig, FontGlyphRanges, FontId, FontSource, ImColor32,
@@ -319,19 +319,20 @@ impl SpellWheelOverlay {
 
         if cfg.overlay.always_show {
             for side in [PadSide::Right, PadSide::Left] {
+                let assignment = cfg.pad_assignment(side);
+                if assignment.is_disabled() {
+                    continue;
+                }
                 let spell_indices = pad_spell_indices(
                     side,
+                    cfg.left_pad_assignment,
+                    cfg.right_pad_assignment,
                     snap.attuned_spells.len(),
                     cfg.primary_pad_max_spells,
-                    cfg.split_order,
-                    cfg.secondary_pad_enabled,
                     cfg.lock_slot1_default_spell,
                     reserve_slot2,
                 );
-                let is_secondary = side != cfg.split_order.primary_pad();
-                if (is_secondary && !cfg.secondary_pad_enabled)
-                    || (spell_indices.is_empty() && !force_preview)
-                {
+                if spell_indices.is_empty() && !force_preview {
                     continue;
                 }
                 let (anchor_x, anchor_y) = match side {
@@ -365,19 +366,19 @@ impl SpellWheelOverlay {
         // giving primary-pad precedence when both trackpads are held simultaneously.
         let r_spells = pad_spell_indices(
             PadSide::Right,
+            cfg.left_pad_assignment,
+            cfg.right_pad_assignment,
             snap.attuned_spells.len(),
             cfg.primary_pad_max_spells,
-            cfg.split_order,
-            cfg.secondary_pad_enabled,
             cfg.lock_slot1_default_spell,
             reserve_slot2,
         );
         let l_spells = pad_spell_indices(
             PadSide::Left,
+            cfg.left_pad_assignment,
+            cfg.right_pad_assignment,
             snap.attuned_spells.len(),
             cfg.primary_pad_max_spells,
-            cfg.split_order,
-            cfg.secondary_pad_enabled,
             cfg.lock_slot1_default_spell,
             reserve_slot2,
         );
@@ -415,13 +416,29 @@ impl SpellWheelOverlay {
             },
         };
 
+        let preview_pad = cfg.primary_spell_pad().or_else(|| {
+            if !cfg.right_pad_assignment.is_disabled() {
+                Some(PadSide::Right)
+            } else if !cfg.left_pad_assignment.is_disabled() {
+                Some(PadSide::Left)
+            } else {
+                None
+            }
+        });
+
         let chosen = select_shared_overlay_pad(
-            cfg.split_order,
-            right_activity,
+            cfg.left_pad_assignment,
+            cfg.right_pad_assignment,
             left_activity,
+            right_activity,
             base_opacity,
         )
-        .or_else(|| force_preview.then_some((cfg.split_order.primary_pad(), base_opacity)));
+        .or_else(|| {
+            force_preview
+                .then_some(preview_pad)
+                .flatten()
+                .map(|pad| (pad, base_opacity))
+        });
 
         if let Some((side, alpha)) = chosen
             && alpha > 0.01
@@ -466,7 +483,7 @@ impl SpellWheelOverlay {
         let win_w = 500.0 * scale;
         let win_h = 720.0 * scale;
         let pos_x = (disp_w - win_w - 40.0 * scale).max(20.0 * scale);
-        ui.window("Steam Controller Spells")
+        ui.window("Steam Controller Wheel")
             .opened(settings_open)
             .size([win_w, win_h], Condition::FirstUseEver)
             .position([pos_x, 40.0 * scale], Condition::FirstUseEver)
@@ -494,7 +511,59 @@ impl SpellWheelOverlay {
                 ui.text_colored(status_col, status_text);
                 ui.separator();
 
-                ui.text("Mode & Casting");
+                ui.text("Pad Setup");
+                if let Some(_combo) =
+                    ui.begin_combo("Right Pad", cfg.right_pad_assignment.label())
+                {
+                    for role in PadAssignment::ALL {
+                        let selected = cfg.right_pad_assignment == role;
+                        if ui.selectable_config(role.label()).selected(selected).build() {
+                            cfg.right_pad_assignment = role;
+                            *dirty = true;
+                        }
+                    }
+                }
+                if let Some(_combo) = ui.begin_combo("Left Pad", cfg.left_pad_assignment.label()) {
+                    for role in PadAssignment::ALL {
+                        let selected = cfg.left_pad_assignment == role;
+                        if ui.selectable_config(role.label()).selected(selected).build() {
+                            cfg.left_pad_assignment = role;
+                            *dirty = true;
+                        }
+                    }
+                }
+
+                let has_spells = cfg.has_category(PadCategory::Spells);
+                let has_spell_primary = cfg.left_pad_assignment == PadAssignment::Spells
+                    || cfg.right_pad_assignment == PadAssignment::Spells;
+                let has_spell_overflow = cfg.has_overflow_for(PadCategory::Spells);
+                let has_consumables = cfg.has_category(PadCategory::Consumables);
+                let has_consumable_primary = cfg.left_pad_assignment == PadAssignment::Consumables
+                    || cfg.right_pad_assignment == PadAssignment::Consumables;
+                let has_consumable_overflow = cfg.has_overflow_for(PadCategory::Consumables);
+                let any_pad_enabled = !cfg.left_pad_assignment.is_disabled()
+                    || !cfg.right_pad_assignment.is_disabled();
+
+                if !any_pad_enabled {
+                    let _col = ui.push_style_color(StyleColor::Text, [0.95, 0.78, 0.35, 0.95]);
+                    ui.text_wrapped("Both pads are Disabled; trackpad wheels are inactive.");
+                } else {
+                    if has_spell_overflow && !has_spell_primary {
+                        let _col =
+                            ui.push_style_color(StyleColor::Text, [0.95, 0.78, 0.35, 0.95]);
+                        ui.text_wrapped(
+                            "Note: Spell Overflow has no primary Spells pad; showing slots after Primary Pad Max Spells.",
+                        );
+                    }
+                    if has_consumable_overflow && !has_consumable_primary {
+                        let _col =
+                            ui.push_style_color(StyleColor::Text, [0.95, 0.78, 0.35, 0.95]);
+                        ui.text_wrapped(
+                            "Note: Consumable Overflow has no primary Consumables pad; showing slots after Primary Pad Max Consumables.",
+                        );
+                    }
+                }
+
                 if let Some(_combo) = ui.begin_combo("Trigger Mode", cfg.trigger_mode.label()) {
                     for mode in TriggerMode::ALL {
                         let selected = cfg.trigger_mode == mode;
@@ -503,74 +572,6 @@ impl SpellWheelOverlay {
                             *dirty = true;
                         }
                     }
-                }
-                if cfg.trigger_mode.casts_from_touchpad() {
-                    if let Some(_combo) = ui.begin_combo("Cast Hand", cfg.cast_hand.label()) {
-                        for hand in CastHand::ALL {
-                            let selected = cfg.cast_hand == hand;
-                            if ui.selectable_config(hand.label()).selected(selected).build() {
-                                cfg.cast_hand = hand;
-                                *dirty = true;
-                            }
-                        }
-                    }
-                } else {
-                    let hint = if cfg.lock_slot1_default_spell {
-                        "Hover selects spell; lifting reverts to Slot 1. Cast with R1/L1/R2/L2."
-                    } else {
-                        "Hover switches active spell; cast with R1/L1/R2/L2."
-                    };
-                    ui.text_colored([0.72, 0.67, 0.56, 0.92], hint);
-                }
-                if ui.checkbox(
-                    "Lock Slot 1 to Default Spell",
-                    &mut cfg.lock_slot1_default_spell,
-                ) {
-                    *dirty = true;
-                }
-                if ui.checkbox(
-                    "Catalyst Heavy Attack (R2) Casts Slot 2",
-                    &mut cfg.catalyst_heavy_casts_slot2,
-                ) {
-                    *dirty = true;
-                }
-
-                ui.separator();
-                ui.text("Pad Layout");
-                if let Some(_combo) = ui.begin_combo("Slot Split", cfg.split_order.label()) {
-                    for order in PadSplitOrder::ALL {
-                        let selected = cfg.split_order == order;
-                        if ui
-                            .selectable_config(order.label())
-                            .selected(selected)
-                            .build()
-                        {
-                            cfg.split_order = order;
-                            *dirty = true;
-                        }
-                    }
-                }
-
-                let mut max_primary = cfg
-                    .primary_pad_max_spells
-                    .clamp(1, MAX_PRIMARY_PAD_SPELLS) as i32;
-                if ui
-                    .slider_config("Primary Pad Max Spells", 1, MAX_PRIMARY_PAD_SPELLS as i32)
-                    .display_format("%d")
-                    .build(&mut max_primary)
-                {
-                    cfg.primary_pad_max_spells =
-                        max_primary.clamp(1, MAX_PRIMARY_PAD_SPELLS as i32) as usize;
-                    *dirty = true;
-                }
-                if ui.checkbox("Enable Overflow Pad", &mut cfg.secondary_pad_enabled) {
-                    *dirty = true;
-                }
-                if ui.checkbox(
-                    "Rotate Zones Half-Step (4 Spells -> Corners)",
-                    &mut cfg.rotate_zones_half_step,
-                ) {
-                    *dirty = true;
                 }
                 if ui
                     .slider_config("Center Deadzone", 0.0, 0.65)
@@ -587,7 +588,110 @@ impl SpellWheelOverlay {
                     *dirty = true;
                 }
 
-                if cfg.trigger_mode.casts_from_touchpad() {
+                if has_spells {
+                    ui.separator();
+                    ui.text("Spells");
+                    if cfg.trigger_mode.casts_from_touchpad() {
+                        if let Some(_combo) = ui.begin_combo("Cast Hand", cfg.cast_hand.label()) {
+                            for hand in CastHand::ALL {
+                                let selected = cfg.cast_hand == hand;
+                                if ui.selectable_config(hand.label()).selected(selected).build() {
+                                    cfg.cast_hand = hand;
+                                    *dirty = true;
+                                }
+                            }
+                        }
+                    } else {
+                        let hint = if cfg.lock_slot1_default_spell {
+                            "Hover selects spell; lifting reverts to Slot 1. Cast with R1/L1/R2/L2."
+                        } else {
+                            "Hover switches active spell; cast with R1/L1/R2/L2."
+                        };
+                        let _col =
+                            ui.push_style_color(StyleColor::Text, [0.72, 0.67, 0.56, 0.92]);
+                        ui.text_wrapped(hint);
+                    }
+                    if ui.checkbox(
+                        "Lock Slot 1 to Default Spell",
+                        &mut cfg.lock_slot1_default_spell,
+                    ) {
+                        *dirty = true;
+                    }
+                    if ui.checkbox(
+                        "Catalyst Heavy Attack (R2) Casts Slot 2",
+                        &mut cfg.catalyst_heavy_casts_slot2,
+                    ) {
+                        *dirty = true;
+                    }
+                    if has_spell_overflow {
+                        let mut max_primary = cfg
+                            .primary_pad_max_spells
+                            .clamp(1, MAX_PRIMARY_PAD_SPELLS)
+                            as i32;
+                        if ui
+                            .slider_config(
+                                "Primary Pad Max Spells",
+                                1,
+                                MAX_PRIMARY_PAD_SPELLS as i32,
+                            )
+                            .display_format("%d")
+                            .build(&mut max_primary)
+                        {
+                            cfg.primary_pad_max_spells =
+                                max_primary.clamp(1, MAX_PRIMARY_PAD_SPELLS as i32) as usize;
+                            *dirty = true;
+                        }
+                    }
+                    if ui.checkbox(
+                        "Rotate Spell Zones Half-Step (4 -> Corners)",
+                        &mut cfg.rotate_spell_zones_half_step,
+                    ) {
+                        *dirty = true;
+                    }
+                }
+
+                if has_consumables {
+                    ui.separator();
+                    ui.text("Consumables");
+                    let _col = ui.push_style_color(StyleColor::Text, [0.95, 0.78, 0.35, 0.95]);
+                    ui.text_wrapped(
+                        "Consumables data & overlay are not wired yet; Consumables pads stay inert until enabled.",
+                    );
+                    drop(_col);
+                    if ui.checkbox(
+                        "Lock Slot 1 to Default Consumable",
+                        &mut cfg.lock_slot1_default_consumable,
+                    ) {
+                        *dirty = true;
+                    }
+                    if has_consumable_overflow {
+                        let mut max_primary = cfg
+                            .primary_pad_max_consumables
+                            .clamp(1, MAX_PRIMARY_PAD_CONSUMABLES)
+                            as i32;
+                        if ui
+                            .slider_config(
+                                "Primary Pad Max Consumables",
+                                1,
+                                MAX_PRIMARY_PAD_CONSUMABLES as i32,
+                            )
+                            .display_format("%d")
+                            .build(&mut max_primary)
+                        {
+                            cfg.primary_pad_max_consumables =
+                                max_primary.clamp(1, MAX_PRIMARY_PAD_CONSUMABLES as i32) as usize;
+                            *dirty = true;
+                        }
+                    }
+                    if ui.checkbox(
+                        "Rotate Consumable Zones Half-Step (4 -> Corners)",
+                        &mut cfg.rotate_consumable_zones_half_step,
+                    ) {
+                        *dirty = true;
+                    }
+                }
+
+                if any_pad_enabled && cfg.trigger_mode.casts_from_touchpad() {
                     ui.separator();
                     ui.text("Force & Charge Tuning");
                     if cfg.trigger_mode == TriggerMode::Click
@@ -598,37 +702,44 @@ impl SpellWheelOverlay {
                     {
                         *dirty = true;
                     }
-                    if ui.checkbox(
-                        "Press Harder to Charge Cast",
-                        &mut cfg.hard_press_charge_enabled,
-                    ) {
-                        *dirty = true;
-                    }
-                    if cfg.hard_press_charge_enabled {
-                        let state_cfg = cfg.to_state_config();
-                        let min_stage2 = state_cfg.min_charge_pressure_threshold();
-                        let mut stage2_display = state_cfg.effective_charge_pressure_threshold();
-                        if ui
-                            .slider_config("Hard-Press Charge Threshold", min_stage2, MAX_PRESSURE)
-                            .display_format("%.2f")
-                            .build(&mut stage2_display)
-                        {
-                            cfg.charge_pressure_threshold = stage2_display;
+                    if has_spells {
+                        if ui.checkbox(
+                            "Press Harder to Charge Cast (Spells)",
+                            &mut cfg.hard_press_charge_enabled,
+                        ) {
                             *dirty = true;
                         }
-                        let mut hold_ms = state_cfg.effective_full_charge_hold_ms() as i32;
-                        if ui
-                            .slider_config(
-                                "Full-Charge Hold (ms)",
-                                MIN_FULL_CHARGE_HOLD_MS as i32,
-                                MAX_FULL_CHARGE_HOLD_MS as i32,
-                            )
-                            .display_format("%d ms")
-                            .build(&mut hold_ms)
-                        {
-                            cfg.full_charge_hold_ms = (hold_ms as u32)
-                                .clamp(MIN_FULL_CHARGE_HOLD_MS, MAX_FULL_CHARGE_HOLD_MS);
-                            *dirty = true;
+                        if cfg.hard_press_charge_enabled {
+                            let state_cfg = cfg.to_state_config();
+                            let min_stage2 = state_cfg.min_charge_pressure_threshold();
+                            let mut stage2_display =
+                                state_cfg.effective_charge_pressure_threshold();
+                            if ui
+                                .slider_config(
+                                    "Hard-Press Charge Threshold",
+                                    min_stage2,
+                                    MAX_PRESSURE,
+                                )
+                                .display_format("%.2f")
+                                .build(&mut stage2_display)
+                            {
+                                cfg.charge_pressure_threshold = stage2_display;
+                                *dirty = true;
+                            }
+                            let mut hold_ms = state_cfg.effective_full_charge_hold_ms() as i32;
+                            if ui
+                                .slider_config(
+                                    "Full-Charge Hold (ms)",
+                                    MIN_FULL_CHARGE_HOLD_MS as i32,
+                                    MAX_FULL_CHARGE_HOLD_MS as i32,
+                                )
+                                .display_format("%d ms")
+                                .build(&mut hold_ms)
+                            {
+                                cfg.full_charge_hold_ms = (hold_ms as u32)
+                                    .clamp(MIN_FULL_CHARGE_HOLD_MS, MAX_FULL_CHARGE_HOLD_MS);
+                                *dirty = true;
+                            }
                         }
                     }
                     ui.text_colored(
@@ -881,14 +992,17 @@ impl SpellWheelOverlay {
                     ));
 
                     ui.separator();
-                    let reserve_slot2 = slot2_reserved_for_heavy(cfg, snap);
+                    let reserve_slot2 = has_spells && slot2_reserved_for_heavy(cfg, snap);
                     for spell in &snap.attuned_spells {
                         let school_tag = match spell.school {
                             SpellSchool::Sorcery => "Sor",
                             SpellSchool::Incantation => "Inc",
                             SpellSchool::Other => "Mag",
                         };
-                        let lock_tag = if cfg.lock_slot1_default_spell && spell.compact_index == 0 {
+                        let lock_tag = if has_spells
+                            && cfg.lock_slot1_default_spell
+                            && spell.compact_index == 0
+                        {
                             " [LOCKED]"
                         } else if reserve_slot2 && spell.compact_index == 1 {
                             " [R2]"
@@ -975,7 +1089,7 @@ fn draw_pad_overlay(
         PadSide::Left => snap.left_hovered_zone,
         PadSide::Right => snap.right_hovered_zone,
     };
-    let zones = dynamic_zones(spell_indices.len(), cfg.rotate_zones_half_step);
+    let zones = dynamic_zones(spell_indices.len(), cfg.rotate_spell_zones_half_step);
 
     draw_trackpad_overlay(
         draw,
@@ -1124,17 +1238,22 @@ fn draw_trackpad_overlay(
     }
 
     if zones.is_empty() {
-        let empty_label = match (side, side == cfg.split_order.primary_pad()) {
-            (PadSide::Right, true) => "R PAD (empty)",
-            (PadSide::Right, false) => "R PAD (overflow)",
-            (PadSide::Left, true) => "L PAD (empty)",
-            (PadSide::Left, false) => "L PAD (overflow)",
+        let side_prefix = match side {
+            PadSide::Right => "R",
+            PadSide::Left => "L",
         };
+        let assignment = cfg.pad_assignment(side);
+        let state = if assignment.is_overflow() {
+            "overflow"
+        } else {
+            "empty"
+        };
+        let empty_label = format!("{side_prefix} {} ({state})", assignment.short_tag());
         draw_centered_text(
             draw,
             ui,
             center,
-            empty_label,
+            &empty_label,
             rgb_a(COL_GOLD_MUTED, 0.72 * alpha),
             alpha,
         );
