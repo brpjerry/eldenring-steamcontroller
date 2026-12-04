@@ -1223,195 +1223,58 @@ mod tests {
     // Bugs caught: 0, False positives: 1
     #[test]
     fn pad_category_slot_slice_covers_all_role_pairings_and_uncapped_primary() {
-        // Primary + Overflow splits at primary_max.
-        assert_eq!(
-            pad_category_slot_slice(
-                PadSide::Right,
-                PadAssignment::SpellOverflow,
-                PadAssignment::Spells,
-                PadCategory::Spells,
-                6,
-                4,
-            ),
-            (0, 4)
-        );
-        assert_eq!(
-            pad_category_slot_slice(
-                PadSide::Left,
-                PadAssignment::SpellOverflow,
-                PadAssignment::Spells,
-                PadCategory::Spells,
-                6,
-                4,
-            ),
-            (4, 2)
-        );
-
-        // Primary WITHOUT matching Overflow receives ALL available slots (never silently drops extras).
-        for other in [
-            PadAssignment::Disabled,
-            PadAssignment::Consumables,
-            PadAssignment::ConsumableOverflow,
-            PadAssignment::Spells,
-        ] {
-            assert_eq!(
-                pad_category_slot_slice(
-                    PadSide::Right,
-                    other,
-                    PadAssignment::Spells,
-                    PadCategory::Spells,
-                    10,
-                    4,
-                ),
-                (0, 10),
-                "primary Spells without SpellOverflow should stay uncapped when Left={other:?}"
-            );
-        }
-        for other in [
-            PadAssignment::Disabled,
-            PadAssignment::Spells,
-            PadAssignment::SpellOverflow,
-            PadAssignment::Consumables,
-        ] {
-            assert_eq!(
-                pad_category_slot_slice(
-                    PadSide::Left,
-                    PadAssignment::Consumables,
-                    other,
-                    PadCategory::Consumables,
-                    8,
-                    4,
-                ),
-                (0, 8),
-                "primary Consumables without ConsumableOverflow should stay uncapped when Right={other:?}"
-            );
-        }
-
-        // Left primary + Right overflow flips cleanly.
-        assert_eq!(
-            pad_category_slot_slice(
-                PadSide::Left,
-                PadAssignment::Spells,
-                PadAssignment::SpellOverflow,
-                PadCategory::Spells,
-                6,
-                4,
-            ),
-            (0, 4)
-        );
-        assert_eq!(
-            pad_category_slot_slice(
-                PadSide::Right,
-                PadAssignment::Spells,
-                PadAssignment::SpellOverflow,
-                PadCategory::Spells,
-                6,
-                4,
-            ),
-            (4, 2)
-        );
-
-        // Overflow WITHOUT Primary still deterministically slices slots after primary_max.
-        assert_eq!(
-            pad_category_slot_slice(
-                PadSide::Left,
-                PadAssignment::SpellOverflow,
-                PadAssignment::Disabled,
-                PadCategory::Spells,
-                6,
-                4,
-            ),
-            (4, 2)
-        );
-
-        // Fewer spells than cap -> overflow pad gets 0.
-        assert_eq!(
-            pad_category_slot_slice(
-                PadSide::Left,
-                PadAssignment::SpellOverflow,
-                PadAssignment::Spells,
-                PadCategory::Spells,
-                2,
-                8,
-            ),
-            (2, 0)
-        );
-
-        // Exhaustively verify every one of the 49 (left, right) pairings across all 3 categories:
+        // Every (left, right) pairing across all 3 categories, with fewer, equal and more items
+        // than the primary cap:
         // - Primary + Overflow of the same category partitions 0..total with zero gap or overlap.
         // - Primary without matching Overflow gets the full 0..total slice.
         // - Identical roles mirror the exact same slice.
         // - Disabled or mismatched-category pads stay empty.
         for left in PadAssignment::ALL {
             for right in PadAssignment::ALL {
-                for cat in [
-                    PadCategory::Spells,
-                    PadCategory::Consumables,
-                    PadCategory::Hardswaps,
+                for (cat, pri, ovf) in [
+                    (
+                        PadCategory::Spells,
+                        PadAssignment::Spells,
+                        PadAssignment::SpellOverflow,
+                    ),
+                    (
+                        PadCategory::Consumables,
+                        PadAssignment::Consumables,
+                        PadAssignment::ConsumableOverflow,
+                    ),
+                    (
+                        PadCategory::Hardswaps,
+                        PadAssignment::Hardswaps,
+                        PadAssignment::HardswapOverflow,
+                    ),
                 ] {
-                    let total = 7;
-                    let cap = 4;
-                    let (ls, ll) = pad_category_slot_slice(
-                        PadSide::Left,
-                        left,
-                        right,
-                        cat,
-                        total,
-                        cap,
-                    );
-                    let (rs, rl) = pad_category_slot_slice(
-                        PadSide::Right,
-                        left,
-                        right,
-                        cat,
-                        total,
-                        cap,
-                    );
-                    assert!(ls + ll <= total);
-                    assert!(rs + rl <= total);
-
-                    let pri = match cat {
-                        PadCategory::Spells => PadAssignment::Spells,
-                        PadCategory::Consumables => PadAssignment::Consumables,
-                        PadCategory::Hardswaps => PadAssignment::Hardswaps,
-                    };
-                    let ovf = PadAssignment::overflow_for(cat);
-                    match (left == pri, left == ovf, right == pri, right == ovf) {
-                        (true, _, _, true) => {
-                            assert_eq!((ls, ll), (0, cap));
-                            assert_eq!((rs, rl), (cap, total - cap));
-                        }
-                        (_, true, true, _) => {
-                            assert_eq!((rs, rl), (0, cap));
-                            assert_eq!((ls, ll), (cap, total - cap));
-                        }
-                        (true, _, true, _) => {
-                            assert_eq!((ls, ll), (0, total));
-                            assert_eq!((rs, rl), (0, total));
-                        }
-                        (_, true, _, true) => {
-                            assert_eq!((ls, ll), (cap, total - cap));
-                            assert_eq!((rs, rl), (cap, total - cap));
-                        }
-                        (true, _, false, false) => {
-                            assert_eq!((ls, ll), (0, total));
-                            assert_eq!((rs, rl), (0, 0));
-                        }
-                        (false, false, true, _) => {
-                            assert_eq!((ls, ll), (0, 0));
-                            assert_eq!((rs, rl), (0, total));
-                        }
-                        (_, true, false, false) => {
-                            assert_eq!((ls, ll), (cap, total - cap));
-                            assert_eq!((rs, rl), (0, 0));
-                        }
-                        (false, false, _, true) => {
-                            assert_eq!((ls, ll), (0, 0));
-                            assert_eq!((rs, rl), (cap, total - cap));
-                        }
-                        (false, false, false, false) => {
-                            assert_eq!((ls, ll), (0, 0));
-                            assert_eq!((rs, rl), (0, 0));
+                    for total in [0, 2, 4, 7, 14] {
+                        for cap in [1, 4, 12] {
+                            let slice =
+                                |pad| pad_category_slot_slice(pad, left, right, cat, total, cap);
+                            let (l, r) = (slice(PadSide::Left), slice(PadSide::Right));
+                            let split = total.min(cap);
+                            let all = (0, total);
+                            let head = (0, split);
+                            let tail = (split, total - split);
+                            let none = (0, 0);
+                            let roles = (left == pri, left == ovf, right == pri, right == ovf);
+                            let expected = match roles {
+                                (true, _, _, true) => (head, tail),
+                                (_, true, true, _) => (tail, head),
+                                (true, _, true, _) => (all, all),
+                                (_, true, _, true) => (tail, tail),
+                                (true, _, false, false) => (all, none),
+                                (false, false, true, _) => (none, all),
+                                (_, true, false, false) => (tail, none),
+                                (false, false, _, true) => (none, tail),
+                                (false, false, false, false) => (none, none),
+                            };
+                            assert_eq!(
+                                (l, r),
+                                expected,
+                                "left={left:?} right={right:?} cat={cat:?} total={total} cap={cap}"
+                            );
                         }
                     }
                 }
@@ -1714,13 +1577,16 @@ mod tests {
     // Bugs caught: 0, False positives: 0
     #[test]
     fn shared_overlay_prefers_primary_on_simultaneous_hold_and_handles_fade_ties() {
-        let active = |touched: bool, fade_alpha: f32| PadOverlayActivity {
-            has_items: true,
-            touched,
-            acting: false,
-            fade_alpha,
-            last_touch_seq: 0,
+        let pad = |touched: bool, acting: bool, fade_alpha: f32, last_touch_seq: u64| {
+            PadOverlayActivity {
+                has_items: true,
+                touched,
+                acting,
+                fade_alpha,
+                last_touch_seq,
+            }
         };
+        let active = |touched: bool, fade_alpha: f32| pad(touched, false, fade_alpha, 0);
         let empty = PadOverlayActivity::default();
 
         let r_pri_l_ovf = (PadAssignment::SpellOverflow, PadAssignment::Spells);
@@ -1802,10 +1668,7 @@ mod tests {
                 PadAssignment::SpellOverflow,
                 PadOverlayActivity {
                     has_items: false,
-                    touched: true,
-                    acting: false,
-                    fade_alpha: 0.92,
-                    last_touch_seq: 1,
+                    ..pad(true, false, 0.92, 1)
                 },
                 active(true, 0.92),
                 0.92
@@ -1820,10 +1683,7 @@ mod tests {
                 r_pri_l_ovf.1,
                 PadOverlayActivity {
                     has_items: false,
-                    touched: true,
-                    acting: false,
-                    fade_alpha: 0.92,
-                    last_touch_seq: 1,
+                    ..pad(true, false, 0.92, 1)
                 },
                 active(false, 0.0),
                 0.92
@@ -1840,20 +1700,8 @@ mod tests {
             select_shared_overlay_pad(
                 PadAssignment::Consumables,
                 PadAssignment::Spells,
-                PadOverlayActivity {
-                    has_items: true,
-                    touched: false,
-                    acting: true,
-                    fade_alpha: 0.0,
-                    last_touch_seq: 1,
-                },
-                PadOverlayActivity {
-                    has_items: true,
-                    touched: true,
-                    acting: false,
-                    fade_alpha: 0.92,
-                    last_touch_seq: 5,
-                },
+                pad(false, true, 0.0, 1),
+                pad(true, false, 0.92, 5),
                 0.92
             ),
             Some((PadSide::Left, 0.92))
@@ -1865,20 +1713,8 @@ mod tests {
             select_shared_overlay_pad(
                 PadAssignment::Consumables,
                 PadAssignment::Spells,
-                PadOverlayActivity {
-                    has_items: true,
-                    touched: true,
-                    acting: false,
-                    fade_alpha: 0.92,
-                    last_touch_seq: 4,
-                },
-                PadOverlayActivity {
-                    has_items: true,
-                    touched: true,
-                    acting: false,
-                    fade_alpha: 0.92,
-                    last_touch_seq: 2,
-                },
+                pad(true, false, 0.92, 4),
+                pad(true, false, 0.92, 2),
                 0.92
             ),
             Some((PadSide::Left, 0.92))
@@ -1887,20 +1723,8 @@ mod tests {
             select_shared_overlay_pad(
                 PadAssignment::Consumables,
                 PadAssignment::Spells,
-                PadOverlayActivity {
-                    has_items: true,
-                    touched: true,
-                    acting: false,
-                    fade_alpha: 0.92,
-                    last_touch_seq: 3,
-                },
-                PadOverlayActivity {
-                    has_items: true,
-                    touched: true,
-                    acting: false,
-                    fade_alpha: 0.92,
-                    last_touch_seq: 3,
-                },
+                pad(true, false, 0.92, 3),
+                pad(true, false, 0.92, 3),
                 0.92
             ),
             Some((PadSide::Right, 0.92))
@@ -1910,20 +1734,8 @@ mod tests {
             select_shared_overlay_pad(
                 PadAssignment::ConsumableOverflow,
                 PadAssignment::Consumables,
-                PadOverlayActivity {
-                    has_items: true,
-                    touched: true,
-                    acting: false,
-                    fade_alpha: 0.92,
-                    last_touch_seq: 10,
-                },
-                PadOverlayActivity {
-                    has_items: true,
-                    touched: true,
-                    acting: false,
-                    fade_alpha: 0.92,
-                    last_touch_seq: 1,
-                },
+                pad(true, false, 0.92, 10),
+                pad(true, false, 0.92, 1),
                 0.92
             ),
             Some((PadSide::Right, 0.92))
@@ -1934,20 +1746,8 @@ mod tests {
             select_shared_overlay_pad(
                 PadAssignment::Consumables,
                 PadAssignment::SpellOverflow,
-                PadOverlayActivity {
-                    has_items: true,
-                    touched: true,
-                    acting: false,
-                    fade_alpha: 0.92,
-                    last_touch_seq: 2,
-                },
-                PadOverlayActivity {
-                    has_items: true,
-                    touched: true,
-                    acting: false,
-                    fade_alpha: 0.92,
-                    last_touch_seq: 9,
-                },
+                pad(true, false, 0.92, 2),
+                pad(true, false, 0.92, 9),
                 0.92
             ),
             Some((PadSide::Right, 0.92))
@@ -1956,20 +1756,8 @@ mod tests {
             select_shared_overlay_pad(
                 PadAssignment::Consumables,
                 PadAssignment::SpellOverflow,
-                PadOverlayActivity {
-                    has_items: true,
-                    touched: true,
-                    acting: false,
-                    fade_alpha: 0.92,
-                    last_touch_seq: 4,
-                },
-                PadOverlayActivity {
-                    has_items: true,
-                    touched: true,
-                    acting: false,
-                    fade_alpha: 0.92,
-                    last_touch_seq: 4,
-                },
+                pad(true, false, 0.92, 4),
+                pad(true, false, 0.92, 4),
                 0.92
             ),
             Some((PadSide::Left, 0.92))
