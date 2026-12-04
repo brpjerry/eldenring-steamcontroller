@@ -441,7 +441,12 @@ mod tests {
 
     use super::*;
 
-    fn spell(compact_index: usize, name: &str, school: SpellSchool, fp_cost: i16) -> AttunedSpellInfo {
+    fn spell(
+        compact_index: usize,
+        name: &str,
+        school: SpellSchool,
+        fp_cost: i16,
+    ) -> AttunedSpellInfo {
         AttunedSpellInfo {
             compact_index,
             raw_slot_index: compact_index,
@@ -455,7 +460,12 @@ mod tests {
     }
 
     /// A finite-stack consumable.
-    fn item(compact_index: usize, name: &str, quantity: u32, fp_cost: i16) -> EquippedConsumableInfo {
+    fn item(
+        compact_index: usize,
+        name: &str,
+        quantity: u32,
+        fp_cost: i16,
+    ) -> EquippedConsumableInfo {
         EquippedConsumableInfo {
             compact_index,
             raw_slot_index: compact_index,

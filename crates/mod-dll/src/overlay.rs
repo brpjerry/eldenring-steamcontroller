@@ -34,8 +34,8 @@ use crate::icons::IconTextureManager;
 use crate::spells::SpellSchool;
 use crate::state::{HudSnapshot, ManualTest, SharedState};
 use crate::wheel_view::{
-    BannerText, SlotView, WheelSlot, WheelView, abbreviate_name, banner_text, empty_wheel_label,
-    preview_pad, role_badge, slot_caption,
+    SlotView, WheelSlot, WheelView, abbreviate_name, banner_text, empty_wheel_label, preview_pad,
+    role_badge, slot_caption,
 };
 
 const NO_MOUSEMOVE_SENTINEL: u64 = u64::MAX;
@@ -1459,9 +1459,7 @@ fn draw_wheel(
 /// hole every layer is drawn strictly outside `inner_r`, so `center_opacity` at zero lets
 /// Elden Ring's stock spell slot shine through the deadzone unobstructed.
 fn draw_backing(c: &WheelCtx<'_>, w: &Wheel<'_>) {
-    let &WheelCtx {
-        draw, scale, alpha, ..
-    } = c;
+    let (draw, scale, alpha) = (c.draw, c.scale, c.alpha);
     let (center, half) = (w.center, w.geom.half);
     let corner_px = w.geom.corner_px();
     if !w.geom.has_center_hole() {
@@ -1507,13 +1505,7 @@ fn draw_zone_fills(c: &WheelCtx<'_>, w: &Wheel<'_>) {
     const FULL_PAD_RIM: (f32, f32, f32) = (0.45, 2.0, 1.6);
     const WEDGE_RIM: (f32, f32, f32) = (0.42, 2.5, 1.8);
 
-    let &WheelCtx {
-        draw,
-        scale,
-        alpha,
-        pulse,
-        ..
-    } = c;
+    let (draw, scale, alpha, pulse) = (c.draw, c.scale, c.alpha, c.pulse);
     let corner_px = w.geom.corner_px();
     for z in &w.view.slots {
         let Some(zone) = w.geom.zones.get(z.zone) else {
@@ -1532,6 +1524,7 @@ fn draw_zone_fills(c: &WheelCtx<'_>, w: &Wheel<'_>) {
         } else {
             color_at(theme.fill, alpha)
         };
+        // Fill the zone; its shape also decides how its category rim is drawn.
         let (rim_alpha, rim_inset, rim_thick) = match zone.geometry {
             ZoneGeometry::FullPad => {
                 let (min, max) = w.pad_rect(0.0);
@@ -1575,9 +1568,7 @@ fn draw_dividers(c: &WheelCtx<'_>, w: &Wheel<'_>) {
     if w.geom.zones.len() < 2 {
         return;
     }
-    let &WheelCtx {
-        draw, scale, alpha, ..
-    } = c;
+    let (draw, scale, alpha) = (c.draw, c.scale, c.alpha);
     let div_col = rgb_a(COL_GOLD_MUTED, 0.34 * alpha);
     let div_thick = (1.0 * scale).max(1.0);
     for z in &w.view.slots {
@@ -1593,9 +1584,7 @@ fn draw_dividers(c: &WheelCtx<'_>, w: &Wheel<'_>) {
 
 /// Layer 4: recessed inner edge vignette, double antique-gold outer frame and cardinal accents.
 fn draw_frame(c: &WheelCtx<'_>, w: &Wheel<'_>) {
-    let &WheelCtx {
-        draw, scale, alpha, ..
-    } = c;
+    let (draw, scale, alpha) = (c.draw, c.scale, c.alpha);
     let center = w.center;
     let corner_px = w.geom.corner_px();
     let (pad_min, pad_max) = w.pad_rect(0.0);
@@ -1634,20 +1623,12 @@ fn draw_medallion(c: &WheelCtx<'_>, w: &Wheel<'_>) {
     if !w.geom.has_deadzone() {
         return;
     }
-    let &WheelCtx {
-        draw,
-        cfg,
-        snap,
-        scale,
-        alpha,
-        ..
-    } = c;
+    let (draw, scale, alpha) = (c.draw, c.scale, c.alpha);
     let (center, inner_r, side) = (w.center, w.geom.inner_r, w.view.side);
-    let pad = &snap.pads[side].state;
-    let (sample, hovered_zone) = (pad.sample, pad.hovered_zone);
-    let center_alpha = alpha * cfg.overlay.center_opacity.clamp(0.0, 1.0);
+    let pad = &c.snap.pads[side].state;
+    let center_alpha = alpha * c.cfg.overlay.center_opacity.clamp(0.0, 1.0);
     if center_alpha > MIN_CENTER_ALPHA {
-        let centered_hover = sample.touched && hovered_zone.is_none();
+        let centered_hover = pad.sample.touched && pad.hovered_zone.is_none();
         let dead_fill = if centered_hover {
             rgba(0.13, 0.115, 0.09, 0.94 * center_alpha)
         } else {
@@ -1663,24 +1644,16 @@ fn draw_medallion(c: &WheelCtx<'_>, w: &Wheel<'_>) {
         .num_segments(MEDALLION_SEGMENTS)
         .build();
     if inner_r > 6.0 * scale {
-        draw.add_circle(
-            center,
-            inner_r - 3.5 * scale,
-            rgb_a(COL_GOLD_DIM, 0.42 * alpha),
-        )
-        .thickness((0.9 * scale).max(0.8))
-        .num_segments(MEDALLION_SEGMENTS)
-        .build();
+        draw.add_circle(center, inner_r - 3.5 * scale, rgb_a(COL_GOLD_DIM, 0.42 * alpha))
+            .thickness((0.9 * scale).max(0.8))
+            .num_segments(MEDALLION_SEGMENTS)
+            .build();
     }
 
     if center_alpha > MIN_CENTER_ALPHA {
-        if hovered_zone.is_some() {
-            draw_diamond(
-                draw,
-                center,
-                4.0 * scale,
-                rgb_a(COL_GOLD_BRIGHT, 0.80 * center_alpha),
-            );
+        if pad.hovered_zone.is_some() {
+            let pip_col = rgb_a(COL_GOLD_BRIGHT, 0.80 * center_alpha);
+            draw_diamond(draw, center, 4.0 * scale, pip_col);
         } else {
             let emblem_col = rgb_a(COL_GOLD_BRIGHT, 0.85 * center_alpha);
             c.centered_text(center, side.letter(), emblem_col, center_alpha);
@@ -1695,25 +1668,18 @@ fn draw_charge_arc(c: &WheelCtx<'_>, w: &Wheel<'_>) {
     if !w.view.charge_locked {
         return;
     }
-    let &WheelCtx {
-        draw,
-        snap,
-        scale,
-        alpha,
-        pulse,
-        ..
-    } = c;
+    let scale = c.scale;
     let arc_r = if w.geom.has_deadzone() {
         w.geom.inner_r + 1.5 * scale
     } else {
         12.0 * scale
     };
     draw_arc(
-        draw,
+        c.draw,
         w.center,
         arc_r,
-        snap.active_cast_charge_progress.clamp(0.05, 1.0),
-        pulsing_gold(CHARGE_ARC_GOLD, pulse, alpha),
+        c.snap.active_cast_charge_progress.clamp(0.05, 1.0),
+        pulsing_gold(CHARGE_ARC_GOLD, c.pulse, c.alpha),
         (2.8 * scale).max(2.0),
         36,
     );
@@ -1722,32 +1688,16 @@ fn draw_charge_arc(c: &WheelCtx<'_>, w: &Wheel<'_>) {
 /// Layers 7 and 8: role-aware top ribbon and Elden Ring vignette banner with smart
 /// bottom-edge flip.
 fn draw_banner(c: &WheelCtx<'_>, w: &Wheel<'_>, show_top_pad_badge: bool) {
-    let &WheelCtx {
-        draw,
-        ui,
-        banner_font,
-        cfg,
-        snap,
-        disp: [disp_w, disp_h],
-        scale,
-        alpha,
-        ..
-    } = c;
-    let (center, half, side) = (w.center, w.geom.half, w.view.side);
+    let (ui, scale, alpha) = (c.ui, c.scale, c.alpha);
+    let (center, half) = (w.center, w.geom.half);
     // The pad and its icons, which the banner and the ribbon stay clear of.
     let ([_, content_min_y], [_, content_max_y]) = w.geom.icons.content_bounds(center, half);
-    let role_badge = role_badge(side, &cfg.state);
-    let BannerText {
-        title: title_line,
-        subtitle: sub_line,
-        title_is_hovered,
-        title_unusable,
-    } = banner_text(cfg, snap, &w.view);
+    let text = banner_text(c.cfg, c.snap, &w.view);
 
-    let sub_size @ [sub_w, sub_h] = ui.calc_text_size(&sub_line);
+    let sub_size @ [sub_w, sub_h] = ui.calc_text_size(&text.subtitle);
     let (title_size @ [title_w, title_h], banner_title_line_h) = {
-        let _font_tok = banner_font.map(|f| ui.push_font(f));
-        match title_line.as_deref() {
+        let _font_tok = c.banner_font.map(|f| ui.push_font(f));
+        match text.title.as_deref() {
             Some(title) => {
                 let sz = ui.calc_text_size(title);
                 (sz, sz[1])
@@ -1758,7 +1708,7 @@ fn draw_banner(c: &WheelCtx<'_>, w: &Wheel<'_>, show_top_pad_badge: bool) {
 
     let banner_w = (title_w.max(sub_w) + 64.0 * scale).max(half * 1.9);
     let titled_banner_h = banner_title_line_h + sub_h + 16.0 * scale;
-    let banner_h = if title_line.is_some() {
+    let banner_h = if text.title.is_some() {
         titled_banner_h
     } else {
         sub_h + 12.0 * scale
@@ -1770,8 +1720,8 @@ fn draw_banner(c: &WheelCtx<'_>, w: &Wheel<'_>, show_top_pad_badge: bool) {
         banner_w,
         banner_h,
         titled_banner_h,
-        disp_w,
-        disp_h,
+        c.disp[0],
+        c.disp[1],
         scale,
     );
 
@@ -1779,220 +1729,179 @@ fn draw_banner(c: &WheelCtx<'_>, w: &Wheel<'_>, show_top_pad_badge: bool) {
     // when the vignette banner auto-flips above the wheel near the bottom screen edge, it already
     // carries the role tag in its subtitle so the top stays clean and unobstructed.
     if show_top_pad_badge && !banner_pos.placed_above {
+        let role_badge = role_badge(w.view.side, &c.cfg.state);
         let badge_size @ [tw, th] = ui.calc_text_size(&role_badge);
         let ribbon_w = (tw + 44.0 * scale).max(110.0 * scale);
         let ribbon_h = th + 8.0 * scale;
         let ribbon_y =
             (content_min_y - ribbon_h * 0.5 - 8.0 * scale).max(ribbon_h * 0.5 + 4.0 * scale);
         let ribbon_center = [center[0], ribbon_y];
-        draw_elden_ring_ribbon(draw, ribbon_center, ribbon_w, ribbon_h, scale, alpha);
+        draw_elden_ring_ribbon(c, ribbon_center, ribbon_w, ribbon_h);
         let badge_col = rgb_a(COL_IVORY, 0.94 * alpha);
         c.sized_text(ribbon_center, badge_size, &role_badge, badge_col, alpha);
     }
 
     let banner_center = [banner_pos.center_x, banner_pos.center_y];
-    draw_elden_ring_ribbon(draw, banner_center, banner_w, banner_h, scale, alpha);
+    draw_elden_ring_ribbon(c, banner_center, banner_w, banner_h);
 
     let mut sub_pos = banner_center;
-    if let Some(ref title) = title_line {
-        let title_col = if title_unusable {
+    if let Some(title) = &text.title {
+        let title_col = if text.title_unusable {
             rgb_a(COL_LOW_FP, 0.96 * alpha)
-        } else if title_is_hovered {
+        } else if text.title_is_hovered {
             rgb_a(COL_IVORY, 0.98 * alpha)
         } else {
             rgb_a(COL_IVORY, 0.78 * alpha)
         };
         let title_y = banner_center[1] - sub_h * 0.5 - 2.0 * scale;
         {
-            let _font_tok = banner_font.map(|f| ui.push_font(f));
+            let _font_tok = c.banner_font.map(|f| ui.push_font(f));
             c.sized_text([banner_center[0], title_y], title_size, title, title_col, alpha);
         }
         sub_pos[1] = banner_center[1] + title_h * 0.5 + 1.0 * scale;
     }
     let sub_col = rgb_a(COL_GOLD_MUTED, 0.86 * alpha);
-    c.sized_text(sub_pos, sub_size, &sub_line, sub_col, alpha);
+    c.sized_text(sub_pos, sub_size, &text.subtitle, sub_col, alpha);
 }
 
 /// Layer 9: tactile thumb cursor dot, golden active pulse and Stage 2 force-gauge ring
 /// (Spells only).
 fn draw_thumb_cursor(c: &WheelCtx<'_>, w: &Wheel<'_>) {
-    let &WheelCtx {
-        draw,
-        cfg,
-        snap,
-        scale,
-        alpha,
-        pulse,
-        ..
-    } = c;
-    let (category, pad_acting, pad_charge_locked) =
-        (w.view.category, w.view.pad_acting, w.view.charge_locked);
-    let hovered_slot = w.view.hovered_slot();
-    let pad = &snap.pads[w.view.side].state;
+    let pad = &c.snap.pads[w.view.side].state;
     let sample = pad.sample;
-    if sample.touched {
-        let dot = w.to_screen(clamp_to_rounded_square(sample.x, sample.y, w.geom.corner_ratio));
-        let active_press = pad.effective_clicked || pad_acting;
-        let stage2_flare = category == PadCategory::Spells
-            && (pad_charge_locked || pad.effective_charge_pressed);
+    if !sample.touched {
+        return;
+    }
+    let (draw, scale, alpha, pulse) = (c.draw, c.scale, c.alpha, c.pulse);
+    let cfg = &c.cfg.state;
+    let is_spells = w.view.category == PadCategory::Spells;
+    let dot = w.to_screen(clamp_to_rounded_square(sample.x, sample.y, w.geom.corner_ratio));
+    let active_press = pad.effective_clicked || w.view.pad_acting;
+    let stage2_flare = is_spells && (w.view.charge_locked || pad.effective_charge_pressed);
 
-        if category == PadCategory::Spells
-            && cfg.state.trigger_mode.casts_from_touchpad()
-            && cfg.state.hard_press_charge_enabled
-        {
-            let hover_chargeable = matches!(
-                hovered_slot,
-                Some(WheelSlot::Spell(sp)) if sp.chargeable && sp.has_enough_fp
-            );
-            if stage2_flare || hover_chargeable {
-                let stage2_thresh = cfg.state.effective_charge_pressure_threshold();
-                let frac = if stage2_flare {
-                    1.0
+    if is_spells && cfg.trigger_mode.casts_from_touchpad() && cfg.hard_press_charge_enabled {
+        let hover_chargeable = matches!(
+            w.view.hovered_slot(),
+            Some(WheelSlot::Spell(sp)) if sp.chargeable && sp.has_enough_fp
+        );
+        if stage2_flare || hover_chargeable {
+            let stage2_thresh = cfg.effective_charge_pressure_threshold();
+            let frac = if stage2_flare {
+                1.0
+            } else {
+                (sample.pressure / stage2_thresh).clamp(0.0, 1.0)
+            };
+            let gauge_r = (if stage2_flare { 15.5 + 2.0 * pulse } else { 14.0 }) * scale;
+            draw.add_circle(dot, gauge_r, rgb_a(COL_GOLD_DIM, 0.34 * alpha))
+                .thickness((1.2 * scale).max(1.0))
+                .num_segments(24)
+                .build();
+            if frac > 0.02 {
+                let arc_col = if stage2_flare {
+                    pulsing_gold(GAUGE_FLARE_GOLD, pulse, alpha)
                 } else {
-                    (sample.pressure / stage2_thresh).clamp(0.0, 1.0)
+                    rgb_a(COL_GOLD_BRIGHT, (0.55 + 0.35 * frac) * alpha)
                 };
-                let gauge_r = (if stage2_flare { 15.5 + 2.0 * pulse } else { 14.0 }) * scale;
-                draw.add_circle(dot, gauge_r, rgb_a(COL_GOLD_DIM, 0.34 * alpha))
-                    .thickness((1.2 * scale).max(1.0))
-                    .num_segments(24)
-                    .build();
-                if frac > 0.02 {
-                    let arc_col = if stage2_flare {
-                        pulsing_gold(GAUGE_FLARE_GOLD, pulse, alpha)
-                    } else {
-                        rgb_a(COL_GOLD_BRIGHT, (0.55 + 0.35 * frac) * alpha)
-                    };
-                    draw_arc(
-                        draw,
-                        dot,
-                        gauge_r,
-                        frac,
-                        arc_col,
-                        (if stage2_flare { 2.8 } else { 2.0 } * scale).max(1.5),
-                        24,
-                    );
-                }
+                let arc_thick = (if stage2_flare { 2.8 } else { 2.0 } * scale).max(1.5);
+                draw_arc(draw, dot, gauge_r, frac, arc_col, arc_thick, 24);
             }
         }
+    }
 
-        if active_press {
-            let glow_r = (11.5 + 3.5 * pulse) * scale;
-            draw.add_circle(
-                dot,
-                glow_r,
-                rgb_a(COL_GOLD_BRIGHT, (0.28 + 0.24 * pulse) * alpha),
-            )
+    if active_press {
+        let glow_r = (11.5 + 3.5 * pulse) * scale;
+        draw.add_circle(dot, glow_r, rgb_a(COL_GOLD_BRIGHT, (0.28 + 0.24 * pulse) * alpha))
             .filled(true)
             .num_segments(20)
             .build();
-            draw.add_circle(
-                dot,
-                glow_r,
-                rgb_a(COL_GOLD_BRIGHT, (0.72 + 0.24 * pulse) * alpha),
-            )
+        draw.add_circle(dot, glow_r, rgb_a(COL_GOLD_BRIGHT, (0.72 + 0.24 * pulse) * alpha))
             .thickness((1.5 * scale).max(1.2))
             .num_segments(20)
             .build();
-        }
-
-        let core_r = (if active_press { 6.5 } else { 4.8 }) * scale;
-        let dot_col = if stage2_flare {
-            rgba(1.0, 0.94, 0.62, 0.98 * alpha)
-        } else if active_press {
-            rgb_a(COL_GOLD_BRIGHT, 0.98 * alpha)
-        } else {
-            rgb_a(COL_IVORY, 0.92 * alpha)
-        };
-        draw.add_circle(dot, core_r + 1.6 * scale, rgb_a(COL_OBSIDIAN, 0.88 * alpha))
-            .filled(true)
-            .num_segments(18)
-            .build();
-        draw.add_circle(dot, core_r, dot_col)
-            .filled(true)
-            .num_segments(18)
-            .build();
     }
+
+    let core_r = (if active_press { 6.5 } else { 4.8 }) * scale;
+    let dot_col = if stage2_flare {
+        rgba(1.0, 0.94, 0.62, 0.98 * alpha)
+    } else if active_press {
+        rgb_a(COL_GOLD_BRIGHT, 0.98 * alpha)
+    } else {
+        rgb_a(COL_IVORY, 0.92 * alpha)
+    };
+    draw.add_circle(dot, core_r + 1.6 * scale, rgb_a(COL_OBSIDIAN, 0.88 * alpha))
+        .filled(true)
+        .num_segments(18)
+        .build();
+    draw.add_circle(dot, core_r, dot_col)
+        .filled(true)
+        .num_segments(18)
+        .build();
 }
 
 /// Draws a slot's icon (with its halo, selected pip and caption), or its name while the icon
 /// is not available.
 fn draw_slot_content(c: &WheelCtx<'_>, w: &Wheel<'_>, z: &SlotView<'_>) {
-    let &WheelCtx {
-        draw,
-        icons,
-        scale,
-        alpha,
-        pulse,
-        ..
-    } = c;
-    let &SlotView {
-        zone,
-        slot,
-        is_hovered,
-        is_acting,
-        is_selected_in_game,
-    } = z;
-    let anchor = w.icon_anchor(zone);
-    let (base_side, max_boosted_side) = (w.geom.icons.base_side, w.geom.icons.max_boosted_side);
-    if let Some(tex_id) = icons.texture_for(slot.icon_id()) {
-        let usable = slot.can_use();
-        let hover_boost = if is_acting {
-            er_sc_core::layout::acting_icon_boost(pulse)
-        } else if is_hovered {
-            1.04
-        } else {
-            1.0
-        };
-        let icon_side = (base_side * hover_boost).min(max_boosted_side).max(1.0);
-        let half_icon = icon_side * 0.5;
-        let icon_center = anchor;
-        let img_min = [icon_center[0] - half_icon, icon_center[1] - half_icon];
-        let img_max = [icon_center[0] + half_icon, icon_center[1] + half_icon];
-
-        // Soft recessed halo behind icon (warm gold glow when hovered/acting).
-        let halo_col = if is_acting && usable {
-            rgb_a(COL_GOLD_BRIGHT, (0.24 + 0.14 * pulse) * alpha)
-        } else if is_hovered && usable {
-            rgb_a(COL_GOLD_BRIGHT, 0.16 * alpha)
-        } else {
-            rgb_a(COL_OBSIDIAN, 0.34 * alpha)
-        };
-        draw.add_circle(icon_center, half_icon * 1.05, halo_col)
-            .filled(true)
-            .num_segments(24)
-            .build();
-
-        let tint = if !usable {
-            // Clearly dimmed/desaturated look when empty or lacking FP.
-            rgba(0.36, 0.34, 0.35, 0.46 * alpha)
-        } else if is_acting {
-            rgba(1.0, 0.96, 0.84, alpha)
-        } else if is_hovered {
-            rgba(1.0, 0.99, 0.95, alpha)
-        } else {
-            rgba(0.86, 0.84, 0.80, 0.90 * alpha)
-        };
-
-        draw.add_image(tex_id, img_min, img_max).col(tint).build();
-
-        // Subtle golden diamond pip indicating Elden Ring's currently active D-pad slot.
-        if is_selected_in_game {
-            let pip_pos = [img_max[0] - 4.0 * scale, img_min[1] + 4.0 * scale];
-            draw_diamond(draw, pip_pos, 5.2 * scale, rgb_a(COL_OBSIDIAN, 0.90 * alpha));
-            draw_diamond(draw, pip_pos, 3.6 * scale, rgb_a(COL_GOLD_BRIGHT, 0.95 * alpha));
-        }
-
-        // Align the compact slot/cost/quantity pill flush with the icon's bottom edge so
-        // North icons never hang into the transparent center deadzone or collide with banners.
-        draw_slot_sub_caption(c, [icon_center[0], img_max[1]], true, slot);
+    let (draw, scale, alpha, pulse) = (c.draw, c.scale, c.alpha, c.pulse);
+    let (slot, is_hovered, is_acting) = (z.slot, z.is_hovered, z.is_acting);
+    let icon_center = w.icon_anchor(z.zone);
+    let Some(tex_id) = c.icons.texture_for(slot.icon_id()) else {
+        draw_slot_label(c, icon_center, slot, is_hovered);
         return;
+    };
+    let usable = slot.can_use();
+    let hover_boost = if is_acting {
+        er_sc_core::layout::acting_icon_boost(pulse)
+    } else if is_hovered {
+        1.04
+    } else {
+        1.0
+    };
+    let icons = &w.geom.icons;
+    let icon_side = (icons.base_side * hover_boost).min(icons.max_boosted_side).max(1.0);
+    let half_icon = icon_side * 0.5;
+    let img_min = [icon_center[0] - half_icon, icon_center[1] - half_icon];
+    let img_max = [icon_center[0] + half_icon, icon_center[1] + half_icon];
+
+    // Soft recessed halo behind icon (warm gold glow when hovered/acting).
+    let halo_col = if is_acting && usable {
+        rgb_a(COL_GOLD_BRIGHT, (0.24 + 0.14 * pulse) * alpha)
+    } else if is_hovered && usable {
+        rgb_a(COL_GOLD_BRIGHT, 0.16 * alpha)
+    } else {
+        rgb_a(COL_OBSIDIAN, 0.34 * alpha)
+    };
+    draw.add_circle(icon_center, half_icon * 1.05, halo_col)
+        .filled(true)
+        .num_segments(24)
+        .build();
+
+    let tint = if !usable {
+        // Clearly dimmed/desaturated look when empty or lacking FP.
+        rgba(0.36, 0.34, 0.35, 0.46 * alpha)
+    } else if is_acting {
+        rgba(1.0, 0.96, 0.84, alpha)
+    } else if is_hovered {
+        rgba(1.0, 0.99, 0.95, alpha)
+    } else {
+        rgba(0.86, 0.84, 0.80, 0.90 * alpha)
+    };
+
+    draw.add_image(tex_id, img_min, img_max).col(tint).build();
+
+    // Subtle golden diamond pip indicating Elden Ring's currently active D-pad slot.
+    if z.is_selected_in_game {
+        let pip_pos = [img_max[0] - 4.0 * scale, img_min[1] + 4.0 * scale];
+        draw_diamond(draw, pip_pos, 5.2 * scale, rgb_a(COL_OBSIDIAN, 0.90 * alpha));
+        draw_diamond(draw, pip_pos, 3.6 * scale, rgb_a(COL_GOLD_BRIGHT, 0.95 * alpha));
     }
 
-    draw_slot_label(c, anchor, slot, is_hovered);
+    // Align the compact slot/cost/quantity pill flush with the icon's bottom edge so
+    // North icons never hang into the transparent center deadzone or collide with banners.
+    draw_slot_sub_caption(c, [icon_center[0], img_max[1]], true, slot);
 }
 
 fn draw_slot_label(c: &WheelCtx<'_>, anchor: [f32; 2], slot: WheelSlot<'_>, is_hovered: bool) {
-    let &WheelCtx { scale, alpha, .. } = c;
+    let (scale, alpha) = (c.scale, c.alpha);
     let short_name = abbreviate_name(slot.name());
     let name_col = if !slot.can_use() {
         rgb_a(COL_LOW_FP, 0.92 * alpha)
@@ -2010,26 +1919,14 @@ fn draw_slot_label(c: &WheelCtx<'_>, anchor: [f32; 2], slot: WheelSlot<'_>, is_h
 /// Draws the compact pill under a slot: `#N` badge (Show Slot Badges), FP cost / quantity /
 /// `+N` (Show Cost / Qty / +Lvl), and, independent of both toggles, the `RH`/`LH` tag on a
 /// weapon equipped in the opposite hand. Draws nothing when the pill would be empty.
-fn draw_slot_sub_caption(
-    c: &WheelCtx<'_>,
-    pos: [f32; 2],
-    align_bottom: bool,
-    slot: WheelSlot<'_>,
-) {
-    let &WheelCtx {
-        draw,
-        ui,
-        cfg,
-        scale,
-        alpha,
-        ..
-    } = c;
-    let sub = slot_caption(slot, &cfg.overlay);
+fn draw_slot_sub_caption(c: &WheelCtx<'_>, pos: [f32; 2], align_bottom: bool, slot: WheelSlot<'_>) {
+    let (draw, scale, alpha) = (c.draw, c.scale, c.alpha);
+    let sub = slot_caption(slot, &c.cfg.overlay);
     if sub.is_empty() {
         return;
     }
 
-    let sub_size @ [tw, th] = ui.calc_text_size(&sub);
+    let sub_size @ [tw, th] = c.ui.calc_text_size(&sub);
     let pad_x = 5.0 * scale;
     let pad_y = 1.5 * scale;
     let center = if align_bottom {
@@ -2138,12 +2035,7 @@ fn pulsing_gold(
     pulse: f32,
     alpha: f32,
 ) -> ImColor32 {
-    rgba(
-        1.0,
-        green + green_swing * pulse,
-        blue + blue_swing * pulse,
-        opacity * alpha,
-    )
+    rgba(1.0, green + green_swing * pulse, blue + blue_swing * pulse, opacity * alpha)
 }
 
 /// The rim that marks a slot as acting, hovered or selected in game, as `(color, thickness)`;
@@ -2155,10 +2047,7 @@ fn active_rim_style(
     alpha: f32,
 ) -> Option<(ImColor32, f32)> {
     if z.is_acting {
-        Some((
-            pulsing_gold(ACTING_RIM_GOLD, pulse, alpha),
-            (3.0 + 0.8 * pulse) * scale,
-        ))
+        Some((pulsing_gold(ACTING_RIM_GOLD, pulse, alpha), (3.0 + 0.8 * pulse) * scale))
     } else if z.is_hovered {
         Some((rgb_a(COL_GOLD_BRIGHT, 0.92 * alpha), 2.5 * scale))
     } else if z.is_selected_in_game {
@@ -2211,6 +2100,7 @@ fn draw_annular_strip(
     closed: bool,
     color: ImColor32,
 ) {
+    use hudhook::imgui::sys;
     let n = inner_pts.len().min(outer_pts.len());
     let col_u32 = color.to_bits();
     if n < 2 || (col_u32 >> 24) == 0 {
@@ -2220,50 +2110,31 @@ fn draw_annular_strip(
     let vtx_count = n * 2;
     let idx_count = quad_count * 6;
     unsafe {
-        let dl = hudhook::imgui::sys::igGetBackgroundDrawList();
+        let dl = sys::igGetBackgroundDrawList();
         if dl.is_null() {
             return;
         }
-        if ((*dl)._VtxCurrentIdx as usize) + vtx_count > hudhook::imgui::sys::ImDrawIdx::MAX as usize
-        {
+        if ((*dl)._VtxCurrentIdx as usize) + vtx_count > sys::ImDrawIdx::MAX as usize {
             return;
         }
-        let mut uv = hudhook::imgui::sys::ImVec2 { x: 0.0, y: 0.0 };
-        hudhook::imgui::sys::igGetFontTexUvWhitePixel(&mut uv);
-        hudhook::imgui::sys::ImDrawList_PrimReserve(dl, idx_count as i32, vtx_count as i32);
+        let mut uv = sys::ImVec2 { x: 0.0, y: 0.0 };
+        sys::igGetFontTexUvWhitePixel(&mut uv);
+        sys::ImDrawList_PrimReserve(dl, idx_count as i32, vtx_count as i32);
         let base_idx = (*dl)._VtxCurrentIdx;
         for i in 0..n {
-            hudhook::imgui::sys::ImDrawList_PrimWriteVtx(
-                dl,
-                hudhook::imgui::sys::ImVec2 {
-                    x: inner_pts[i][0],
-                    y: inner_pts[i][1],
-                },
-                uv,
-                col_u32,
-            );
-            hudhook::imgui::sys::ImDrawList_PrimWriteVtx(
-                dl,
-                hudhook::imgui::sys::ImVec2 {
-                    x: outer_pts[i][0],
-                    y: outer_pts[i][1],
-                },
-                uv,
-                col_u32,
-            );
+            for [x, y] in [inner_pts[i], outer_pts[i]] {
+                sys::ImDrawList_PrimWriteVtx(dl, sys::ImVec2 { x, y }, uv, col_u32);
+            }
         }
         for i in 0..quad_count {
             let next = (i + 1) % n;
-            let i0 = (base_idx + (i * 2) as u32) as hudhook::imgui::sys::ImDrawIdx;
-            let o0 = (base_idx + (i * 2 + 1) as u32) as hudhook::imgui::sys::ImDrawIdx;
-            let i1 = (base_idx + (next * 2) as u32) as hudhook::imgui::sys::ImDrawIdx;
-            let o1 = (base_idx + (next * 2 + 1) as u32) as hudhook::imgui::sys::ImDrawIdx;
-            hudhook::imgui::sys::ImDrawList_PrimWriteIdx(dl, i0);
-            hudhook::imgui::sys::ImDrawList_PrimWriteIdx(dl, o0);
-            hudhook::imgui::sys::ImDrawList_PrimWriteIdx(dl, o1);
-            hudhook::imgui::sys::ImDrawList_PrimWriteIdx(dl, i0);
-            hudhook::imgui::sys::ImDrawList_PrimWriteIdx(dl, o1);
-            hudhook::imgui::sys::ImDrawList_PrimWriteIdx(dl, i1);
+            let i0 = (base_idx + (i * 2) as u32) as sys::ImDrawIdx;
+            let o0 = (base_idx + (i * 2 + 1) as u32) as sys::ImDrawIdx;
+            let i1 = (base_idx + (next * 2) as u32) as sys::ImDrawIdx;
+            let o1 = (base_idx + (next * 2 + 1) as u32) as sys::ImDrawIdx;
+            for idx in [i0, o0, o1, i0, o1, i1] {
+                sys::ImDrawList_PrimWriteIdx(dl, idx);
+            }
         }
     }
 }
@@ -2295,14 +2166,8 @@ fn draw_clipped_rim(
 
 /// Draws an Elden Ring–style horizontal vignette ribbon (transparent edges fading smoothly into
 /// obsidian charcoal, framed top and bottom by fading antique-gold hairlines).
-fn draw_elden_ring_ribbon(
-    draw: &DrawListMut<'_>,
-    center: [f32; 2],
-    width: f32,
-    height: f32,
-    scale: f32,
-    alpha: f32,
-) {
+fn draw_elden_ring_ribbon(c: &WheelCtx<'_>, center: [f32; 2], width: f32, height: f32) {
+    let (draw, scale, alpha) = (c.draw, c.scale, c.alpha);
     let half_w = width * 0.5;
     let half_h = height * 0.5;
     let fade_w = (width * 0.24).clamp(18.0 * scale, 96.0 * scale);
@@ -2313,39 +2178,20 @@ fn draw_elden_ring_ribbon(
     let y0 = center[1] - half_h;
     let y1 = center[1] + half_h;
 
-    let bg_solid = rgb_a(COL_OBSIDIAN, 0.84 * alpha);
-    let bg_clear = rgb_a(COL_OBSIDIAN, 0.0);
-    draw.add_rect_filled_multicolor([x0, y0], [x1, y1], bg_clear, bg_solid, bg_solid, bg_clear);
-    if x2 > x1 {
-        draw.add_rect([x1, y0], [x2, y1], bg_solid).filled(true).build();
-    }
-    draw.add_rect_filled_multicolor([x2, y0], [x3, y1], bg_solid, bg_clear, bg_clear, bg_solid);
-
-    let line_h = (1.1 * scale).max(1.0);
-    let line_solid = rgb_a(COL_GOLD_MUTED, 0.64 * alpha);
-    let line_clear = rgb_a(COL_GOLD_MUTED, 0.0);
-    for ly in [y0, y1 - line_h] {
-        draw.add_rect_filled_multicolor(
-            [x0, ly],
-            [x1, ly + line_h],
-            line_clear,
-            line_solid,
-            line_solid,
-            line_clear,
-        );
+    // A band from `top` to `bottom`: clear at both ends, solid between `x1` and `x2`.
+    let band = |top: f32, bottom: f32, rgb: [f32; 3], opacity: f32| {
+        let solid = rgb_a(rgb, opacity * alpha);
+        let clear = rgb_a(rgb, 0.0);
+        draw.add_rect_filled_multicolor([x0, top], [x1, bottom], clear, solid, solid, clear);
         if x2 > x1 {
-            draw.add_rect([x1, ly], [x2, ly + line_h], line_solid)
-                .filled(true)
-                .build();
+            draw.add_rect([x1, top], [x2, bottom], solid).filled(true).build();
         }
-        draw.add_rect_filled_multicolor(
-            [x2, ly],
-            [x3, ly + line_h],
-            line_solid,
-            line_clear,
-            line_clear,
-            line_solid,
-        );
+        draw.add_rect_filled_multicolor([x2, top], [x3, bottom], solid, clear, clear, solid);
+    };
+    band(y0, y1, COL_OBSIDIAN, 0.84);
+    let line_h = (1.1 * scale).max(1.0);
+    for line_top in [y0, y1 - line_h] {
+        band(line_top, line_top + line_h, COL_GOLD_MUTED, 0.64);
     }
 }
 
