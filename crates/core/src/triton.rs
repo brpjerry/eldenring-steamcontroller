@@ -5,6 +5,8 @@
 //! Field offsets and button masks follow SDL3's `SDL_hidapi_steam_triton.c` and
 //! `steam/controller_structs.h`.
 
+use serde::{Deserialize, Serialize};
+
 use crate::layout::PadSide;
 use crate::state::PadSample;
 
@@ -32,13 +34,71 @@ pub const ID_TRITON_WIRELESS_STATUS: u8 = 0x79;
 pub const TRITON_WIRELESS_DISCONNECT: u8 = 1;
 pub const TRITON_WIRELESS_CONNECT: u8 = 2;
 
-// Triton button bitmask flags (`TritonButtons`).
+// Triton button bitmask flags (`TritonButtons` in SDL3 `SDL_hidapi_steam_triton.c`).
+pub const TRITON_BUTTON_R4: u32 = 0x0000_0080;
+pub const TRITON_BUTTON_R5: u32 = 0x0000_0100;
+pub const TRITON_BUTTON_L4: u32 = 0x0002_0000;
+pub const TRITON_BUTTON_L5: u32 = 0x0004_0000;
 pub const TRITON_RIGHT_TOUCHPAD_TOUCH: u32 = 0x0020_0000;
 pub const TRITON_RIGHT_TOUCHPAD_CLICK: u32 = 0x0040_0000;
 pub const TRITON_LEFT_TOUCHPAD_TOUCH: u32 = 0x0200_0000;
 pub const TRITON_LEFT_TOUCHPAD_CLICK: u32 = 0x0400_0000;
 pub const TRITON_RIGHT_GRIP_TOUCH: u32 = 0x1000_0000;
 pub const TRITON_LEFT_GRIP_TOUCH: u32 = 0x2000_0000;
+
+// Legacy Valve rear paddle / grip bitmask flags (SDL3 `SDL_hidapi_steamdeck.c` / `SDL_hidapi_steam.c`).
+pub const STEAMDECK_LBUTTON_L5: u32 = 0x0000_8000;
+pub const STEAMDECK_LBUTTON_R5: u32 = 0x0001_0000;
+pub const STEAMDECK_HBUTTON_L4: u32 = 0x0000_0200;
+pub const STEAMDECK_HBUTTON_R4: u32 = 0x0000_0400;
+pub const SC1_BUTTON_LEFT_GRIP: u32 = 0x0000_8000;
+pub const SC1_BUTTON_RIGHT_GRIP: u32 = 0x0001_0000;
+
+/// Live digital state of the four Steam Controller rear grip paddles (`L4`, `L5`, `R4`, `R5`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BackPaddles {
+    pub l4: bool,
+    pub l5: bool,
+    pub r4: bool,
+    pub r5: bool,
+}
+
+/// Configurable rear paddle selector for dedicated Sprint in Split Sprint / Dodge mode.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum BackPaddle {
+    L4,
+    L5,
+    R4,
+    #[default]
+    R5,
+}
+
+impl BackPaddle {
+    pub const ALL: [BackPaddle; 4] = [
+        BackPaddle::L4,
+        BackPaddle::L5,
+        BackPaddle::R4,
+        BackPaddle::R5,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            BackPaddle::L4 => "L4 (Left Upper Paddle)",
+            BackPaddle::L5 => "L5 (Left Lower Paddle)",
+            BackPaddle::R4 => "R4 (Right Upper Paddle)",
+            BackPaddle::R5 => "R5 (Right Lower Paddle)",
+        }
+    }
+
+    pub const fn is_pressed(self, paddles: BackPaddles) -> bool {
+        match self {
+            BackPaddle::L4 => paddles.l4,
+            BackPaddle::L5 => paddles.l5,
+            BackPaddle::R4 => paddles.r4,
+            BackPaddle::R5 => paddles.r5,
+        }
+    }
+}
 
 // Triton HID output report IDs & lengths (`ValveTritonOutReportMessageIDs` in SDL3
 // `steam/controller_structs.h`, verified against Triton Puck `0x28DE:0x1304` HID descriptors).
@@ -148,12 +208,16 @@ pub fn frame_hid_output_report(
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ParsedReport {
-    /// Touchpad state update from an active controller.
+    /// Touchpad and rear-paddle state update from an active controller.
     State {
         left: PadSample,
         right: PadSample,
         left_grip_touched: bool,
         right_grip_touched: bool,
+        back_paddles: BackPaddles,
+        /// Raw 32-bit button bitmask from the HID packet (for Live Diagnostics; low word
+        /// `buttons_lo` on legacy Steam Deck reports where L4/R4 live in `buttons_hi`).
+        raw_buttons: u32,
     },
     /// Wireless dongle link notification.
     Wireless { connected: bool },
@@ -266,6 +330,13 @@ fn parse_triton_pads(buttons: u32, data: &[u8], pad_offset: usize) -> ParsedRepo
         ),
         left_grip_touched: (buttons & TRITON_LEFT_GRIP_TOUCH) != 0,
         right_grip_touched: (buttons & TRITON_RIGHT_GRIP_TOUCH) != 0,
+        back_paddles: BackPaddles {
+            l4: (buttons & TRITON_BUTTON_L4) != 0,
+            l5: (buttons & TRITON_BUTTON_L5) != 0,
+            r4: (buttons & TRITON_BUTTON_R4) != 0,
+            r5: (buttons & TRITON_BUTTON_R5) != 0,
+        },
+        raw_buttons: buttons,
     }
 }
 
@@ -295,11 +366,19 @@ fn parse_legacy_valve_report(data: &[u8]) -> ParsedReport {
                 right: PadSample::from_triton_raw(right_touched, right_clicked, right_x, right_y, 0),
                 left_grip_touched: false,
                 right_grip_touched: false,
+                back_paddles: BackPaddles {
+                    l4: false,
+                    l5: (buttons_lo & SC1_BUTTON_LEFT_GRIP) != 0,
+                    r4: false,
+                    r5: (buttons_lo & SC1_BUTTON_RIGHT_GRIP) != 0,
+                },
+                raw_buttons: buttons_lo,
             }
         }
         // ID_CONTROLLER_DECK_STATE (9)
         9 if data.len() >= 60 => {
             let buttons_lo = read_u32_le(data, 8);
+            let buttons_hi = read_u32_le(data, 12);
             let left_clicked = (buttons_lo & (1 << 17)) != 0;
             let right_clicked = (buttons_lo & (1 << 18)) != 0;
             let left_touched = (buttons_lo & (1 << 19)) != 0;
@@ -329,6 +408,13 @@ fn parse_legacy_valve_report(data: &[u8]) -> ParsedReport {
                 ),
                 left_grip_touched: false,
                 right_grip_touched: false,
+                back_paddles: BackPaddles {
+                    l4: (buttons_hi & STEAMDECK_HBUTTON_L4) != 0,
+                    l5: (buttons_lo & STEAMDECK_LBUTTON_L5) != 0,
+                    r4: (buttons_hi & STEAMDECK_HBUTTON_R4) != 0,
+                    r5: (buttons_lo & STEAMDECK_LBUTTON_R5) != 0,
+                },
+                raw_buttons: buttons_lo,
             }
         }
         // ID_CONTROLLER_WIRELESS (3)
@@ -439,6 +525,8 @@ mod tests {
                 right,
                 left_grip_touched,
                 right_grip_touched,
+                back_paddles,
+                raw_buttons,
             } => {
                 assert!(!left.touched);
                 assert!(!left.clicked);
@@ -449,8 +537,85 @@ mod tests {
                 assert!((right.pressure - 1.0).abs() < 0.001);
                 assert!(left_grip_touched);
                 assert!(!right_grip_touched);
+                assert_eq!(back_paddles, BackPaddles::default());
+                assert_eq!(raw_buttons, buttons);
             }
             other => panic!("expected State, got {other:?}"),
+        }
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn parses_triton_and_legacy_back_paddles_across_all_report_ids() {
+        // Triton 0x42, 0x45 (BLE), and 0x47 (timestamped) all read L4/L5/R4/R5 from bytes 2..6.
+        for report_id in [
+            ID_TRITON_CONTROLLER_STATE,
+            ID_TRITON_CONTROLLER_STATE_BLE,
+            ID_TRITON_CONTROLLER_STATE_TIMESTAMP,
+        ] {
+            for (mask, expected_paddle) in [
+                (TRITON_BUTTON_L4, BackPaddle::L4),
+                (TRITON_BUTTON_L5, BackPaddle::L5),
+                (TRITON_BUTTON_R4, BackPaddle::R4),
+                (TRITON_BUTTON_R5, BackPaddle::R5),
+            ] {
+                let mut pkt = [0u8; 64];
+                pkt[0] = report_id;
+                pkt[2..6].copy_from_slice(&mask.to_le_bytes());
+                match parse_report(PID_TRITON_PUCK, &pkt) {
+                    ParsedReport::State {
+                        back_paddles,
+                        raw_buttons,
+                        ..
+                    } => {
+                        assert_eq!(raw_buttons, mask);
+                        for paddle in BackPaddle::ALL {
+                            assert_eq!(
+                                paddle.is_pressed(back_paddles),
+                                paddle == expected_paddle,
+                                "report 0x{report_id:02x} mask 0x{mask:08x} paddle {paddle:?}"
+                            );
+                        }
+                    }
+                    other => panic!("expected State for 0x{report_id:02x}, got {other:?}"),
+                }
+            }
+        }
+
+        // Steam Deck (ID_CONTROLLER_DECK_STATE = 9) reads L5/R5 from buttons_lo and L4/R4 from buttons_hi.
+        let mut deck = [0u8; 64];
+        deck[0] = 0x01;
+        deck[1] = 0x00;
+        deck[2] = 9;
+        deck[8..12].copy_from_slice(&(STEAMDECK_LBUTTON_L5 | STEAMDECK_LBUTTON_R5).to_le_bytes());
+        deck[12..16].copy_from_slice(&(STEAMDECK_HBUTTON_L4 | STEAMDECK_HBUTTON_R4).to_le_bytes());
+        match parse_report(PID_STEAM_DECK, &deck) {
+            ParsedReport::State { back_paddles, .. } => {
+                assert_eq!(
+                    back_paddles,
+                    BackPaddles {
+                        l4: true,
+                        l5: true,
+                        r4: true,
+                        r5: true,
+                    }
+                );
+            }
+            other => panic!("expected Steam Deck State, got {other:?}"),
+        }
+
+        // Steam Controller v1 (ID_CONTROLLER_STATE = 1) maps left/right rear grips to L5/R5.
+        let mut sc1 = [0u8; 64];
+        sc1[0] = 0x01;
+        sc1[1] = 0x00;
+        sc1[2] = 1;
+        sc1[8..12].copy_from_slice(&SC1_BUTTON_RIGHT_GRIP.to_le_bytes());
+        match parse_report(PID_SC1_DONGLE, &sc1) {
+            ParsedReport::State { back_paddles, .. } => {
+                assert!(BackPaddle::R5.is_pressed(back_paddles));
+                assert!(!BackPaddle::L5.is_pressed(back_paddles));
+            }
+            other => panic!("expected SC1 State, got {other:?}"),
         }
     }
 

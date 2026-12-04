@@ -28,7 +28,7 @@ pub fn should_flush_auto_save(
 }
 
 use er_sc_core::{
-    CastHand, DEFAULT_CENTER_DEADZONE, DEFAULT_CHARGE_PRESSURE_THRESHOLD,
+    BackPaddle, CastHand, DEFAULT_CENTER_DEADZONE, DEFAULT_CHARGE_PRESSURE_THRESHOLD,
     DEFAULT_FULL_CHARGE_HOLD_MS, DEFAULT_HAPTIC_STRENGTH, DEFAULT_HARDSWAP_MAX_WEAPONS,
     DEFAULT_PRESSURE_CLICK_THRESHOLD, DEFAULT_PRIMARY_PAD_MAX_CONSUMABLES,
     DEFAULT_PRIMARY_PAD_MAX_SPELLS, DEFAULT_TRACKPAD_CORNER_RATIO, HardswapHand,
@@ -101,6 +101,11 @@ pub struct ModConfig {
     pub haptic_hover_ticks: bool,
     /// Normalized haptic intensity scaling (`0.0..=1.0`, `0.0` mutes haptics).
     pub haptic_strength: f32,
+    /// When true, decouple Dodge (`B`/Circle = instant dodge on press, hold-to-sprint disabled)
+    /// from Sprint (driven by `sprint_back_paddle`, default `R5`, without accidental roll on release).
+    pub split_sprint_dodge: bool,
+    /// Rear Steam Controller paddle assigned to Sprint when `split_sprint_dodge` is enabled.
+    pub sprint_back_paddle: BackPaddle,
     /// Virtual-key code to toggle the in-game settings panel (default: 0x21 = Page Up).
     pub settings_toggle_vk: i32,
     /// Overlay appearance and placement settings.
@@ -144,6 +149,8 @@ impl Default for ModConfig {
             haptics_enabled: true,
             haptic_hover_ticks: true,
             haptic_strength: DEFAULT_HAPTIC_STRENGTH,
+            split_sprint_dodge: false,
+            sprint_back_paddle: BackPaddle::R5,
             settings_toggle_vk: 0x21, // VK_PRIOR (Page Up)
             overlay: OverlayConfig::default(),
             custom_spell_names: Arc::default(),
@@ -752,5 +759,27 @@ mod tests {
         assert_eq!(state_cfg.hardswap_max_weapons, 8);
         assert_eq!(state_cfg.primary_pad_max_hardswaps, 5);
         assert!(state_cfg.rotate_hardswap_zones_half_step);
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn split_sprint_dodge_config_defaults_and_toml_round_trip() {
+        let def = ModConfig::default();
+        assert!(!def.split_sprint_dodge);
+        assert_eq!(def.sprint_back_paddle, BackPaddle::R5);
+
+        let parsed = ModConfig::from_toml_str(
+            "split_sprint_dodge = true\nsprint_back_paddle = \"L4\"\n",
+        )
+        .expect("split_sprint_dodge TOML should parse cleanly");
+        assert!(parsed.split_sprint_dodge);
+        assert_eq!(parsed.sprint_back_paddle, BackPaddle::L4);
+
+        let serialized = toml::to_string_pretty(&parsed).expect("serialize ModConfig");
+        assert!(serialized.contains("split_sprint_dodge = true"));
+        assert!(serialized.contains("sprint_back_paddle = \"L4\""));
+        let reparsed = ModConfig::from_toml_str(&serialized).expect("reparse serialized TOML");
+        assert!(reparsed.split_sprint_dodge);
+        assert_eq!(reparsed.sprint_back_paddle, BackPaddle::L4);
     }
 }
