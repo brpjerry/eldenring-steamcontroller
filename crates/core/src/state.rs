@@ -3449,19 +3449,29 @@ mod tests {
     // Bugs caught: 0, False positives: 0
     #[test]
     fn simultaneous_spell_and_consumable_clicks_resolve_to_the_right_pad() {
-        let mut rig = Rig::new(spells_and_consumables_cfg(), 4).consumables(4).non_chargeable();
+        // A rig stepped through the tie and to the end of the winner's pulse.
+        let after_tie = || {
+            let mut rig =
+                Rig::new(spells_and_consumables_cfg(), 4).consumables(4).non_chargeable();
+            // Triggering both pads on the exact same frame resolves deterministically (Right
+            // wins tie).
+            assert_eq!(
+                rig.frame(pads(click(EAST).p(0.5), click(NORTH).p(0.5))),
+                Inject(press(Right, Spell(0)))
+            );
+            assert_eq!(rig.frame(lifted()), Inject(hold(Right, Spell(0))));
+            assert_eq!(rig.frame(lifted()), CastAction::None);
+            rig
+        };
 
-        // Triggering both pads on the exact same frame resolves deterministically (Right wins tie).
+        // The losing click is dropped, not queued. Both checks run on the first frame after the
+        // pulse, each on its own rig: with the pads lifted nothing fires, and a fresh Left click
+        // fires at once.
+        assert_eq!(after_tie().frame(lifted()), CastAction::None);
         assert_eq!(
-            rig.frame(pads(click(EAST).p(0.5), click(NORTH).p(0.5))),
-            Inject(press(Right, Spell(0)))
+            after_tie().frame(left(click(EAST).p(0.5))),
+            Inject(press(Left, Consumable(1)))
         );
-        // The losing click is dropped, not queued: the spell pulse runs out, the idle frame
-        // after it stays silent, and a fresh Left click then fires at once.
-        assert_eq!(rig.frame(lifted()), Inject(hold(Right, Spell(0))));
-        assert_eq!(rig.frame(lifted()), CastAction::None);
-        assert_eq!(rig.frame(lifted()), CastAction::None);
-        assert_eq!(rig.frame(left(click(EAST).p(0.5))), Inject(press(Left, Consumable(1))));
     }
 
     // Bugs caught: 0, False positives: 0
@@ -3575,29 +3585,33 @@ mod tests {
     // Bugs caught: 0, False positives: 0
     #[test]
     fn hardswap_click_is_one_pulse_without_charge_latch_and_overflow_pad_targets_its_own_hand() {
-        let mut rig = Rig::new(match_pad_hardswap_cfg(), 4).consumables(4).weapons(8);
         let right_hand_weapon0 = Hardswap { weapon_index: 0, is_right_hand: true };
-
-        // Light touch previews without swapping.
-        assert_eq!(rig.frame(right(touch(NORTH).p(0.10))), CastAction::None);
-        assert_eq!(rig.sm.right.hovered_hardswap_index(), Some(0));
-
-        // Heavy press past Stage 2 executes a crisp single Hardswap to Right Hand with NO charge
-        // lock.
         let hard = right(click(NORTH).p(0.90));
-        assert_eq!(rig.frame(hard), Inject(press(Right, right_hand_weapon0)));
-        // Frame 2 is pulse continuation (`is_new_press: false`), Frame 3 completes even if still
-        // clicked.
-        assert_eq!(rig.frame(hard), Inject(hold(Right, right_hand_weapon0)));
-        assert_eq!(rig.frame(hard), CastAction::None);
-        // Still clicked on the frame after the pulse: nothing was queued behind it.
-        assert_eq!(rig.frame(hard), CastAction::None);
+        // A rig stepped through one Right-pad Hardswap to the end of its pulse.
+        let after_pulse = || {
+            let mut rig = Rig::new(match_pad_hardswap_cfg(), 4).consumables(4).weapons(8);
+            // Light touch previews without swapping.
+            assert_eq!(rig.frame(right(touch(NORTH).p(0.10))), CastAction::None);
+            assert_eq!(rig.sm.right.hovered_hardswap_index(), Some(0));
 
-        // Kept in this test because it follows the finished pulse on the same machine: a soft
-        // press on the other pad fires at once. Overflow Left pad targets Left Hand under
-        // MatchPad and indexes weapon 4 (North of 2-item overflow).
+            // Heavy press past Stage 2 executes a crisp single Hardswap to Right Hand with NO
+            // charge lock.
+            assert_eq!(rig.frame(hard), Inject(press(Right, right_hand_weapon0)));
+            // Frame 2 is pulse continuation (`is_new_press: false`), Frame 3 completes even if
+            // still clicked.
+            assert_eq!(rig.frame(hard), Inject(hold(Right, right_hand_weapon0)));
+            assert_eq!(rig.frame(hard), CastAction::None);
+            rig
+        };
+
+        // Both checks run on the first frame after the pulse, each on its own rig. Still clicked,
+        // nothing fires: no swap was queued behind the pulse.
+        assert_eq!(after_pulse().frame(hard), CastAction::None);
+        // Kept in this test because it follows the finished pulse: a soft press on the other pad
+        // fires at once. Overflow Left pad targets Left Hand under MatchPad and indexes weapon 4
+        // (North of 2-item overflow).
         assert_eq!(
-            rig.frame(left(touch(NORTH).p(0.25))),
+            after_pulse().frame(left(touch(NORTH).p(0.25))),
             Inject(press(Left, Hardswap { weapon_index: 4, is_right_hand: false }))
         );
     }
