@@ -403,6 +403,9 @@ impl SpellWheelOverlay {
                 .unwrap_or_default()
         });
         let base_opacity = cfg.overlay.opacity.clamp(0.0, 1.0);
+        // One clock read for both pads, so pads released on the same game tick fade with equal
+        // alpha and the tie goes to the primary pad.
+        let now = Instant::now();
         let activity = PerPad::from_fn(|side| {
             let pad = &snap.pads[side];
             let touched = pad.state.sample.touched;
@@ -415,7 +418,7 @@ impl SpellWheelOverlay {
                 fade_alpha: if force_preview {
                     0.0
                 } else {
-                    compute_pad_alpha(touched, pad.last_touch, fade_dur, false, base_opacity)
+                    compute_pad_alpha(touched, pad.last_touch, now, fade_dur, base_opacity)
                 },
                 last_touch_seq: self.touch_seq[side],
             }
@@ -1434,19 +1437,19 @@ fn slot2_reserved_for_heavy(cfg: &ModConfig, snap: &HudSnapshot) -> bool {
 
 fn compute_pad_alpha(
     currently_touched: bool,
-    last_touch: Option<std::time::Instant>,
+    last_touch: Option<Instant>,
+    now: Instant,
     fade_dur: Duration,
-    always_show: bool,
     base_opacity: f32,
 ) -> f32 {
-    if always_show || currently_touched {
+    if currently_touched {
         return base_opacity;
     }
     let Some(t) = last_touch else {
         return 0.0;
     };
     ease_out_fade_alpha(
-        t.elapsed().as_secs_f32() * 1000.0,
+        now.duration_since(t).as_secs_f32() * 1000.0,
         fade_dur.as_secs_f32() * 1000.0,
         base_opacity,
     )
@@ -1953,8 +1956,9 @@ fn draw_trackpad_overlay(
     // The banner names the hovered slot, else the wheel slot selected in game. Every slot of a
     // wheel is of the wheel's category.
     let hovered_slot = prepared.iter().find(|z| z.is_hovered).map(|z| z.slot);
-    let selected_slot = prepared.iter().find(|z| z.is_selected_in_game).map(|z| z.slot);
-    let banner_slot = hovered_slot.or(selected_slot);
+    let banner_slot = hovered_slot.or_else(|| {
+        prepared.iter().find(|z| z.is_selected_in_game).map(|z| z.slot)
+    });
     let title_is_hovered = hovered_slot.is_some();
 
     let (title_line, sub_line, title_unusable) = match category {

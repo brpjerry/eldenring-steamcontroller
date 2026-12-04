@@ -124,7 +124,8 @@ pub struct DiagnosticsInfo {
 /// One trackpad's part of [`HudSnapshot`].
 #[derive(Debug, Clone, Default)]
 pub struct PadHud {
-    /// The state machine's view of the pad as of this game tick.
+    /// The state machine's view of the pad as of this game tick. With no player loaded, only
+    /// `sample` is populated.
     pub state: PadRuntimeState,
     /// Highest pressure seen on the pad since the last "Reset Peak".
     pub peak_pressure: f32,
