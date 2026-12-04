@@ -91,6 +91,25 @@ pub enum HapticMessage {
     Trigger(HapticRequest),
 }
 
+/// HID reader and haptic writer status for the settings panel: kept current in
+/// [`LiveHidState`] and copied into each [`HudSnapshot`]. The texts are shared or static, so a
+/// copy allocates nothing.
+#[derive(Debug, Clone, Default)]
+pub struct HidDiag {
+    /// The backend(s) the last device scan found controllers on.
+    pub backend: Arc<str>,
+    /// Controller interfaces with a running reader thread.
+    pub open_devices: usize,
+    /// Reports received from all readers.
+    pub reports_rx: u64,
+    pub last_report_id: Option<u8>,
+    /// Why the last reader stopped; cleared when a reader attaches.
+    pub last_error: Option<Arc<str>>,
+    /// A haptic write to the pad state's current owner succeeded.
+    pub haptics_ok: bool,
+    pub haptics_status: &'static str,
+}
+
 /// Diagnostics snapshot for the Page Up in-game settings panel.
 #[derive(Debug, Clone, Default)]
 pub struct DiagnosticsInfo {
@@ -115,13 +134,7 @@ pub struct DiagnosticsInfo {
     pub hardswap_ready: bool,
     pub hardswap_status: String,
     pub last_cast_summary: String,
-    pub hid_backend: String,
-    pub hid_open_devices: usize,
-    pub hid_reports_rx: u64,
-    pub hid_last_report_id: Option<u8>,
-    pub hid_last_error: Option<String>,
-    pub hid_haptics_ok: bool,
-    pub hid_haptics_status: String,
+    pub hid: HidDiag,
 }
 
 /// One trackpad's part of [`HudSnapshot`].
@@ -197,35 +210,27 @@ impl HudSnapshot {
 /// Live in-process HID reader state updated by the background HID reader threads.
 #[derive(Debug, Clone)]
 pub struct LiveHidState {
-    pub backend: String,
-    pub open_device_count: usize,
+    pub diag: HidDiag,
     pub state: TouchpadState,
     pub last_report_at: Option<Instant>,
-    pub total_reports: u64,
-    pub last_report_id: Option<u8>,
-    pub last_error: Option<String>,
     pub active_target: Option<ActiveHapticTarget>,
     /// Changes every time ownership is claimed or released, so a reader of `state` can tell
     /// one owner's samples from the next owner's (`frame_input`).
     pub owner_generation: u64,
-    pub haptics_ok: bool,
-    pub haptics_status: String,
 }
 
 impl Default for LiveHidState {
     fn default() -> Self {
         Self {
-            backend: "Scanning...".to_string(),
-            open_device_count: 0,
+            diag: HidDiag {
+                backend: "Scanning...".into(),
+                haptics_status: HAPTICS_IDLE,
+                ..HidDiag::default()
+            },
             state: TouchpadState::default(),
             last_report_at: None,
-            total_reports: 0,
-            last_report_id: None,
-            last_error: None,
             active_target: None,
             owner_generation: 0,
-            haptics_ok: false,
-            haptics_status: HAPTICS_IDLE.to_string(),
         }
     }
 }
@@ -288,7 +293,7 @@ impl LiveHidState {
     /// Records that the reader for `path` exited, leaving `remaining` readers open, and
     /// releases ownership if that reader was the owner's.
     pub fn reader_exited(&mut self, path: &str, remaining: usize) -> HidEffect {
-        self.open_device_count = remaining;
+        self.diag.open_devices = remaining;
         if self.owns(path) {
             self.release_owner()
         } else {
@@ -772,12 +777,12 @@ mod tests {
         let _ = hid.apply_report(&a, held(1), t0);
 
         assert_eq!(hid.reader_exited("b", 4), HidEffect::None);
-        assert_eq!(hid.open_device_count, 4);
+        assert_eq!(hid.diag.open_devices, 4);
         assert_eq!(owner_path(&hid), Some("a"));
         assert!(hid.state.connected);
 
         assert_eq!(hid.reader_exited("a", 3), HidEffect::Disconnect);
-        assert_eq!(hid.open_device_count, 3);
+        assert_eq!(hid.diag.open_devices, 3);
         assert_eq!(hid.active_target, None);
         // Everything is cleared, paddles included.
         assert_eq!(hid.state, TouchpadState::default());

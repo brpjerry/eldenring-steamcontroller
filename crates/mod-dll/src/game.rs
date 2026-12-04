@@ -33,7 +33,7 @@ use crate::hardswap::runtime::{
 };
 use crate::items::{EquippedConsumableInfo, classify_goods_state, has_enough_fp, lookup_item_name};
 use crate::spells::{AttunedSpellInfo, SpellSchool, lookup_spell_name};
-use crate::state::{DiagnosticsInfo, PadHud, SharedState};
+use crate::state::{DiagnosticsInfo, HidDiag, PadHud, SharedState};
 use crate::weapons::{
     HardswapWeaponInfo, UNARMED_WEAPON_PARAM_ID, lookup_weapon_name, unupgraded_id, weapon_row,
     weapon_upgrade_level,
@@ -148,40 +148,18 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
     let now = Instant::now();
     // A frame after an ownership change reads as disconnected, so the disconnect handling
     // below resets every controller before the new owner's samples are stepped.
-    let (
-        input,
-        hid_attached,
-        hid_backend,
-        hid_open_devices,
-        hid_reports_rx,
-        hid_last_report_id,
-        hid_last_error,
-        hid_haptics_ok,
-        hid_haptics_status,
-    ) = match shared.hid.lock() {
-        Ok(h) => (
-            h.frame_input(now, &mut local.hid_generation),
-            h.open_device_count > 0,
-            h.backend.clone(),
-            h.open_device_count,
-            h.total_reports,
-            h.last_report_id,
-            h.last_error.clone(),
-            h.haptics_ok,
-            h.haptics_status.clone(),
-        ),
+    let (input, hid) = match shared.hid.lock() {
+        Ok(h) => (h.frame_input(now, &mut local.hid_generation), h.diag.clone()),
         Err(_) => (
             TouchpadState::default(),
-            false,
-            "Lock error".to_string(),
-            0,
-            0,
-            None,
-            None,
-            false,
-            "Lock error".to_string(),
+            HidDiag {
+                backend: "Lock error".into(),
+                haptics_status: "Lock error",
+                ..HidDiag::default()
+            },
         ),
     };
+    let hid_attached = hid.open_devices > 0;
 
     let dt_ms = local
         .last_frame_at
@@ -269,13 +247,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
                 hud.pads[side].state.sample = input.pads[side];
                 hud.pads[side].peak_pressure = local.peak_pressure[side];
             }
-            hud.diag.hid_backend = hid_backend;
-            hud.diag.hid_open_devices = hid_open_devices;
-            hud.diag.hid_reports_rx = hid_reports_rx;
-            hud.diag.hid_last_report_id = hid_last_report_id;
-            hud.diag.hid_last_error = hid_last_error;
-            hud.diag.hid_haptics_ok = hid_haptics_ok;
-            hud.diag.hid_haptics_status = hid_haptics_status;
+            hud.diag.hid = hid;
             hud.diag.goods_names_loaded = shared.goods_names().len();
             hud.diag.weapon_names_loaded = shared.weapon_names().len();
             hud.diag.hardswap_ready = local.equip_gear_fn.is_some();
@@ -1072,13 +1044,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
             hardswap_ready: local.equip_gear_fn.is_some(),
             hardswap_status: local.hardswap_status.clone(),
             last_cast_summary: local.last_cast_summary.clone(),
-            hid_backend,
-            hid_open_devices,
-            hid_reports_rx,
-            hid_last_report_id,
-            hid_last_error,
-            hid_haptics_ok,
-            hid_haptics_status,
+            hid,
         };
     }
 }

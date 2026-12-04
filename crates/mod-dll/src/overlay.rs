@@ -718,12 +718,12 @@ impl SpellWheelOverlay {
                 ui.same_line();
             }
         }
-        let status_color = if snap.diag.hid_haptics_ok {
+        let status_color = if snap.diag.hid.haptics_ok {
             PANEL_OK
         } else {
             PANEL_WAITING
         };
-        ui.text_colored(status_color, &snap.diag.hid_haptics_status);
+        ui.text_colored(status_color, snap.diag.hid.haptics_status);
     }
 
     fn overlay_section(&mut self, p: &mut Panel<'_>, cfg: &mut ModConfig) {
@@ -845,16 +845,16 @@ impl SpellWheelOverlay {
         }
         ui.text(format!(
             "In-Game: {} | Polling: {} | HID Reports: {}",
-            snap.diag.in_game, snap.diag.allow_polling, snap.diag.hid_reports_rx
+            snap.diag.in_game, snap.diag.allow_polling, snap.diag.hid.reports_rx
         ));
         ui.text(format!(
             "HID Backend: {} | Open: {} | Last Report ID: {:?}",
-            snap.diag.hid_backend,
-            snap.diag.hid_open_devices,
-            snap.diag.hid_last_report_id.map(|id| format!("0x{id:02x}")),
+            snap.diag.hid.backend,
+            snap.diag.hid.open_devices,
+            snap.diag.hid.last_report_id.map(|id| format!("0x{id:02x}")),
         ));
-        ui.text(format!("Haptics: {}", snap.diag.hid_haptics_status));
-        if let Some(ref err) = snap.diag.hid_last_error {
+        ui.text(format!("Haptics: {}", snap.diag.hid.haptics_status));
+        if let Some(ref err) = snap.diag.hid.last_error {
             ui.text_colored(PANEL_ERROR, format!("Last HID Err: {err}"));
         }
         ui.text(format!(
@@ -1196,15 +1196,15 @@ fn settings_status_header(ui: &Ui, snap: &HudSnapshot) {
     let status_text = if snap.controller_connected {
         format!(
             "HID: {} ({} iface) | Steam Controller: Active",
-            snap.diag.hid_backend, snap.diag.hid_open_devices
+            snap.diag.hid.backend, snap.diag.hid.open_devices
         )
     } else if snap.hid_attached {
         format!(
             "HID: {} ({} iface) | Waiting for controller state...",
-            snap.diag.hid_backend, snap.diag.hid_open_devices
+            snap.diag.hid.backend, snap.diag.hid.open_devices
         )
     } else {
-        format!("HID: {} (no Steam Controller open)", snap.diag.hid_backend)
+        format!("HID: {} (no Steam Controller open)", snap.diag.hid.backend)
     };
     ui.text_colored(status_col, status_text);
     ui.separator();
