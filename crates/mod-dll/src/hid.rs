@@ -578,6 +578,17 @@ fn spawn_haptic_worker(shared: Arc<SharedState>) {
             let mut write_verified = false;
 
             while let Ok(msg) = rx.recv() {
+                // While haptics are disabled, every probe or pulse acts as the `CloseHandle`
+                // that disabling them sent: a full queue drops that message, and the pulses
+                // that filled it are still read after the setting changed.
+                let msg = match msg {
+                    HapticMessage::ProbeTarget | HapticMessage::Trigger(_)
+                        if !shared.config.lock().is_ok_and(|c| c.haptics_enabled) =>
+                    {
+                        HapticMessage::CloseHandle
+                    }
+                    other => other,
+                };
                 match msg {
                     HapticMessage::Disconnect => {
                         close_cached_handle(&mut cached);
@@ -594,12 +605,6 @@ fn spawn_haptic_worker(shared: Arc<SharedState>) {
                         set_haptics_status(&shared, false, "Disabled (read-only)");
                     }
                     HapticMessage::ProbeTarget => {
-                        if !shared.config.lock().is_ok_and(|c| c.haptics_enabled) {
-                            close_cached_handle(&mut cached);
-                            write_verified = false;
-                            set_haptics_status(&shared, false, "Disabled (read-only)");
-                            continue;
-                        }
                         let _ = ensure_haptic_handle(
                             &shared,
                             &mut cached,
@@ -609,14 +614,6 @@ fn spawn_haptic_worker(shared: Arc<SharedState>) {
                         );
                     }
                     HapticMessage::Trigger(req) => {
-                        if !shared.config.lock().is_ok_and(|c| c.haptics_enabled) {
-                            // The `CloseHandle` sent when haptics were disabled is dropped if
-                            // the queue was full, so a late pulse closes the handle as well.
-                            close_cached_handle(&mut cached);
-                            write_verified = false;
-                            set_haptics_status(&shared, false, "Disabled (read-only)");
-                            continue;
-                        }
                         if req.event == HapticEvent::HoverTick
                             && req.created_at.elapsed() > STALE_HOVER_TICK_MAX_AGE
                         {
