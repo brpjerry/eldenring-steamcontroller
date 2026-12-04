@@ -460,7 +460,8 @@ mod tests {
         let mut pkt = [0u8; 64];
         pkt[0] = ID_TRITON_CONTROLLER_STATE;
         pkt[1] = 42; // seq_num
-        let buttons = TRITON_RIGHT_TOUCHPAD_TOUCH | TRITON_RIGHT_TOUCHPAD_CLICK;
+        let buttons =
+            TRITON_LEFT_TOUCHPAD_TOUCH | TRITON_RIGHT_TOUCHPAD_TOUCH | TRITON_RIGHT_TOUCHPAD_CLICK;
         pkt[2..6].copy_from_slice(&buttons.to_le_bytes());
 
         // Left pad at bytes 18..24
@@ -481,8 +482,11 @@ mod tests {
                 raw_buttons,
                 ..
             }) => {
-                assert!(!left.touched);
+                assert!(left.touched);
                 assert!(!left.clicked);
+                assert!((left.x + 0.5).abs() < 0.001);
+                assert!((left.y + 0.5).abs() < 0.001);
+                assert!((left.pressure - 0.25).abs() < 0.001);
                 assert!(right.touched);
                 assert!(right.clicked);
                 assert!((right.x - 0.5).abs() < 0.001);
