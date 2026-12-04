@@ -643,6 +643,10 @@ fn min_dist_origin_to_square(cx: f32, cy: f32, half_side: f32) -> f32 {
 /// 1. Every icon's peak-boosted bounding square clears the center deadzone (`inner_r`) so Elden
 ///    Ring's stock spell slot remains unobstructed when centered behind the deadzone.
 /// 2. No two spell icons can ever overlap each other.
+///
+/// Icons shrink below their per-zone-count target size only as far as their spacing requires,
+/// and never below the per-zone-count floor: when even floor-sized icons would overlap, every
+/// icon is pushed outward by the same factor instead.
 pub fn compute_icon_layout(
     zones: &[PadZoneSpec],
     half: f32,
@@ -678,45 +682,43 @@ pub fn compute_icon_layout(
         8 => (0.46, 40.0),
         _ => (0.38, 32.0),
     };
-    let target_side = (half * desired_ratio)
-        .max(min_desired * scale)
-        .min(150.0 * scale);
+    let floor_side = min_desired * scale;
+    let target_side = (half * desired_ratio).max(floor_side).min(150.0 * scale);
+    let peak_side = target_side * MAX_ICON_HOVER_BOOST;
 
+    // Place every icon so a target-sized icon clears the deadzone; a smaller one clears it too.
     let dz_margin = 3.5 * scale;
     let pair_gap = 4.0 * scale;
     let inner_r = inner_r.max(0.0);
+    let mut offsets: Vec<[f32; 2]> = zones
+        .iter()
+        .map(|spec| match spec.geometry {
+            ZoneGeometry::FullPad => [0.0, 0.0],
+            ZoneGeometry::Wedge { center_deg, .. } => {
+                let (ux, cos) = center_deg.to_radians().sin_cos();
+                let uy = -cos;
+                let outer_r = half * ray_distance_along(ux, uy, corner_ratio);
+                let r = icon_radius([ux, uy], outer_r, inner_r, dz_margin, peak_side * 0.5);
+                [ux * r, uy * r]
+            }
+        })
+        .collect();
 
-    let place_for_side = |side: f32| -> Vec<[f32; 2]> {
-        let peak_half = side * MAX_ICON_HOVER_BOOST * 0.5;
-        zones
-            .iter()
-            .map(|spec| match spec.geometry {
-                ZoneGeometry::FullPad => [0.0, 0.0],
-                ZoneGeometry::Wedge { center_deg, .. } => {
-                    let (ux, cos) = center_deg.to_radians().sin_cos();
-                    let uy = -cos;
-                    let outer_r = half * ray_distance_along(ux, uy, corner_ratio);
-                    let r = icon_radius([ux, uy], outer_r, inner_r, dz_margin, peak_half);
-                    [ux * r, uy * r]
-                }
-            })
-            .collect()
-    };
-
-    let mut side = target_side;
-    for _ in 0..3 {
-        let min_cheb = min_pairwise_chebyshev(&place_for_side(side));
-        let max_base = max_boosted_for_spacing(min_cheb, pair_gap) / MAX_ICON_HOVER_BOOST;
-        if side <= max_base + 0.05 {
-            break;
+    // If neighbors sit too close for even a floor-sized icon, push every icon outward by the
+    // same factor until it fits; moving outward along its own ray only adds deadzone clearance.
+    let floor_peak = floor_side * MAX_ICON_HOVER_BOOST;
+    let floor_cheb = (floor_peak + pair_gap).min(floor_peak / 0.90);
+    let mut min_cheb = min_pairwise_chebyshev(&offsets);
+    if min_cheb < floor_cheb {
+        let k = floor_cheb / min_cheb;
+        for o in &mut offsets {
+            o[0] *= k;
+            o[1] *= k;
         }
-        side = max_base;
+        min_cheb = min_pairwise_chebyshev(&offsets);
     }
-
-    let offsets = place_for_side(side);
-    let max_boosted_side = max_boosted_for_spacing(min_pairwise_chebyshev(&offsets), pair_gap)
-        .min(target_side * MAX_ICON_HOVER_BOOST);
-    let base_side = side.min(max_boosted_side / MAX_ICON_HOVER_BOOST);
+    let max_boosted_side = max_boosted_for_spacing(min_cheb, pair_gap).min(peak_side);
+    let base_side = target_side.min(max_boosted_side / MAX_ICON_HOVER_BOOST);
 
     PadIconLayout {
         offsets,
@@ -2027,7 +2029,8 @@ mod tests {
 
         // Default Right Armament slot (0.146, 0.841) stays unshifted at default size, while the
         // Left Armament slot (0.047, 0.841) is clamped right just enough to keep the West icon
-        // inside the viewport without shifting Y (README quotes these numbers).
+        // inside the viewport without shifting Y (README quotes these numbers). Below size 110
+        // the four icons stay at their 64 px floor, which holds the wheel at x ~= 110 px.
         let layout4 = compute_icon_layout(
             &dynamic_zones(4, false),
             half,
@@ -2054,26 +2057,27 @@ mod tests {
             (clamped_lh[1] - left_wep_anchor[1]).abs() < 1e-4,
             "Left Armament default Y should stay unshifted: got {clamped_lh:?}"
         );
-        let small_half = 70.0_f32;
-        let layout4_small = compute_icon_layout(
-            &dynamic_zones(4, false),
-            small_half,
-            small_half * DEFAULT_CENTER_DEADZONE,
-            DEFAULT_TRACKPAD_CORNER_RATIO,
-            scale,
-        );
-        let clamped_lh_small = clamp_wheel_center_to_viewport(
-            left_wep_anchor,
-            small_half,
-            &layout4_small,
-            disp_w,
-            disp_h,
-            scale,
-        );
-        assert!(
-            (clamped_lh_small[0] - left_wep_anchor[0]).abs() < 1e-4,
-            "Left Armament at size 70 should sit on its anchor: got {clamped_lh_small:?}"
-        );
+        for small_half in [60.0_f32, 70.0, 85.0] {
+            let layout4_small = compute_icon_layout(
+                &dynamic_zones(4, false),
+                small_half,
+                small_half * DEFAULT_CENTER_DEADZONE,
+                DEFAULT_TRACKPAD_CORNER_RATIO,
+                scale,
+            );
+            let clamped_lh_small = clamp_wheel_center_to_viewport(
+                left_wep_anchor,
+                small_half,
+                &layout4_small,
+                disp_w,
+                disp_h,
+                scale,
+            );
+            assert!(
+                (clamped_lh_small[0] - 110.0).abs() < 1.0,
+                "Left Armament at size {small_half} should clamp to x ~= 110 px (0.057): got {clamped_lh_small:?}"
+            );
+        }
 
         // Degenerate tiny viewport centers gracefully without panicking or inverting clamp bounds.
         let tiny = clamp_wheel_center_to_viewport(item_anchor, half, &layout4, 120.0, 120.0, scale);
@@ -2364,59 +2368,59 @@ mod tests {
             70 std  1: 75.60 82.40 0.00\n\
             70 std  2: 72.00 78.48 70.74\n\
             70 std  3: 68.00 74.12 75.56\n\
-            70 std  4: 51.31 55.92 59.92\n\
-            70 std  5: 50.81 55.38 64.78\n\
-            70 std  6: 49.30 53.73 63.91\n\
-            70 std  7: 32.46 35.38 56.77\n\
-            70 std  8: 37.28 40.63 57.74\n\
-            70 std  9: 26.41 28.79 56.76\n\
-            70 std 10: 27.18 29.63 56.85\n\
-            70 std 11: 22.35 24.36 56.77\n\
-            70 std 12: 17.72 19.32 56.55\n\
-            70 std 13: 19.30 21.04 56.77\n\
-            70 std 14: 19.62 21.39 56.77\n\
+            70 std  4: 64.00 69.76 73.76\n\
+            70 std  5: 56.00 61.04 71.15\n\
+            70 std  6: 50.00 54.50 64.75\n\
+            70 std  7: 44.00 47.96 73.38\n\
+            70 std  8: 40.00 43.60 62.08\n\
+            70 std  9: 32.00 34.88 68.77\n\
+            70 std 10: 32.00 34.88 66.92\n\
+            70 std 11: 32.00 34.88 81.29\n\
+            70 std 12: 32.00 34.88 102.10\n\
+            70 std 13: 32.00 34.88 94.13\n\
+            70 std 14: 32.00 34.88 92.58\n\
             70 rot  1: 75.60 82.40 0.00\n\
             70 rot  2: 72.00 78.48 70.74\n\
             70 rot  3: 68.00 74.12 75.56\n\
             70 rot  4: 64.00 69.76 80.83\n\
-            70 rot  5: 50.81 55.38 64.78\n\
-            70 rot  6: 49.30 53.73 63.91\n\
-            70 rot  7: 32.46 35.38 56.77\n\
-            70 rot  8: 24.89 27.13 55.71\n\
-            70 rot  9: 26.41 28.79 56.76\n\
-            70 rot 10: 27.18 29.63 56.85\n\
-            70 rot 11: 22.35 24.36 56.77\n\
-            70 rot 12: 22.99 25.06 56.90\n\
-            70 rot 13: 19.30 21.04 56.77\n\
-            70 rot 14: 19.62 21.39 56.77\n\
+            70 rot  5: 56.00 61.04 71.15\n\
+            70 rot  6: 50.00 54.50 64.75\n\
+            70 rot  7: 44.00 47.96 73.38\n\
+            70 rot  8: 40.00 43.60 87.95\n\
+            70 rot  9: 32.00 34.88 68.77\n\
+            70 rot 10: 32.00 34.88 66.92\n\
+            70 rot 11: 32.00 34.88 81.29\n\
+            70 rot 12: 32.00 34.88 79.20\n\
+            70 rot 13: 32.00 34.88 94.13\n\
+            70 rot 14: 32.00 34.88 92.58\n\
             85 std  1: 91.80 100.06 0.00\n\
             85 std  2: 72.00 78.48 76.74\n\
             85 std  3: 68.00 74.12 81.91\n\
-            85 std  4: 61.63 67.17 71.17\n\
+            85 std  4: 64.00 69.76 73.76\n\
             85 std  5: 56.00 61.04 74.02\n\
             85 std  6: 50.00 54.50 70.50\n\
-            85 std  7: 40.12 43.74 68.94\n\
+            85 std  7: 44.00 47.96 75.04\n\
             85 std  8: 40.00 43.60 70.11\n\
             85 std  9: 32.07 34.96 68.92\n\
             85 std 10: 32.30 35.21 69.03\n\
-            85 std 11: 27.14 29.58 68.94\n\
-            85 std 12: 21.52 23.46 68.66\n\
-            85 std 13: 23.44 25.54 68.94\n\
-            85 std 14: 23.83 25.97 68.94\n\
+            85 std 11: 32.00 34.88 81.29\n\
+            85 std 12: 32.00 34.88 102.10\n\
+            85 std 13: 32.00 34.88 94.13\n\
+            85 std 14: 32.00 34.88 92.58\n\
             85 rot  1: 91.80 100.06 0.00\n\
             85 rot  2: 72.00 78.48 76.74\n\
             85 rot  3: 68.00 74.12 81.91\n\
             85 rot  4: 64.00 69.76 86.83\n\
             85 rot  5: 56.00 61.04 74.02\n\
             85 rot  6: 50.00 54.50 70.50\n\
-            85 rot  7: 40.12 43.74 68.94\n\
-            85 rot  8: 30.23 32.95 67.64\n\
+            85 rot  7: 44.00 47.96 75.04\n\
+            85 rot  8: 40.00 43.60 87.95\n\
             85 rot  9: 32.07 34.96 68.92\n\
             85 rot 10: 32.30 35.21 69.03\n\
-            85 rot 11: 27.14 29.58 68.94\n\
-            85 rot 12: 27.92 30.43 69.10\n\
-            85 rot 13: 23.44 25.54 68.94\n\
-            85 rot 14: 23.83 25.97 68.94\n\
+            85 rot 11: 32.00 34.88 81.29\n\
+            85 rot 12: 32.00 34.88 79.20\n\
+            85 rot 13: 32.00 34.88 94.13\n\
+            85 rot 14: 32.00 34.88 92.58\n\
             110 std  1: 118.80 129.49 0.00\n\
             110 std  2: 72.60 79.13 87.07\n\
             110 std  3: 81.40 88.73 100.78\n\
@@ -2428,9 +2432,9 @@ mod tests {
             110 std  9: 41.80 45.56 89.19\n\
             110 std 10: 41.80 45.56 89.33\n\
             110 std 11: 35.35 38.53 89.21\n\
-            110 std 12: 27.85 30.36 88.86\n\
-            110 std 13: 30.33 33.06 89.22\n\
-            110 std 14: 30.84 33.61 89.22\n\
+            110 std 12: 32.00 34.88 102.10\n\
+            110 std 13: 32.00 34.88 94.13\n\
+            110 std 14: 32.00 34.88 92.58\n\
             110 rot  1: 118.80 129.49 0.00\n\
             110 rot  2: 72.60 79.13 87.07\n\
             110 rot  3: 81.40 88.73 100.78\n\
@@ -2438,13 +2442,13 @@ mod tests {
             110 rot  5: 68.20 74.34 92.02\n\
             110 rot  6: 61.60 67.14 88.86\n\
             110 rot  7: 53.01 57.78 89.22\n\
-            110 rot  8: 39.79 43.37 87.54\n\
+            110 rot  8: 40.00 43.60 87.95\n\
             110 rot  9: 41.80 45.56 89.19\n\
             110 rot 10: 41.80 45.56 89.33\n\
             110 rot 11: 35.35 38.53 89.21\n\
             110 rot 12: 36.47 39.76 89.42\n\
-            110 rot 13: 30.33 33.06 89.22\n\
-            110 rot 14: 30.84 33.61 89.22\n\
+            110 rot 13: 32.00 34.88 94.13\n\
+            110 rot 14: 32.00 34.88 92.58\n\
             160 std  1: 160.00 174.40 0.00\n\
             160 std  2: 105.60 115.10 125.05\n\
             160 std  3: 118.40 129.06 144.93\n\
