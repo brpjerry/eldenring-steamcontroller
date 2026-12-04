@@ -1771,8 +1771,7 @@ fn draw_trackpad_overlay(
     // Precompute zone metadata and clipped boundary samples so painter's order stays clean.
     struct PreparedZone<'a> {
         spec: PadZoneSpec,
-        slot_idx: Option<usize>,
-        slot: Option<WheelSlot<'a>>,
+        slot: WheelSlot<'a>,
         is_hovered: bool,
         is_acting: bool,
         is_selected_in_game: bool,
@@ -1783,56 +1782,51 @@ fn draw_trackpad_overlay(
     let hardswap_target_is_right = cfg.state.hardswap_hand.resolve_is_right_hand(side);
     let hardswap_available = snap.diag.hardswap_ready && snap.hardswap_lockout.is_none();
 
+    // `zones` is built from `slot_indices`, which only holds indices into the snapshot lists,
+    // so every zone has a slot; `filter_map` keeps a stale index from panicking the render.
     let prepared: Vec<PreparedZone<'_>> = zones
         .iter()
         .copied()
         .enumerate()
-        .map(|(i, spec)| {
-            let slot_idx = slot_indices.get(spec.zone_index).copied();
+        .filter_map(|(i, spec)| {
+            let slot_idx = *slot_indices.get(i)?;
             let slot = match category {
-                PadCategory::Spells => slot_idx
-                    .and_then(|idx| snap.attuned_spells.get(idx))
-                    .map(WheelSlot::Spell),
-                PadCategory::Consumables => slot_idx
-                    .and_then(|idx| snap.equipped_consumables.get(idx))
-                    .map(WheelSlot::Consumable),
-                PadCategory::Hardswaps => slot_idx
-                    .and_then(|idx| snap.recent_weapons.get(idx))
-                    .map(|info| WheelSlot::Weapon {
-                        info,
-                        target_is_right: hardswap_target_is_right,
-                        available: hardswap_available,
-                    }),
+                PadCategory::Spells => WheelSlot::Spell(snap.attuned_spells.get(slot_idx)?),
+                PadCategory::Consumables => {
+                    WheelSlot::Consumable(snap.equipped_consumables.get(slot_idx)?)
+                }
+                PadCategory::Hardswaps => WheelSlot::Weapon {
+                    info: snap.recent_weapons.get(slot_idx)?,
+                    target_is_right: hardswap_target_is_right,
+                    available: hardswap_available,
+                },
             };
-            let is_hovered = hovered_zone == Some(spec.zone_index);
+            let is_hovered = hovered_zone == Some(i);
             let is_acting = match category {
                 PadCategory::Spells => snap
                     .active_cast
-                    .is_some_and(|(p, si)| p == side && slot_idx == Some(si)),
+                    .is_some_and(|(p, si)| p == side && slot_idx == si),
                 PadCategory::Consumables => snap
                     .active_item
-                    .is_some_and(|(p, ci)| p == side && slot_idx == Some(ci)),
+                    .is_some_and(|(p, ci)| p == side && slot_idx == ci),
                 PadCategory::Hardswaps => snap
                     .active_hardswap
-                    .is_some_and(|(p, wi)| p == side && slot_idx == Some(wi)),
+                    .is_some_and(|(p, wi)| p == side && slot_idx == wi),
             };
             let is_selected_in_game = match slot {
-                Some(WheelSlot::Spell(s)) => s.raw_slot_index as i32 == snap.active_raw_slot,
-                Some(WheelSlot::Consumable(c)) => {
-                    c.raw_slot_index as i32 == snap.active_quick_raw_slot
-                }
-                Some(WheelSlot::Weapon {
+                WheelSlot::Spell(s) => s.raw_slot_index as i32 == snap.active_raw_slot,
+                WheelSlot::Consumable(c) => c.raw_slot_index as i32 == snap.active_quick_raw_slot,
+                WheelSlot::Weapon {
                     info,
                     target_is_right,
                     ..
-                }) => {
+                } => {
                     if target_is_right {
                         info.equipped_right_active
                     } else {
                         info.equipped_left_active
                     }
                 }
-                None => false,
             };
 
             let samples = match spec.geometry {
@@ -1849,16 +1843,15 @@ fn draw_trackpad_overlay(
             let offset = icon_layout.offsets.get(i).copied().unwrap_or([0.0, 0.0]);
             let anchor = [center[0] + offset[0], center[1] + offset[1]];
 
-            PreparedZone {
+            Some(PreparedZone {
                 spec,
-                slot_idx,
                 slot,
                 is_hovered,
                 is_acting,
                 is_selected_in_game,
                 samples,
                 anchor,
-            }
+            })
         })
         .collect();
 
@@ -2055,10 +2048,8 @@ fn draw_trackpad_overlay(
     let mut content_max_y = pad_max[1];
     let half_base_icon = icon_layout.base_side * 0.5;
     for z in &prepared {
-        if z.slot.is_some() {
-            content_min_y = content_min_y.min(z.anchor[1] - half_base_icon);
-            content_max_y = content_max_y.max(z.anchor[1] + half_base_icon);
-        }
+        content_min_y = content_min_y.min(z.anchor[1] - half_base_icon);
+        content_max_y = content_max_y.max(z.anchor[1] + half_base_icon);
         draw_slot_content(
             draw,
             ui,
@@ -2068,8 +2059,6 @@ fn draw_trackpad_overlay(
             icon_layout.max_boosted_side,
             scale,
             z.slot,
-            z.slot_idx,
-            z.spec.short_dir,
             cfg,
             z.is_hovered,
             z.is_acting,
@@ -2142,7 +2131,7 @@ fn draw_trackpad_overlay(
                         .iter()
                         .find(|z| z.is_selected_in_game)
                         .and_then(|z| match z.slot {
-                            Some(WheelSlot::Spell(s)) => Some(s),
+                            WheelSlot::Spell(s) => Some(s),
                             _ => None,
                         })
                 })
@@ -2233,7 +2222,7 @@ fn draw_trackpad_overlay(
                         .iter()
                         .find(|z| z.is_selected_in_game)
                         .and_then(|z| match z.slot {
-                            Some(WheelSlot::Consumable(c)) => Some(c),
+                            WheelSlot::Consumable(c) => Some(c),
                             _ => None,
                         })
                 })
@@ -2278,7 +2267,7 @@ fn draw_trackpad_overlay(
                     .iter()
                     .find(|z| z.is_selected_in_game)
                     .and_then(|z| match z.slot {
-                        Some(WheelSlot::Weapon { info, .. }) => Some(info),
+                        WheelSlot::Weapon { info, .. } => Some(info),
                         _ => None,
                     })
             });
@@ -2493,9 +2482,7 @@ fn draw_slot_content(
     base_side: f32,
     max_boosted_side: f32,
     scale: f32,
-    slot: Option<WheelSlot<'_>>,
-    slot_idx: Option<usize>,
-    short_dir: &str,
+    slot: WheelSlot<'_>,
     cfg: &ModConfig,
     is_hovered: bool,
     is_acting: bool,
@@ -2503,9 +2490,7 @@ fn draw_slot_content(
     pulse: f32,
     alpha: f32,
 ) {
-    if let Some(slot) = slot
-        && let Some(tex_id) = icons.texture_for(slot.icon_id())
-    {
+    if let Some(tex_id) = icons.texture_for(slot.icon_id()) {
         let usable = slot.can_use();
         let hover_boost = if is_acting {
             1.06 + 0.03 * pulse
@@ -2568,18 +2553,7 @@ fn draw_slot_content(
         return;
     }
 
-    draw_slot_label(
-        draw,
-        ui,
-        anchor,
-        slot,
-        slot_idx,
-        short_dir,
-        cfg,
-        scale,
-        is_hovered,
-        alpha,
-    );
+    draw_slot_label(draw, ui, anchor, slot, cfg, scale, is_hovered, alpha);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2587,31 +2561,12 @@ fn draw_slot_label(
     draw: &DrawListMut<'_>,
     ui: &Ui,
     anchor: [f32; 2],
-    slot: Option<WheelSlot<'_>>,
-    slot_idx: Option<usize>,
-    short_dir: &str,
+    slot: WheelSlot<'_>,
     cfg: &ModConfig,
     scale: f32,
     is_hovered: bool,
     alpha: f32,
 ) {
-    let Some(slot) = slot else {
-        let empty = match (short_dir.is_empty(), slot_idx) {
-            (false, Some(i)) => format!("{} ({})", short_dir, i + 1),
-            (true, Some(i)) => format!("#{}", i + 1),
-            (_, None) => short_dir.to_string(),
-        };
-        draw_centered_text(
-            draw,
-            ui,
-            anchor,
-            &empty,
-            rgb_a(COL_GOLD_DIM, 0.60 * alpha),
-            alpha,
-        );
-        return;
-    };
-
     let short_name = abbreviate_name(slot.name(), 14);
     let name_col = if !slot.can_use() {
         rgb_a(COL_LOW_FP, 0.92 * alpha)
@@ -2774,7 +2729,7 @@ fn draw_slot_sub_caption(
 }
 
 fn slice_fill_color(
-    slot: Option<WheelSlot<'_>>,
+    slot: WheelSlot<'_>,
     is_hovered: bool,
     is_acting: bool,
     pulse: f32,
@@ -2788,14 +2743,6 @@ fn slice_fill_color(
             (0.76 + 0.14 * pulse) * alpha,
         );
     }
-    let Some(slot) = slot else {
-        return if is_hovered {
-            rgba(0.14, 0.13, 0.11, 0.52 * alpha)
-        } else {
-            rgba(0.07, 0.065, 0.058, 0.42 * alpha)
-        };
-    };
-
     if !slot.can_use() {
         return if is_hovered {
             rgba(0.24, 0.09, 0.09, 0.72 * alpha)
@@ -2823,8 +2770,7 @@ fn slice_fill_color(
     }
 }
 
-fn slot_rim_color(slot: Option<WheelSlot<'_>>, alpha: f32) -> Option<ImColor32> {
-    let slot = slot?;
+fn slot_rim_color(slot: WheelSlot<'_>, alpha: f32) -> Option<ImColor32> {
     if !slot.can_use() {
         return Some(rgb_a(COL_LOW_FP, 0.65 * alpha));
     }

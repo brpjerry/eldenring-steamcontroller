@@ -320,8 +320,6 @@ pub enum ZoneGeometry {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PadZoneSpec {
-    pub zone_index: usize,
-    pub short_dir: &'static str,
     pub geometry: ZoneGeometry,
 }
 
@@ -458,8 +456,6 @@ pub fn dynamic_zones(spell_count: usize, rotate_half_step: bool) -> Vec<PadZoneS
     match spell_count {
         0 => Vec::new(),
         1 => vec![PadZoneSpec {
-            zone_index: 0,
-            short_dir: "ALL",
             geometry: ZoneGeometry::FullPad,
         }],
         n => {
@@ -467,8 +463,6 @@ pub fn dynamic_zones(spell_count: usize, rotate_half_step: bool) -> Vec<PadZoneS
             let offset = zone_rotation_offset_deg(n, rotate_half_step);
             (0..n)
                 .map(|i| PadZoneSpec {
-                    zone_index: i,
-                    short_dir: short_dir_label(n, i, rotate_half_step),
                     geometry: ZoneGeometry::Wedge {
                         center_deg: (i as f32 * step + offset).rem_euclid(360.0),
                         span_deg: step,
@@ -476,45 +470,6 @@ pub fn dynamic_zones(spell_count: usize, rotate_half_step: bool) -> Vec<PadZoneS
                 })
                 .collect()
         }
-    }
-}
-
-fn short_dir_label(total: usize, index: usize, rotate_half_step: bool) -> &'static str {
-    if rotate_half_step {
-        return match total {
-            2 => match index {
-                0 => "RIGHT",
-                1 => "LEFT",
-                _ => "",
-            },
-            4 => match index {
-                0 => "NE",
-                1 => "SE",
-                2 => "SW",
-                3 => "NW",
-                _ => "",
-            },
-            _ => "",
-        };
-    }
-    match total {
-        2 => match index {
-            0 => "TOP",
-            1 => "BOT",
-            _ => "",
-        },
-        4 => match index {
-            0 => "N",
-            1 => "E",
-            2 => "S",
-            3 => "W",
-            _ => "",
-        },
-        8 => {
-            const DIRS: [&str; 8] = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"];
-            DIRS.get(index).copied().unwrap_or("")
-        }
-        _ => "",
     }
 }
 
@@ -1246,7 +1201,7 @@ mod tests {
 
     // Bugs caught: 0, False positives: 0
     #[test]
-    fn half_sector_rotation_aligns_zones_labels_and_wraparound_hysteresis() {
+    fn half_sector_rotation_aligns_zones_and_wraparound_hysteresis() {
         assert_eq!(zone_rotation_offset_deg(0, true), 0.0);
         assert_eq!(zone_rotation_offset_deg(1, true), 0.0);
         assert_eq!(zone_rotation_offset_deg(2, true), 90.0);
@@ -1256,18 +1211,23 @@ mod tests {
         assert_eq!(zone_rotation_offset_deg(4, false), 0.0);
 
         // 2 spells rotated (+90 deg): Right half = zone 0, Left half = zone 1.
-        let two_rot = dynamic_zones(2, true);
-        assert_eq!(two_rot[0].short_dir, "RIGHT");
-        assert_eq!(two_rot[1].short_dir, "LEFT");
+        let centers = |n: usize| -> Vec<f32> {
+            dynamic_zones(n, true)
+                .iter()
+                .map(|z| match z.geometry {
+                    ZoneGeometry::Wedge { center_deg, .. } => center_deg,
+                    ZoneGeometry::FullPad => f32::NAN,
+                })
+                .collect()
+        };
+        assert_eq!(centers(2), vec![90.0, 270.0]);
         assert_eq!(resolve_zone(2, touch(0.8, 0.0), 0.2, 5.0, None, true), Some(0));
         assert_eq!(resolve_zone(2, touch(0.2, -0.8), 0.2, 5.0, None, true), Some(0));
         assert_eq!(resolve_zone(2, touch(-0.8, 0.0), 0.2, 5.0, None, true), Some(1));
         assert_eq!(resolve_zone(2, touch(-0.2, 0.8), 0.2, 5.0, None, true), Some(1));
 
         // 4 spells rotated (+45 deg): NE, SE, SW, NW corner quadrants with cardinal dividers.
-        let four_rot = dynamic_zones(4, true);
-        let dirs: Vec<&str> = four_rot.iter().map(|z| z.short_dir).collect();
-        assert_eq!(dirs, vec!["NE", "SE", "SW", "NW"]);
+        assert_eq!(centers(4), vec![45.0, 135.0, 225.0, 315.0]);
         assert_eq!(resolve_zone(4, touch(0.6, -0.6), 0.2, 5.0, None, true), Some(0));
         assert_eq!(resolve_zone(4, touch(0.6, 0.6), 0.2, 5.0, None, true), Some(1));
         assert_eq!(resolve_zone(4, touch(-0.6, 0.6), 0.2, 5.0, None, true), Some(2));
@@ -1290,14 +1250,11 @@ mod tests {
         for n in [3usize, 5, 8] {
             let zones = dynamic_zones(n, true);
             assert_eq!(zones.len(), n);
-            for spec in &zones {
+            for (i, spec) in zones.iter().enumerate() {
                 if let ZoneGeometry::Wedge { center_deg, .. } = spec.geometry {
                     let rad = center_deg.to_radians();
                     let s = touch(rad.sin() * 0.8, -rad.cos() * 0.8);
-                    assert_eq!(
-                        resolve_zone(n, s, 0.2, 5.0, None, true),
-                        Some(spec.zone_index)
-                    );
+                    assert_eq!(resolve_zone(n, s, 0.2, 5.0, None, true), Some(i));
                 }
             }
         }
