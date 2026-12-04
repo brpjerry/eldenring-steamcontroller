@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use eldenring::cs::{
     CSInGamePad, CSMenuManImp, CSMouseMan, CSPad, CSTaskGroupIndex, CSTaskImp, ChrAsmArmStyle,
@@ -38,7 +38,6 @@ use crate::weapons::{
     HardswapWeaponInfo, UNARMED_WEAPON_PARAM_ID, lookup_weapon_name, weapon_upgrade_level,
 };
 
-const STALE_HID_TIMEOUT: Duration = Duration::from_secs(5);
 /// `CSRideNode::ride_state` value while actively riding Torrent (`0 = none`, `3 = getting on`,
 /// `5 = riding`, `7 = dismounting`); checked alongside `ride.is_mounted` during transitions.
 const RIDE_STATE_RIDING: u32 = 5;
@@ -49,6 +48,8 @@ struct GameTickState {
     quick_slot1_lock: Slot1LockController,
     heavy_slot2: HeavySlot2Controller,
     sprint_dodge: SprintDodgeController,
+    /// `LiveHidState::owner_generation` as of the previous frame (`LiveHidState::frame_input`).
+    hid_generation: u64,
     last_frame_at: Option<Instant>,
     last_left_touch: Option<Instant>,
     last_right_touch: Option<Instant>,
@@ -74,6 +75,7 @@ impl Default for GameTickState {
             quick_slot1_lock: Slot1LockController::new(),
             heavy_slot2: HeavySlot2Controller::new(),
             sprint_dodge: SprintDodgeController::new(),
+            hid_generation: 0,
             last_frame_at: None,
             last_left_touch: None,
             last_right_touch: None,
@@ -146,6 +148,9 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         .map(|g| g.clone())
         .unwrap_or_default();
 
+    let now = Instant::now();
+    // A frame after an ownership change reads as disconnected, so the disconnect handling
+    // below resets every controller before the new owner's samples are stepped.
     let (
         input,
         hid_attached,
@@ -157,27 +162,17 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         hid_haptics_ok,
         hid_haptics_status,
     ) = match shared.hid.lock() {
-        Ok(h) => {
-            let fresh = h
-                .last_report_at
-                .is_some_and(|t| t.elapsed() <= STALE_HID_TIMEOUT);
-            let state = if fresh {
-                h.state
-            } else {
-                TouchpadState::default()
-            };
-            (
-                state,
-                h.open_device_count > 0,
-                h.backend.clone(),
-                h.open_device_count,
-                h.total_reports,
-                h.last_report_id,
-                h.last_error.clone(),
-                h.haptics_ok,
-                h.haptics_status.clone(),
-            )
-        }
+        Ok(h) => (
+            h.frame_input(now, &mut local.hid_generation),
+            h.open_device_count > 0,
+            h.backend.clone(),
+            h.open_device_count,
+            h.total_reports,
+            h.last_report_id,
+            h.last_error.clone(),
+            h.haptics_ok,
+            h.haptics_status.clone(),
+        ),
         Err(_) => (
             TouchpadState::default(),
             false,
@@ -191,10 +186,9 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         ),
     };
 
-    let now = Instant::now();
     let dt_ms = local
         .last_frame_at
-        .map_or(1000.0 / 60.0, |t| t.elapsed().as_secs_f32() * 1000.0);
+        .map_or(1000.0 / 60.0, |t| now.duration_since(t).as_secs_f32() * 1000.0);
     local.last_frame_at = Some(now);
 
     if shared.reset_peak_pressure.swap(false, Ordering::AcqRel) {
