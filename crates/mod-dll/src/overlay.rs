@@ -845,7 +845,7 @@ impl SpellWheelOverlay {
         }
         ui.text(format!(
             "In-Game: {} | Polling: {} | HID Reports: {}",
-            snap.diag.in_game, snap.diag.allow_polling, snap.diag.hid.reports_rx
+            snap.in_game, snap.diag.allow_polling, snap.diag.hid.reports_rx
         ));
         ui.text(format!(
             "HID Backend: {} | Open: {} | Last Report ID: {:?}",

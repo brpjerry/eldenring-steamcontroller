@@ -140,7 +140,6 @@ pub fn mouse_button_index(code: i32) -> Option<usize> {
 /// Diagnostics snapshot for the Page Up in-game settings panel.
 #[derive(Debug, Clone, Default)]
 pub struct DiagnosticsInfo {
-    pub in_game: bool,
     pub allow_polling: bool,
     pub stance: WeaponStance,
     pub right_weapon_id: i32,
@@ -219,7 +218,119 @@ pub struct HudSnapshot {
     pub diag: DiagnosticsInfo,
 }
 
+/// What a game tick puts in its [`HudSnapshot`] whether or not a player is loaded.
+#[derive(Debug)]
+pub struct TickHud {
+    /// The pad state the tick was stepped with (`LiveHidState::frame_input`).
+    pub input: TouchpadState,
+    pub hid: HidDiag,
+    pub wheels: PerPad<Option<PadWheel>>,
+    pub wheel_config: StateConfig,
+    pub peak_pressure: PerPad<f32>,
+    pub goods_names_loaded: usize,
+    pub weapon_names_loaded: usize,
+    pub hardswap_ready: bool,
+    pub hardswap_status: String,
+}
+
+/// What a game tick puts in its [`HudSnapshot`] only while a player is loaded. Fields without a
+/// comment are the snapshot's (or its `diag`'s) of the same name.
+#[derive(Debug, Default)]
+pub struct PlayerHud {
+    pub current_fp: u32,
+    pub max_fp: u32,
+    pub unlocked_magic_slots: u32,
+    pub active_raw_slot: i32,
+    pub active_quick_raw_slot: i32,
+    pub attuned_spells: Vec<AttunedSpellInfo>,
+    pub equipped_consumables: Vec<EquippedConsumableInfo>,
+    pub recent_weapons: Vec<HardswapWeaponInfo>,
+    /// The state machine's pad states after the tick's step.
+    pub pad_states: PerPad<PadRuntimeState>,
+    /// `CastStateMachine::charge_locked_pad`.
+    pub charge_locked_pad: Option<PadSide>,
+    pub last_touch: PerPad<Option<Instant>>,
+    pub slot2_reserved: bool,
+    pub active: Option<(PadSide, PadActionTarget)>,
+    pub hardswap_lockout: Option<&'static str>,
+    pub active_cast_charge_locked: bool,
+    /// `CastStateMachine::active_charge_progress`; shown only while `active_cast_charge_locked`.
+    pub charge_progress: f32,
+    pub allow_polling: bool,
+    pub stance: WeaponStance,
+    pub right_weapon_id: i32,
+    pub left_weapon_id: i32,
+    pub right_catalyst: CatalystCapabilities,
+    pub left_catalyst: CatalystCapabilities,
+    pub vidx: InputIndices,
+    pub sprint_state: SprintState,
+    pub last_cast_summary: String,
+}
+
 impl HudSnapshot {
+    /// Assembles the snapshot of one game tick. With no player loaded (`player` is `None`) the
+    /// loadout lists are empty, the player values are at their defaults and each pad shows only
+    /// its raw sample and peak pressure.
+    pub fn assemble(tick: TickHud, player: Option<PlayerHud>) -> Self {
+        let in_game = player.is_some();
+        let p = player.unwrap_or_default();
+        let pads = PerPad::from_fn(|side| {
+            let mut state = p.pad_states[side];
+            if !in_game {
+                state.sample = tick.input.pads[side];
+            }
+            PadHud {
+                state,
+                charge_locked: p.charge_locked_pad == Some(side),
+                peak_pressure: tick.peak_pressure[side],
+                last_touch: p.last_touch[side],
+            }
+        });
+        Self {
+            in_game,
+            hid_attached: tick.hid.open_devices > 0,
+            controller_connected: tick.input.connected,
+            current_fp: p.current_fp,
+            max_fp: p.max_fp,
+            unlocked_magic_slots: p.unlocked_magic_slots,
+            active_raw_slot: p.active_raw_slot,
+            attuned_spells: p.attuned_spells,
+            active_quick_raw_slot: p.active_quick_raw_slot,
+            equipped_consumables: p.equipped_consumables,
+            recent_weapons: p.recent_weapons,
+            pads,
+            wheels: tick.wheels,
+            wheel_config: tick.wheel_config,
+            slot2_reserved: p.slot2_reserved,
+            active: p.active,
+            hardswap_lockout: p.hardswap_lockout,
+            active_cast_charge_locked: p.active_cast_charge_locked,
+            active_cast_charge_progress: if p.active_cast_charge_locked {
+                p.charge_progress
+            } else {
+                0.0
+            },
+            diag: DiagnosticsInfo {
+                allow_polling: p.allow_polling,
+                stance: p.stance,
+                right_weapon_id: p.right_weapon_id,
+                left_weapon_id: p.left_weapon_id,
+                right_catalyst: p.right_catalyst,
+                left_catalyst: p.left_catalyst,
+                vidx: p.vidx,
+                back_paddles: tick.input.back_paddles,
+                raw_buttons: tick.input.raw_buttons,
+                sprint_state: p.sprint_state,
+                goods_names_loaded: tick.goods_names_loaded,
+                weapon_names_loaded: tick.weapon_names_loaded,
+                hardswap_ready: tick.hardswap_ready,
+                hardswap_status: tick.hardswap_status,
+                last_cast_summary: p.last_cast_summary,
+                hid: tick.hid,
+            },
+        }
+    }
+
     /// The compacted slot index `side`'s wheel of `category` is acting on (casting, using or
     /// swapping), if any.
     pub fn acting_slot(&self, side: PadSide, category: PadCategory) -> Option<usize> {
@@ -1020,6 +1131,102 @@ mod tests {
         hud.active = Some((PadSide::Left, weapon));
         assert_eq!(hud.acting_slot(PadSide::Left, PadCategory::Hardswaps), Some(2));
         assert_eq!(hud.acting_slot(PadSide::Left, PadCategory::Spells), None);
+    }
+
+    /// A tick with a connected controller whose right pad is touched over a wheel zone.
+    fn hud_tick() -> TickHud {
+        let cfg = StateConfig::default();
+        let touching = PadSample { touched: true, y: -0.8, pressure: 0.3, ..PadSample::default() };
+        TickHud {
+            input: TouchpadState {
+                connected: true,
+                pads: PerPad { left: PadSample::default(), right: touching },
+                back_paddles: BackPaddles { r4: true, ..BackPaddles::default() },
+                raw_buttons: 0x40,
+            },
+            hid: HidDiag { backend: "Wine-hidraw".into(), open_devices: 2, ..HidDiag::default() },
+            wheels: plan_wheels(&cfg, WheelCounts { spells: 4, ..WheelCounts::default() }, false),
+            wheel_config: cfg,
+            peak_pressure: PerPad { left: 0.0, right: 0.7 },
+            goods_names_loaded: 11,
+            weapon_names_loaded: 22,
+            hardswap_ready: true,
+            hardswap_status: "Ready".to_string(),
+        }
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn snapshot_without_a_player_keeps_the_tick_data_and_only_the_raw_pad_samples() {
+        let tick = hud_tick();
+        let (input, wheels) = (tick.input, tick.wheels.clone());
+        let snap = HudSnapshot::assemble(tick, None);
+
+        assert!(!snap.in_game);
+        assert!(snap.hid_attached && snap.controller_connected);
+        assert!(snap.attuned_spells.is_empty());
+        assert!(snap.equipped_consumables.is_empty() && snap.recent_weapons.is_empty());
+        assert_eq!(snap.active, None);
+        assert_eq!(snap.wheels, wheels);
+        let right = &snap.pads.right;
+        assert_eq!(right.state.sample, input.pads.right);
+        assert_eq!((right.state.hovered_zone, right.last_touch), (None, None));
+        assert_eq!((right.peak_pressure, right.charge_locked), (0.7, false));
+        assert_eq!(snap.diag.back_paddles, input.back_paddles);
+        assert_eq!(snap.diag.raw_buttons, 0x40);
+        assert_eq!(&*snap.diag.hid.backend, "Wine-hidraw");
+        assert_eq!((snap.diag.goods_names_loaded, snap.diag.weapon_names_loaded), (11, 22));
+        assert!(snap.diag.hardswap_ready);
+        assert_eq!(snap.diag.hardswap_status, "Ready");
+        assert_eq!(snap.diag.last_cast_summary, "");
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn snapshot_with_a_player_shows_the_state_machine_pads_and_gates_charge_progress() {
+        let tick = hud_tick();
+        let mut sm = CastStateMachine::new();
+        let frame = StepInput {
+            touchpad: &tick.input,
+            cfg: &tick.wheel_config,
+            wheels: &tick.wheels,
+            actions_enabled: true,
+            dt_ms: 1000.0 / 60.0,
+        };
+        let _ = sm.step(frame, |_| false);
+        let touched_at = Instant::now();
+        let player = |active_cast_charge_locked| PlayerHud {
+            current_fp: 80,
+            max_fp: 120,
+            pad_states: sm.pads,
+            charge_locked_pad: Some(PadSide::Right),
+            last_touch: PerPad { left: None, right: Some(touched_at) },
+            active: Some((PadSide::Right, PadActionTarget::Spell(0))),
+            active_cast_charge_locked,
+            charge_progress: 0.4,
+            allow_polling: true,
+            last_cast_summary: "Glintstone Pebble (slot 1, R1)".to_string(),
+            ..PlayerHud::default()
+        };
+
+        let snap = HudSnapshot::assemble(hud_tick(), Some(player(true)));
+        assert!(snap.in_game);
+        assert_eq!((snap.current_fp, snap.max_fp), (80, 120));
+        assert!(snap.pads.right.state.hovered_zone.is_some());
+        assert_eq!(snap.pads.right.last_touch, Some(touched_at));
+        assert!(snap.pads.right.charge_locked && !snap.pads.left.charge_locked);
+        assert_eq!(snap.acting_slot(PadSide::Right, PadCategory::Spells), Some(0));
+        assert_eq!(snap.active_cast_charge_progress, 0.4);
+        assert!(snap.diag.allow_polling);
+        assert_eq!(snap.diag.last_cast_summary, "Glintstone Pebble (slot 1, R1)");
+
+        // Progress of a charge that is not the active cast's is not shown.
+        let snap = HudSnapshot::assemble(hud_tick(), Some(player(false)));
+        assert_eq!(snap.active_cast_charge_progress, 0.0);
+
+        // No reader thread open: attached is derived from the HID status.
+        let no_reader = TickHud { hid: HidDiag::default(), ..hud_tick() };
+        assert!(!HudSnapshot::assemble(no_reader, Some(player(false))).hid_attached);
     }
 
     // Bugs caught: 0, False positives: 0

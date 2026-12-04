@@ -16,12 +16,12 @@ use eldenring::cs::{
 };
 use eldenring::fd4::{FD4PadManager, FD4TaskData, InputType};
 use er_sc_core::{
-    CastButton, CastStateMachine, CatalystCapabilities, FrameHapticInput,
-    HeavySlot2Controller, HeavySlot2Input, PadActionTarget, PadCategory,
-    PadSide, PerPad, Slot1LockController, Slot1LockInput, SprintDodgeAction, SprintDodgeController,
-    SprintDodgeInput, SprintState, StepInput, TouchpadState, WeaponInventoryCandidate, WeaponStance,
-    WheelCounts, active_cast_buttons, plan_wheels, resolve_cast_button,
-    resolve_heavy_slot2_cast_button, select_frame_haptic, select_recent_weapons,
+    CastButton, CastStateMachine, CatalystCapabilities, FrameHapticInput, HeavySlot2Controller,
+    HeavySlot2Input, PadActionTarget, PadCategory, PadSide, PadWheel, PerPad, Slot1LockController,
+    Slot1LockInput, SprintDodgeAction, SprintDodgeController, SprintDodgeInput, StateConfig,
+    StepInput, TouchpadState, WeaponInventoryCandidate, WeaponStance, WheelCounts,
+    active_cast_buttons, plan_wheels, resolve_cast_button, resolve_heavy_slot2_cast_button,
+    select_frame_haptic, select_recent_weapons,
 };
 use fromsoftware_shared::{FromStatic, SharedTaskImpExt};
 use tracing::{debug, info, warn};
@@ -34,8 +34,8 @@ use crate::hardswap::runtime::{
 use crate::items::{EquippedConsumableInfo, classify_goods_state, has_enough_fp, lookup_item_name};
 use crate::spells::{AttunedSpellInfo, SpellSchool, lookup_spell_name};
 use crate::state::{
-    DiagnosticsInfo, HidDiag, InputIndices, MOUSE_BUTTON_CODE_BASE, ManualPulse, ManualTest,
-    PadHud, SharedState, mouse_button_index, reject_action,
+    HidDiag, HudSnapshot, InputIndices, MOUSE_BUTTON_CODE_BASE, ManualPulse, ManualTest,
+    PlayerHud, SharedState, TickHud, mouse_button_index, reject_action,
 };
 use crate::weapons::{
     HardswapWeaponInfo, UNARMED_WEAPON_PARAM_ID, lookup_weapon_name, unupgraded_id, weapon_row,
@@ -94,6 +94,37 @@ impl GameTickState {
             hardswap_status,
             saved_show_cursor: None,
             saved_disable_mouse_cursor: None,
+        }
+    }
+}
+
+impl GameTickState {
+    /// Publishes this frame's HUD snapshot; `player` is `None` with no player loaded.
+    fn publish_hud(
+        &self,
+        shared: &SharedState,
+        input: TouchpadState,
+        hid: HidDiag,
+        wheels: PerPad<Option<PadWheel>>,
+        wheel_config: StateConfig,
+        player: Option<PlayerHud>,
+    ) {
+        let tick = TickHud {
+            input,
+            hid,
+            wheels,
+            wheel_config,
+            peak_pressure: self.peak_pressure,
+            goods_names_loaded: shared.goods_names().len(),
+            weapon_names_loaded: shared.weapon_names().len(),
+            hardswap_ready: self.equip_gear_fn.is_some(),
+            hardswap_status: self.hardswap_status.clone(),
+        };
+        // Built outside the lock and swapped in, so the previous snapshot is also dropped
+        // outside it.
+        let mut snapshot = HudSnapshot::assemble(tick, player);
+        if let Ok(mut hud) = shared.hud.lock() {
+            std::mem::swap(&mut *hud, &mut snapshot);
         }
     }
 }
@@ -161,7 +192,6 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
             },
         ),
     };
-    let hid_attached = hid.open_devices > 0;
 
     let dt_ms = local
         .last_frame_at
@@ -216,25 +246,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         if let Ok(mut manual) = shared.manual_test.lock() {
             *manual = None;
         }
-        if let Ok(mut hud) = shared.hud.lock() {
-            *hud = Default::default();
-            hud.wheels = wheels;
-            hud.wheel_config = cfg.state;
-            hud.hid_attached = hid_attached;
-            hud.controller_connected = input.connected;
-            for side in PadSide::BOTH {
-                hud.pads[side].state.sample = input.pads[side];
-                hud.pads[side].peak_pressure = local.peak_pressure[side];
-            }
-            hud.diag.hid = hid;
-            hud.diag.goods_names_loaded = shared.goods_names().len();
-            hud.diag.weapon_names_loaded = shared.weapon_names().len();
-            hud.diag.hardswap_ready = local.equip_gear_fn.is_some();
-            hud.diag.hardswap_status = local.hardswap_status.clone();
-            hud.diag.back_paddles = input.back_paddles;
-            hud.diag.raw_buttons = input.raw_buttons;
-            hud.diag.sprint_state = SprintState::Idle;
-        }
+        local.publish_hud(shared, input, hid, wheels, cfg.state, None);
         return;
     };
     let player_data = &mut *game_data_man.main_player_game_data;
@@ -364,7 +376,6 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
                 });
             let fp_cost = param.map(|p| p.mp()).unwrap_or(0);
             let chargeable = param.is_some_and(|p| p.mp_charge() > 0);
-            let slot_length = param.map(|p| p.slot_length().max(1)).unwrap_or(1);
             let school = param
                 .map(|p| SpellSchool::from_ez_state_behavior_type(p.ez_state_behavior_type()))
                 .unwrap_or(SpellSchool::Other);
@@ -373,13 +384,11 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
             AttunedSpellInfo {
                 compact_index,
                 raw_slot_index,
-                param_id,
                 icon_id,
                 name,
                 school,
                 fp_cost,
                 chargeable,
-                slot_length,
                 has_enough_fp: has_enough_fp(fp_cost, current_fp),
             }
         })
@@ -848,59 +857,34 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
     let hardswap_lockout = hardswaps_assigned
         .then(|| hardswap_lockout_reason(player_ins))
         .flatten();
-    let active_charge_progress = if active_cast_charge_locked {
-        local.sm.active_charge_progress()
-    } else {
-        0.0
+    let player = PlayerHud {
+        current_fp,
+        max_fp,
+        unlocked_magic_slots: unlocked_slots,
+        active_raw_slot,
+        active_quick_raw_slot,
+        attuned_spells,
+        equipped_consumables,
+        recent_weapons,
+        pad_states: local.sm.pads,
+        charge_locked_pad: local.sm.charge_locked_pad(),
+        last_touch: local.last_touch,
+        slot2_reserved,
+        active: active_for_hud,
+        hardswap_lockout,
+        active_cast_charge_locked,
+        charge_progress: local.sm.active_charge_progress(),
+        allow_polling: pad.allow_polling,
+        stance,
+        right_weapon_id,
+        left_weapon_id,
+        right_catalyst,
+        left_catalyst,
+        vidx: pad.vidx,
+        sprint_state: sprint_action.sprint_state,
+        last_cast_summary: local.last_cast_summary.clone(),
     };
-
-    if let Ok(mut hud) = shared.hud.lock() {
-        hud.in_game = true;
-        hud.hid_attached = hid_attached;
-        hud.controller_connected = input.connected;
-        hud.current_fp = current_fp;
-        hud.max_fp = max_fp;
-        hud.unlocked_magic_slots = unlocked_slots;
-        hud.active_raw_slot = active_raw_slot;
-        hud.attuned_spells = attuned_spells;
-        hud.active_quick_raw_slot = active_quick_raw_slot;
-        hud.equipped_consumables = equipped_consumables;
-        hud.recent_weapons = recent_weapons;
-
-        hud.pads = PerPad::from_fn(|side| PadHud {
-            state: local.sm.pads[side],
-            charge_locked: local.sm.charge_locked_pad() == Some(side),
-            peak_pressure: local.peak_pressure[side],
-            last_touch: local.last_touch[side],
-        });
-        hud.wheels = wheels;
-        hud.wheel_config = cfg.state;
-        hud.slot2_reserved = slot2_reserved;
-        hud.active = active_for_hud;
-        hud.hardswap_lockout = hardswap_lockout;
-        hud.active_cast_charge_locked = active_cast_charge_locked;
-        hud.active_cast_charge_progress = active_charge_progress;
-
-        hud.diag = DiagnosticsInfo {
-            in_game: true,
-            allow_polling: pad.allow_polling,
-            stance,
-            right_weapon_id,
-            left_weapon_id,
-            right_catalyst,
-            left_catalyst,
-            vidx: pad.vidx,
-            back_paddles: input.back_paddles,
-            raw_buttons: input.raw_buttons,
-            sprint_state: sprint_action.sprint_state,
-            goods_names_loaded: goods_names.len(),
-            weapon_names_loaded: weapon_names.len(),
-            hardswap_ready: local.equip_gear_fn.is_some(),
-            hardswap_status: local.hardswap_status.clone(),
-            last_cast_summary: local.last_cast_summary.clone(),
-            hid,
-        };
-    }
+    local.publish_hud(shared, input, hid, wheels, cfg.state, Some(player));
 }
 
 fn extract_equipped_consumables(
@@ -1053,8 +1037,6 @@ fn extract_recent_weapons(
                 compact_index,
                 inventory_slot: cand.inventory_slot,
                 gaitem_handle: cand.gaitem_handle,
-                item_id: cand.item_id,
-                param_id,
                 sort_id: cand.sort_id,
                 icon_id,
                 name,
