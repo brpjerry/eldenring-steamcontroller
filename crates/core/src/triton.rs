@@ -321,6 +321,12 @@ fn parse_triton_pads(buttons: u32, data: &[u8], pad_offset: usize) -> ParsedRepo
     })
 }
 
+// `ValveInReport_t` trackpad bits in `buttons_lo`, shared by Steam Controller v1 and Steam Deck.
+const LEGACY_LEFT_PAD_CLICK: u32 = 1 << 17;
+const LEGACY_RIGHT_PAD_CLICK: u32 = 1 << 18;
+const LEGACY_LEFT_PAD_TOUCH: u32 = 1 << 19;
+const LEGACY_RIGHT_PAD_TOUCH: u32 = 1 << 20;
+
 /// Best-effort parser for original Steam Controller (`ID_CONTROLLER_STATE = 1`)
 /// and Steam Deck (`ID_CONTROLLER_DECK_STATE = 9`) using `ValveInReport_t`.
 fn parse_legacy_valve_report(data: &[u8]) -> ParsedReport {
@@ -328,82 +334,63 @@ fn parse_legacy_valve_report(data: &[u8]) -> ParsedReport {
     if data.len() < 4 || data[0] != 0x01 || data[1] != 0x00 {
         return ParsedReport::Ignored;
     }
-    match data[2] {
+    let is_deck = match data[2] {
         // ID_CONTROLLER_STATE (1)
-        1 if data.len() >= 24 => {
-            let buttons_lo = read_u32_le(data, 8);
-            let left_touched = (buttons_lo & (1 << 19)) != 0;
-            let right_touched = (buttons_lo & (1 << 20)) != 0;
-            let left_clicked = (buttons_lo & (1 << 17)) != 0;
-            let right_clicked = (buttons_lo & (1 << 18)) != 0;
-
-            let left_x = read_i16_le(data, 16);
-            let left_y = read_i16_le(data, 18);
-            let right_x = read_i16_le(data, 20);
-            let right_y = read_i16_le(data, 22);
-
-            ParsedReport::State(TouchpadState {
-                connected: true,
-                left: PadSample::from_triton_raw(left_touched, left_clicked, left_x, left_y, 0),
-                right: PadSample::from_triton_raw(right_touched, right_clicked, right_x, right_y, 0),
-                back_paddles: BackPaddles {
-                    l4: false,
-                    l5: (buttons_lo & SC1_BUTTON_LEFT_GRIP) != 0,
-                    r4: false,
-                    r5: (buttons_lo & SC1_BUTTON_RIGHT_GRIP) != 0,
-                },
-                raw_buttons: buttons_lo,
-            })
-        }
+        1 if data.len() >= 24 => false,
         // ID_CONTROLLER_DECK_STATE (9)
-        9 if data.len() >= 60 => {
-            let buttons_lo = read_u32_le(data, 8);
-            let buttons_hi = read_u32_le(data, 12);
-            let left_clicked = (buttons_lo & (1 << 17)) != 0;
-            let right_clicked = (buttons_lo & (1 << 18)) != 0;
-            let left_touched = (buttons_lo & (1 << 19)) != 0;
-            let right_touched = (buttons_lo & (1 << 20)) != 0;
-
-            let left_x = read_i16_le(data, 16);
-            let left_y = read_i16_le(data, 18);
-            let right_x = read_i16_le(data, 20);
-            let right_y = read_i16_le(data, 22);
-            let left_pressure = read_u16_le(data, 56);
-            let right_pressure = read_u16_le(data, 58);
-
-            ParsedReport::State(TouchpadState {
-                connected: true,
-                left: PadSample::from_triton_raw(
-                    left_touched,
-                    left_clicked,
-                    left_x,
-                    left_y,
-                    left_pressure,
-                ),
-                right: PadSample::from_triton_raw(
-                    right_touched,
-                    right_clicked,
-                    right_x,
-                    right_y,
-                    right_pressure,
-                ),
-                back_paddles: BackPaddles {
-                    l4: (buttons_hi & STEAMDECK_HBUTTON_L4) != 0,
-                    l5: (buttons_lo & STEAMDECK_LBUTTON_L5) != 0,
-                    r4: (buttons_hi & STEAMDECK_HBUTTON_R4) != 0,
-                    r5: (buttons_lo & STEAMDECK_LBUTTON_R5) != 0,
-                },
-                raw_buttons: buttons_lo,
-            })
-        }
+        9 if data.len() >= 60 => true,
         // ID_CONTROLLER_WIRELESS (3)
-        3 if data.len() >= 5 => match data[4] {
-            1 => ParsedReport::Wireless { connected: false },
-            2 => ParsedReport::Wireless { connected: true },
-            _ => ParsedReport::Ignored,
-        },
-        _ => ParsedReport::Ignored,
-    }
+        3 if data.len() >= 5 => {
+            return match data[4] {
+                1 => ParsedReport::Wireless { connected: false },
+                2 => ParsedReport::Wireless { connected: true },
+                _ => ParsedReport::Ignored,
+            };
+        }
+        _ => return ParsedReport::Ignored,
+    };
+
+    // Both layouts: buttons_lo at 8, left pad x/y at 16..20, right pad x/y at 20..24.
+    let buttons_lo = read_u32_le(data, 8);
+    let pad = |touch: u32, click: u32, offset: usize, pressure: u16| {
+        PadSample::from_triton_raw(
+            (buttons_lo & touch) != 0,
+            (buttons_lo & click) != 0,
+            read_i16_le(data, offset),
+            read_i16_le(data, offset + 2),
+            pressure,
+        )
+    };
+    let ([left_pressure, right_pressure], back_paddles) = if is_deck {
+        let buttons_hi = read_u32_le(data, 12);
+        (
+            [read_u16_le(data, 56), read_u16_le(data, 58)],
+            BackPaddles {
+                l4: (buttons_hi & STEAMDECK_HBUTTON_L4) != 0,
+                l5: (buttons_lo & STEAMDECK_LBUTTON_L5) != 0,
+                r4: (buttons_hi & STEAMDECK_HBUTTON_R4) != 0,
+                r5: (buttons_lo & STEAMDECK_LBUTTON_R5) != 0,
+            },
+        )
+    } else {
+        // Steam Controller v1 has no pad pressure; its rear grips act as L5/R5.
+        (
+            [0, 0],
+            BackPaddles {
+                l4: false,
+                l5: (buttons_lo & SC1_BUTTON_LEFT_GRIP) != 0,
+                r4: false,
+                r5: (buttons_lo & SC1_BUTTON_RIGHT_GRIP) != 0,
+            },
+        )
+    };
+    ParsedReport::State(TouchpadState {
+        connected: true,
+        left: pad(LEGACY_LEFT_PAD_TOUCH, LEGACY_LEFT_PAD_CLICK, 16, left_pressure),
+        right: pad(LEGACY_RIGHT_PAD_TOUCH, LEGACY_RIGHT_PAD_CLICK, 20, right_pressure),
+        back_paddles,
+        raw_buttons: buttons_lo,
+    })
 }
 
 /// Parses Linux `/sys/class/hidraw/hidrawN/device/uevent` text to identify Valve controllers.
@@ -434,11 +421,7 @@ pub fn parse_hidraw_uevent(uevent: &str) -> Option<ValveUeventInfo> {
 }
 
 fn parse_hex_u16(s: &str) -> Option<u16> {
-    let trimmed = s.trim_start_matches('0');
-    if trimmed.is_empty() {
-        return Some(0);
-    }
-    u16::from_str_radix(trimmed, 16).ok()
+    u16::from_str_radix(s, 16).ok()
 }
 
 fn parse_input_interface(phys: &str) -> Option<u32> {
@@ -585,6 +568,52 @@ mod tests {
             }
             other => panic!("expected SC1 State, got {other:?}"),
         }
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn parses_legacy_sc1_and_deck_trackpads() {
+        // Shared `ValveInReport_t` layout: left pad touched + clicked, right pad touched only.
+        let legacy = |report_type: u8| {
+            let mut pkt = [0u8; 64];
+            pkt[0] = 0x01;
+            pkt[2] = report_type;
+            pkt[8..12].copy_from_slice(&((1u32 << 17) | (1 << 19) | (1 << 20)).to_le_bytes());
+            pkt[16..18].copy_from_slice(&(16384i16).to_le_bytes());
+            pkt[18..20].copy_from_slice(&(-16384i16).to_le_bytes());
+            pkt[20..22].copy_from_slice(&(-32768i16).to_le_bytes());
+            pkt[22..24].copy_from_slice(&(32767i16).to_le_bytes());
+            pkt[56..58].copy_from_slice(&(16384u16).to_le_bytes());
+            pkt[58..60].copy_from_slice(&(32768u16).to_le_bytes());
+            pkt
+        };
+        for (pid, report_type, pressures) in
+            [(PID_SC1_DONGLE, 1, [0.0, 0.0]), (PID_STEAM_DECK, 9, [0.5, 1.0])]
+        {
+            match parse_report(pid, &legacy(report_type)) {
+                ParsedReport::State(TouchpadState { left, right, .. }) => {
+                    assert!(left.touched && left.clicked, "type {report_type}");
+                    assert!(right.touched && !right.clicked, "type {report_type}");
+                    assert!((left.x - 0.5).abs() < 1e-3 && (left.y - 0.5).abs() < 1e-3);
+                    assert!((right.x + 1.0).abs() < 1e-3 && right.y < -0.99);
+                    assert!((left.pressure - pressures[0]).abs() < 1e-3, "type {report_type}");
+                    assert!((right.pressure - pressures[1]).abs() < 1e-3, "type {report_type}");
+                }
+                other => panic!("expected State for type {report_type}, got {other:?}"),
+            }
+        }
+
+        // Truncated state reports and legacy wireless notifications.
+        assert_eq!(parse_report(PID_STEAM_DECK, &legacy(9)[..59]), ParsedReport::Ignored);
+        assert_eq!(parse_report(PID_SC1_DONGLE, &legacy(1)[..23]), ParsedReport::Ignored);
+        assert_eq!(
+            parse_report(PID_SC1_DONGLE, &[0x01, 0x00, 3, 1, 2]),
+            ParsedReport::Wireless { connected: true }
+        );
+        assert_eq!(
+            parse_report(PID_SC1_DONGLE, &[0x01, 0x00, 3, 1, 1]),
+            ParsedReport::Wireless { connected: false }
+        );
     }
 
     // Bugs caught: 0, False positives: 0
