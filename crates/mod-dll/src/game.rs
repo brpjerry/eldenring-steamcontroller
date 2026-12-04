@@ -16,7 +16,7 @@ use eldenring::cs::{
 };
 use eldenring::fd4::{FD4PadManager, FD4TaskData, InputType};
 use er_sc_core::{
-    CastAction, CastButton, CastStateMachine, CatalystCapabilities, FrameHapticInput,
+    CastButton, CastStateMachine, CatalystCapabilities, FrameHapticInput,
     HeavySlot2Controller, HeavySlot2Input, PadActionTarget, PadCategory,
     PadSide, PerPad, Slot1LockController, Slot1LockInput, SprintDodgeAction, SprintDodgeController,
     SprintDodgeInput, SprintState, StepInput, TouchpadState, WeaponInventoryCandidate, WeaponStance,
@@ -581,7 +581,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         actions_enabled: allow_polling && !settings_open,
         dt_ms,
     };
-    let cast_action = local.sm.step(frame, |idx| {
+    let sm_intent = local.sm.step(frame, |idx| {
         attuned_spells
             .get(idx)
             .is_some_and(|s| s.chargeable && s.has_enough_fp)
@@ -596,13 +596,8 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         from_state_machine: bool,
     }
 
-    let sm_intent = match cast_action {
-        CastAction::Inject(intent) => Some(intent),
-        CastAction::None => None,
-    };
-
-    let effective_action = match cast_action {
-        CastAction::Inject(intent) => Some(EffectiveAction {
+    let effective_action = match sm_intent {
+        Some(intent) => Some(EffectiveAction {
             source_pad: intent.source_pad,
             target: intent.target,
             is_new_press: intent.is_new_press,
@@ -610,7 +605,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
             charge_lock_engaged: intent.charge_lock_engaged,
             from_state_machine: true,
         }),
-        CastAction::None => {
+        None => {
             if local.manual_pulse_remaining > 0 && allow_polling {
                 local.manual_pulse_remaining -= 1;
                 let is_first = local.manual_pulse_first;
