@@ -2234,6 +2234,85 @@ mod tests {
         assert_eq!(rig.sm.hover_select_spell(), Some(2));
     }
 
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn hover_candidate_is_the_touched_preferred_pad_else_the_other_pad() {
+        // The hover candidate of a category reduces to one rule: the category's preferred pad
+        // while it is touched (even in its deadzone), else the other pad. That holds because a
+        // preferred pad without slots means the other pad has none of that category either, for
+        // any sanitized cap (>= 1), and because a lifted pad hovers nothing.
+        let touches = [PadSample::default(), touch(CENTER), touch(NORTH), touch(SOUTH)];
+        // How often the preferred pad, then the other pad, supplied the hovered slot.
+        let (mut from_preferred, mut from_other) = (0, 0);
+        for left_pad_assignment in PadAssignment::ALL {
+            for right_pad_assignment in PadAssignment::ALL {
+                for (cap, lock_slot1, heavy_slot2) in
+                    [(1, false, false), (4, false, false), (4, true, false), (1, true, true)]
+                {
+                    let cfg = StateConfig {
+                        left_pad_assignment,
+                        right_pad_assignment,
+                        primary_pad_max_spells: cap,
+                        primary_pad_max_consumables: cap,
+                        primary_pad_max_hardswaps: cap,
+                        lock_slot1_default_spell: lock_slot1,
+                        lock_slot1_default_consumable: lock_slot1,
+                        catalyst_heavy_casts_slot2: heavy_slot2,
+                        ..test_base_cfg()
+                    };
+                    for (spells, consumables) in
+                        [(0, 0), (1, 6), (2, 1), (3, 2), (6, 0), (0, 3), (12, 10)]
+                    {
+                        // One rig across every touch combination, so each combination also
+                        // starts from the hover the previous one left behind.
+                        let mut rig = Rig::new(cfg, spells).consumables(consumables).weapons(6);
+                        for left_touch in touches {
+                            for right_touch in touches {
+                                let _ = rig.frame(pads(left_touch, right_touch));
+                                for category in [PadCategory::Spells, PadCategory::Consumables] {
+                                    let hovered = |side: PadSide| {
+                                        rig.sm.pads[side]
+                                            .hovered_target
+                                            .filter(|target| target.category() == category)
+                                            .map(PadActionTarget::index)
+                                    };
+                                    let preferred =
+                                        preferred_pad_for_category(cfg.assignments(), category);
+                                    let expected = preferred.and_then(|pad| {
+                                        if rig.sm.pads[pad].sample.touched {
+                                            from_preferred += usize::from(hovered(pad).is_some());
+                                            hovered(pad)
+                                        } else {
+                                            from_other +=
+                                                usize::from(hovered(pad.other()).is_some());
+                                            hovered(pad.other())
+                                        }
+                                    });
+                                    assert_eq!(
+                                        rig.sm.category_hover_candidate(
+                                            &cfg,
+                                            category,
+                                            spells,
+                                            consumables
+                                        ),
+                                        expected,
+                                        "{category:?} left={left_pad_assignment:?} \
+                                         right={right_pad_assignment:?} cap={cap} \
+                                         lock_slot1={lock_slot1} heavy_slot2={heavy_slot2} \
+                                         spells={spells} consumables={consumables} \
+                                         left_touch={left_touch:?} right_touch={right_touch:?}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Both branches of the rule were exercised with a real hover.
+        assert!(from_preferred > 0 && from_other > 0, "{from_preferred} {from_other}");
+    }
+
     // Bugs caught: 1, False positives: 0
     #[test]
     fn hover_only_external_cancel_does_not_reselect_stationary_hover() {
