@@ -1,0 +1,61 @@
+right_pad_assignment = "Hardswaps"
+left_pad_assignment = "Consumables"
+cast_hand = "Left"
+primary_pad_max_spells = 7
+primary_pad_max_consumables = 3
+hardswap_hand = "MatchPad"
+hardswap_max_weapons = 9
+primary_pad_max_hardswaps = 6
+trigger_mode = "HoverOnly"
+lock_slot1_default_spell = false
+lock_slot1_default_consumable = false
+catalyst_heavy_casts_slot2 = false
+rotate_spell_zones_half_step = true
+rotate_consumable_zones_half_step = true
+rotate_hardswap_zones_half_step = true
+center_deadzone = 0.33000001311302185
+hysteresis_deg = 4.5
+pressure_click_threshold = 0.3499999940395355
+hard_press_charge_enabled = false
+charge_pressure_threshold = 1.149999976158142
+full_charge_hold_ms = 2100
+min_cast_pulse_frames = 6
+haptics_enabled = false
+haptic_hover_ticks = false
+haptic_strength = 0.44999998807907104
+split_sprint_dodge = true
+sprint_back_paddle = "L4"
+toggle_sprint = true
+settings_toggle_vk = 34
+
+[overlay]
+enabled = false
+always_show = true
+fade_out_ms = 400
+wheel_radius_px = 96.5
+pad_corner_ratio = 0.20999999344348907
+opacity = 0.800000011920929
+center_opacity = 0.44999998807907104
+spell_anchor_x = 0.11100000143051147
+spell_anchor_y = 0.7770000100135803
+consumable_anchor_x = 0.10499999672174454
+consumable_anchor_y = 0.9120000004768372
+right_weapon_anchor_x = 0.1550000011920929
+right_weapon_anchor_y = 0.8500000238418579
+left_weapon_anchor_x = 0.05999999865889549
+left_weapon_anchor_y = 0.8479999899864197
+right_anchor_x = 0.699999988079071
+right_anchor_y = 0.6000000238418579
+left_anchor_x = 0.30000001192092896
+left_anchor_y = 0.6499999761581421
+show_fp_cost = false
+show_slot_badges = false
+
+[custom_spell_names]
+4000 = "Custom Pebble"
+
+[custom_item_names]
+1014 = "Crimson Estus"
+
+[custom_weapon_names]
+3000000 = "Baemore"

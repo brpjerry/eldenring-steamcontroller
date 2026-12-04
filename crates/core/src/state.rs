@@ -1,10 +1,13 @@
 //! Touchpad samples and stateful touchpad-to-action (spell cast / Quick Item use) machine.
 
+use serde::{Deserialize, Serialize};
+
 use crate::layout::{
     DEFAULT_CENTER_DEADZONE, DEFAULT_HARDSWAP_MAX_WEAPONS, DEFAULT_PRIMARY_PAD_MAX_CONSUMABLES,
-    DEFAULT_PRIMARY_PAD_MAX_SPELLS, HardswapHand, PadAssignment, PadCategory, PadSide, TriggerMode,
-    pad_consumable_indices, pad_hardswap_indices, pad_spell_indices, preferred_pad_for_category,
-    resolve_zone,
+    DEFAULT_PRIMARY_PAD_MAX_SPELLS, HardswapHand, MAX_CENTER_DEADZONE, MAX_HARDSWAP_WEAPONS,
+    MAX_PRIMARY_PAD_CONSUMABLES, MAX_PRIMARY_PAD_SPELLS, PadAssignment, PadCategory, PadSide,
+    TriggerMode, pad_consumable_indices, pad_hardswap_indices, pad_spell_indices,
+    preferred_pad_for_category, resolve_zone,
 };
 use crate::triton::{BackPaddles, HapticEvent};
 
@@ -97,26 +100,35 @@ pub struct TouchpadState {
     pub right: PadSample,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// Pad roles and trigger/charge tuning read by the state machine.
+///
+/// The mod embeds this in its config file with `#[serde(flatten)]`, so every field name here is
+/// a top-level TOML key of a saved `er-steamcontroller.toml`: renaming one needs a migration.
+/// Bounded fields hold their documented range once [`StateConfig::sanitize`] has run; the layout
+/// functions and the state machine rely on that instead of clamping again.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct StateConfig {
-    /// Functional role assigned to the Left Steam Controller trackpad.
+    /// Functional role assigned to the Left Steam Controller trackpad (default: SpellOverflow).
     pub left_pad_assignment: PadAssignment,
-    /// Functional role assigned to the Right Steam Controller trackpad.
+    /// Functional role assigned to the Right Steam Controller trackpad (default: Spells).
     pub right_pad_assignment: PadAssignment,
     /// Maximum number of spells assigned to the primary Spells pad when a `SpellOverflow` pad
-    /// is also assigned (`1..=12`); uncapped when no `SpellOverflow` pad is assigned.
+    /// is also assigned (`1..=12`); uncapped when no `SpellOverflow` pad is assigned. Default: 4.
     pub primary_pad_max_spells: usize,
     /// Maximum number of consumables assigned to the primary Consumables pad when a
-    /// `ConsumableOverflow` pad is also assigned (`1..=10`); uncapped otherwise.
+    /// `ConsumableOverflow` pad is also assigned (`1..=10`); uncapped otherwise. Default: 4.
     pub primary_pad_max_consumables: usize,
     /// Target hand swapped by Hardswaps trackpads (`RightActive`, `LeftActive`, or `MatchPad`).
     pub hardswap_hand: HardswapHand,
-    /// Total top recent-acquisition weapons pulled into the Hardswaps pool (`1..=10`).
+    /// Total top recent-acquisition weapons pulled into the Hardswaps pool (`1..=10`). Default: 4.
     pub hardswap_max_weapons: usize,
     /// Maximum number of weapons assigned to the primary Hardswaps pad when a
     /// `HardswapOverflow` pad is also assigned (`1..=10`); uncapped up to `hardswap_max_weapons`
-    /// otherwise.
+    /// otherwise. Default: 4.
     pub primary_pad_max_hardswaps: usize,
+    /// How touchpad contact selects and/or activates slots (default: Click to cast/use, hold
+    /// click to charge spells; `HoverOnly` switches the active slot for normal buttons).
     pub trigger_mode: TriggerMode,
     /// When true, lock Elden Ring's default active spell to Slot 1 (`compact_index == 0`) for
     /// shoulder-button casts and exclude Slot 1 from the trackpad wheel.
@@ -134,7 +146,9 @@ pub struct StateConfig {
     pub rotate_consumable_zones_half_step: bool,
     /// When true, rotate hardswap weapon sectors clockwise by `(360 / N) / 2` degrees.
     pub rotate_hardswap_zones_half_step: bool,
+    /// Normalized center deadzone radius (`0.0..=0.75`, settings slider `0.0..=0.65`).
     pub center_deadzone: f32,
+    /// Angular hysteresis in degrees to prevent boundary flicker near diagonals.
     pub hysteresis_deg: f32,
     /// Optional Click-mode pressure threshold (0.0 = disabled, use hardware click bit only).
     /// Ignored in non-Click trigger modes, except by Hardswaps pads in `HoverOnly` (Click fallback).
@@ -145,18 +159,54 @@ pub struct StateConfig {
     /// Stage 2 normalized pressure threshold (`0.05..=2.0`), clamped strictly above
     /// `pressure_click_threshold` when soft-press is enabled in Click mode.
     pub charge_pressure_threshold: f32,
-    /// Duration (milliseconds) to hold the virtual cast button to complete a full charge.
+    /// Duration (milliseconds) to hold the virtual cast button to complete a full charge
+    /// (`MIN_FULL_CHARGE_HOLD_MS..=MAX_FULL_CHARGE_HOLD_MS`).
     pub full_charge_hold_ms: u32,
     /// Minimum number of game ticks to hold the injected cast input after triggering.
     pub min_cast_pulse_frames: u8,
 }
 
 impl StateConfig {
+    /// Clamps every bounded setting into its documented range. Run it on any config that came
+    /// from outside (a loaded file, a settings-panel edit) before the config is used.
+    ///
+    /// `charge_pressure_threshold` is left as stored: its lower bound follows `trigger_mode` and
+    /// `pressure_click_threshold`, so it is applied on read by
+    /// [`Self::effective_charge_pressure_threshold`].
+    pub fn sanitize(&mut self) {
+        self.primary_pad_max_spells = self.primary_pad_max_spells.clamp(1, MAX_PRIMARY_PAD_SPELLS);
+        self.primary_pad_max_consumables = self
+            .primary_pad_max_consumables
+            .clamp(1, MAX_PRIMARY_PAD_CONSUMABLES);
+        self.hardswap_max_weapons = self.hardswap_max_weapons.clamp(1, MAX_HARDSWAP_WEAPONS);
+        self.primary_pad_max_hardswaps =
+            self.primary_pad_max_hardswaps.clamp(1, MAX_HARDSWAP_WEAPONS);
+        // `clamp` passes NaN through; NaN already behaved as no deadzone, so store that.
+        self.center_deadzone = if self.center_deadzone.is_nan() {
+            0.0
+        } else {
+            self.center_deadzone.clamp(0.0, MAX_CENTER_DEADZONE)
+        };
+        self.full_charge_hold_ms = self
+            .full_charge_hold_ms
+            .clamp(MIN_FULL_CHARGE_HOLD_MS, MAX_FULL_CHARGE_HOLD_MS);
+    }
+
     pub fn pad_assignment(&self, side: PadSide) -> PadAssignment {
         match side {
             PadSide::Left => self.left_pad_assignment,
             PadSide::Right => self.right_pad_assignment,
         }
+    }
+
+    pub fn has_category(&self, category: PadCategory) -> bool {
+        self.left_pad_assignment.category() == Some(category)
+            || self.right_pad_assignment.category() == Some(category)
+    }
+
+    pub fn has_overflow_for(&self, category: PadCategory) -> bool {
+        let ovf = PadAssignment::overflow_for(category);
+        self.left_pad_assignment == ovf || self.right_pad_assignment == ovf
     }
 
     /// Pad that wins same-frame trigger and hover-tick ties: a lone primary Left pad, else Right.
@@ -194,13 +244,6 @@ impl StateConfig {
     pub fn effective_charge_pressure_threshold(&self) -> f32 {
         self.charge_pressure_threshold
             .clamp(self.min_charge_pressure_threshold(), MAX_PRESSURE)
-    }
-
-    /// Returns the effective Stage 2 full-charge hold duration clamped to
-    /// `[MIN_FULL_CHARGE_HOLD_MS, MAX_FULL_CHARGE_HOLD_MS]`.
-    pub fn effective_full_charge_hold_ms(&self) -> u32 {
-        self.full_charge_hold_ms
-            .clamp(MIN_FULL_CHARGE_HOLD_MS, MAX_FULL_CHARGE_HOLD_MS)
     }
 }
 
@@ -923,7 +966,7 @@ impl CastStateMachine {
         } else {
             0.0
         };
-        let charge_target_ms = cfg.effective_full_charge_hold_ms() as f32;
+        let charge_target_ms = cfg.full_charge_hold_ms as f32;
 
         if !input.connected {
             self.left = PadRuntimeState::default();
@@ -2459,6 +2502,70 @@ mod tests {
             };
             let _ = sm.step_all_categories(&north, &cfg, 4, 4, 6, true, 16.0, |_| true);
             assert_eq!(hover_edge(&sm), Some(0), "{right_pad:?}");
+        }
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn sanitize_clamps_each_bounded_setting_and_leaves_valid_configs_alone() {
+        let mut low = StateConfig {
+            primary_pad_max_spells: 0,
+            primary_pad_max_consumables: 0,
+            hardswap_max_weapons: 0,
+            primary_pad_max_hardswaps: 0,
+            center_deadzone: -0.5,
+            full_charge_hold_ms: 0,
+            ..StateConfig::default()
+        };
+        low.sanitize();
+        let low_bounds = StateConfig {
+            primary_pad_max_spells: 1,
+            primary_pad_max_consumables: 1,
+            hardswap_max_weapons: 1,
+            primary_pad_max_hardswaps: 1,
+            center_deadzone: 0.0,
+            full_charge_hold_ms: 300,
+            ..StateConfig::default()
+        };
+        assert_eq!(low, low_bounds);
+
+        let mut high = StateConfig {
+            primary_pad_max_spells: 99,
+            primary_pad_max_consumables: 99,
+            hardswap_max_weapons: 99,
+            primary_pad_max_hardswaps: 99,
+            center_deadzone: 0.9,
+            full_charge_hold_ms: 60_000,
+            ..StateConfig::default()
+        };
+        high.sanitize();
+        let mut nan_deadzone = StateConfig { center_deadzone: f32::NAN, ..StateConfig::default() };
+        nan_deadzone.sanitize();
+        assert_eq!(nan_deadzone, StateConfig { center_deadzone: 0.0, ..StateConfig::default() });
+        let high_bounds = StateConfig {
+            primary_pad_max_spells: 12,
+            primary_pad_max_consumables: 10,
+            hardswap_max_weapons: 10,
+            primary_pad_max_hardswaps: 10,
+            center_deadzone: 0.75,
+            full_charge_hold_ms: 3500,
+            ..StateConfig::default()
+        };
+        assert_eq!(high, high_bounds);
+
+        // Values on a bound, the defaults, and the unbounded settings are left as they are; the
+        // Stage 2 threshold keeps its stored value even below Stage 1 (bounded on read).
+        let inverted_stage2 = StateConfig {
+            pressure_click_threshold: 0.60,
+            charge_pressure_threshold: 0.40,
+            hysteresis_deg: 40.0,
+            min_cast_pulse_frames: 0,
+            ..StateConfig::default()
+        };
+        for valid in [low_bounds, high_bounds, StateConfig::default(), inverted_stage2] {
+            let mut sanitized = valid;
+            sanitized.sanitize();
+            assert_eq!(sanitized, valid);
         }
     }
 
