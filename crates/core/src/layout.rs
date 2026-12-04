@@ -2263,9 +2263,9 @@ mod tests {
             );
         }
 
-        // Default Bottom Quick Item slot (0.097, 0.900) with 2, 4, or 6 items keeps the entire
+        // Default Bottom Quick Item slot (0.097, 0.893) with 2, 4, or 6 items keeps the entire
         // South icon (and its flush bottom quantity pill) cleanly inside the 1080p viewport.
-        let item_anchor = [0.097 * disp_w, 0.900 * disp_h];
+        let item_anchor = [0.097 * disp_w, 0.893 * disp_h];
         for n in [2, 4, 6] {
             let zones = dynamic_zones(n, false);
             let layout = compute_icon_layout(

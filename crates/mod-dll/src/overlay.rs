@@ -1297,14 +1297,17 @@ impl SpellWheelOverlay {
                         snap.diag.left_catalyst.can_incantation as u8,
                         snap.diag.left_catalyst.is_weapon_catalyst as u8,
                     ));
+                    let fmt_vidx = |v: Option<i32>| {
+                        v.map_or_else(|| "-".to_string(), |idx| idx.to_string())
+                    };
                     ui.text(format!(
-                        "Virtual Input Idx: R1={:?} R2={:?} L1={:?} L2={:?} UseItem={:?} Dodge={:?}",
-                        snap.diag.attack_vidx,
-                        snap.diag.strong_attack_vidx,
-                        snap.diag.guard_vidx,
-                        snap.diag.skill_vidx,
-                        snap.diag.use_item_vidx,
-                        snap.diag.backstep_vidx,
+                        "Input Idx: R1={} R2={} L1={} L2={} Use={} Dodge={}",
+                        fmt_vidx(snap.diag.attack_vidx),
+                        fmt_vidx(snap.diag.strong_attack_vidx),
+                        fmt_vidx(snap.diag.guard_vidx),
+                        fmt_vidx(snap.diag.skill_vidx),
+                        fmt_vidx(snap.diag.use_item_vidx),
+                        fmt_vidx(snap.diag.backstep_vidx),
                     ));
                     ui.text(format!(
                         "Back Paddles: L4={} L5={} R4={} R5={} (raw 0x{:08x}) | Sprint: {}",
@@ -1315,13 +1318,13 @@ impl SpellWheelOverlay {
                         snap.diag.raw_buttons,
                         snap.diag.sprint_state.label(),
                     ));
+                    ui.text(format!("Last Action: {}", snap.diag.last_cast_summary));
                     ui.text(format!(
-                        "Last Action: {} | FMG Names: Goods={} Weapons={}",
-                        snap.diag.last_cast_summary,
+                        "Hardswap: {} | FMG: Goods={} Weapons={}",
+                        snap.diag.hardswap_status,
                         snap.diag.goods_names_loaded,
                         snap.diag.weapon_names_loaded,
                     ));
-                    ui.text(format!("Hardswap Routine: {}", snap.diag.hardswap_status));
                     let icon_stats = self.icons.stats();
                     ui.text(format!(
                         "Icons: {} GPU / {} decoded / {} queued / {} missing",
@@ -1436,12 +1439,11 @@ impl SpellWheelOverlay {
                                 ""
                             };
                             ui.text(format!(
-                                "#{:02}{} [sort {}, inv {}, icon {:?}] {}",
+                                "#{:02}{} [s{}, i{}] {}",
                                 wep.compact_index + 1,
                                 eq_tag,
                                 wep.sort_id,
                                 wep.inventory_slot,
-                                wep.icon_id,
                                 wep.name,
                             ));
                             if snap.diag.hardswap_ready {

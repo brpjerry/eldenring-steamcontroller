@@ -366,11 +366,11 @@ impl Default for OverlayConfig {
             spell_anchor_x: 0.097,
             spell_anchor_y: 0.791,
             consumable_anchor_x: 0.097,
-            consumable_anchor_y: 0.900,
-            right_weapon_anchor_x: 0.142,
-            right_weapon_anchor_y: 0.846,
-            left_weapon_anchor_x: 0.052,
-            left_weapon_anchor_y: 0.846,
+            consumable_anchor_y: 0.893,
+            right_weapon_anchor_x: 0.146,
+            right_weapon_anchor_y: 0.841,
+            left_weapon_anchor_x: 0.047,
+            left_weapon_anchor_y: 0.841,
             right_anchor_x: 0.78,
             right_anchor_y: 0.62,
             left_anchor_x: 0.22,
@@ -457,7 +457,7 @@ mod tests {
         assert!((cfg.overlay.spell_anchor_x - 0.097).abs() < 1e-6);
         assert!((cfg.overlay.spell_anchor_y - 0.791).abs() < 1e-6);
         assert!((cfg.overlay.consumable_anchor_x - 0.097).abs() < 1e-6);
-        assert!((cfg.overlay.consumable_anchor_y - 0.900).abs() < 1e-6);
+        assert!((cfg.overlay.consumable_anchor_y - 0.893).abs() < 1e-6);
 
         cfg.right_pad_assignment = PadAssignment::Spells;
         cfg.left_pad_assignment = PadAssignment::Consumables;
@@ -634,7 +634,7 @@ mod tests {
         assert!((m8.overlay.spell_anchor_x - 0.145).abs() < 1e-6);
         assert!((m8.overlay.spell_anchor_y - 0.805).abs() < 1e-6);
         assert!((m8.overlay.consumable_anchor_x - 0.097).abs() < 1e-6);
-        assert!((m8.overlay.consumable_anchor_y - 0.900).abs() < 1e-6);
+        assert!((m8.overlay.consumable_anchor_y - 0.893).abs() < 1e-6);
 
         let m9 = ModConfig::from_toml_str(
             "[overlay]\nshared_anchor_x = 0.145\nspell_anchor_x = 0.222\nshared_anchor_y = 0.805\n",
@@ -731,10 +731,10 @@ mod tests {
         assert_eq!(def.hardswap_max_weapons, DEFAULT_HARDSWAP_MAX_WEAPONS);
         assert_eq!(def.primary_pad_max_hardswaps, DEFAULT_HARDSWAP_MAX_WEAPONS);
         assert!(!def.rotate_hardswap_zones_half_step);
-        assert!((def.overlay.right_weapon_anchor_x - 0.142).abs() < 1e-6);
-        assert!((def.overlay.right_weapon_anchor_y - 0.846).abs() < 1e-6);
-        assert!((def.overlay.left_weapon_anchor_x - 0.052).abs() < 1e-6);
-        assert!((def.overlay.left_weapon_anchor_y - 0.846).abs() < 1e-6);
+        assert!((def.overlay.right_weapon_anchor_x - 0.146).abs() < 1e-6);
+        assert!((def.overlay.right_weapon_anchor_y - 0.841).abs() < 1e-6);
+        assert!((def.overlay.left_weapon_anchor_x - 0.047).abs() < 1e-6);
+        assert!((def.overlay.left_weapon_anchor_y - 0.841).abs() < 1e-6);
 
         let custom = ModConfig::from_toml_str(
             "right_pad_assignment = \"Hardswaps\"\n\
