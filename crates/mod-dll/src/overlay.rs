@@ -381,7 +381,7 @@ impl SpellWheelOverlay {
         // published with them, and `cfg.state` here is the config it planned them with.
         if cfg.overlay.always_show {
             let alpha = cfg.overlay.opacity.clamp(0.0, 1.0);
-            if alpha <= 0.01 {
+            if alpha <= MIN_WHEEL_ALPHA {
                 return;
             }
             let ctx = ctx(alpha);
@@ -394,7 +394,7 @@ impl SpellWheelOverlay {
                 }
             }
         } else if let Some((side, alpha)) = self.tap_to_show_pad(cfg, snap, force_preview)
-            && alpha > 0.01
+            && alpha > MIN_WHEEL_ALPHA
             && let Some(wheel) = &snap.wheels[side]
         {
             let hardswap_right_hand = cfg.state.hardswap_hand.resolve_is_right_hand(side);
@@ -1228,6 +1228,26 @@ fn compute_pad_alpha(
     )
 }
 
+/// A wheel fainter than this is not drawn at all.
+const MIN_WHEEL_ALPHA: f32 = 0.01;
+/// The deadzone medallion's fill and emblem are skipped below this opacity.
+const MIN_CENTER_ALPHA: f32 = 0.005;
+/// Smallest center deadzone radius, in pixels, that is cut out of the backing and the wedge
+/// fills as a hole.
+const MIN_CENTER_HOLE_PX: f32 = 0.5;
+/// Circle resolution of the deadzone medallion.
+const MEDALLION_SEGMENTS: u32 = 40;
+
+/// The backing's layers, back to front, as `(reach beyond the pad edge in pixels at scale 1,
+/// color, opacity)`: a feathered outer shadow, a tighter inner shadow and the pad itself.
+const BACKING_LAYERS: [(f32, [f32; 3], f32); 3] = [
+    (10.0, [0.015, 0.014, 0.012], 0.24),
+    (5.0, [0.025, 0.023, 0.020], 0.50),
+    (0.0, COL_OBSIDIAN, 0.85),
+];
+/// How much a backing layer's corner radius grows per pixel it reaches beyond the pad.
+const HALO_CORNER_GROWTH: f32 = 0.85;
+
 /// What the wheel drawing functions share for one frame.
 struct WheelCtx<'a> {
     draw: &'a DrawListMut<'a>,
@@ -1244,6 +1264,31 @@ struct WheelCtx<'a> {
     alpha: f32,
     /// `0.0..=1.0` oscillation behind the acting and charging highlights.
     pulse: f32,
+}
+
+impl WheelCtx<'_> {
+    /// Draws `text` centered on `pos` over a drop shadow of opacity `alpha`.
+    fn centered_text(&self, pos: [f32; 2], text: &str, color: ImColor32, alpha: f32) {
+        self.sized_text(pos, self.ui.calc_text_size(text), text, color, alpha);
+    }
+
+    /// [`Self::centered_text`] for a `text` already measured as `size` with the font in effect.
+    fn sized_text(
+        &self,
+        pos: [f32; 2],
+        [tw, th]: [f32; 2],
+        text: &str,
+        color: ImColor32,
+        alpha: f32,
+    ) {
+        let top_left = [pos[0] - tw * 0.5, pos[1] - th * 0.5];
+        self.draw.add_text(
+            [top_left[0] + 1.2, top_left[1] + 1.2],
+            rgba(0.0, 0.0, 0.0, 0.80 * alpha),
+            text,
+        );
+        self.draw.add_text(top_left, color, text);
+    }
 }
 
 /// A wheel's static geometry: what follows from the slot count, the rotation flag, the corner
@@ -1303,23 +1348,36 @@ impl WheelGeometry {
             })
             .collect();
 
-        let mut ring = Vec::new();
-        if inner_r > 0.5 {
-            ring = rounded_square_sector_samples(0.0, 360.0, corner_ratio);
-            if ring.len() > 2 {
-                // Drop duplicate 360 deg endpoint (closed ring connects last -> first).
-                ring.pop();
-            }
-        }
-
-        Self {
+        let mut geom = Self {
             half,
             corner_ratio,
             inner_r,
             zones,
             icons,
-            ring,
+            ring: Vec::new(),
+        };
+        if geom.has_center_hole() {
+            geom.ring = rounded_square_sector_samples(0.0, 360.0, corner_ratio);
+            if geom.ring.len() > 2 {
+                // Drop duplicate 360 deg endpoint (closed ring connects last -> first).
+                geom.ring.pop();
+            }
         }
+        geom
+    }
+
+    /// True when the wheel has a center deadzone at all (two or more slots and a deadzone above
+    /// zero): the medallion marks it and the charge arc hugs it.
+    fn has_deadzone(&self) -> bool {
+        self.inner_r > 0.0
+    }
+
+    /// True when the deadzone is wide enough to cut out of the backing and the wedge fills.
+    /// This is not [`Self::has_deadzone`]: a deadzone of at most [`MIN_CENTER_HOLE_PX`]
+    /// (`center_deadzone = 0.01` on a wheel under 50 px) keeps its medallion ring over an
+    /// uncut backing.
+    fn has_center_hole(&self) -> bool {
+        self.inner_r > MIN_CENTER_HOLE_PX
     }
 
     /// Corner radius of the pad outline in pixels.
@@ -1337,6 +1395,21 @@ struct Wheel<'a> {
 }
 
 impl Wheel<'_> {
+    /// Screen position of a point given in the pad's unit space.
+    fn to_screen(&self, unit: [f32; 2]) -> [f32; 2] {
+        offset_point(self.center, unit, self.geom.half)
+    }
+
+    /// Corners `(min, max)` of the pad square shrunk by `inset` pixels on every side; a
+    /// negative `inset` grows it.
+    fn pad_rect(&self, inset: f32) -> ([f32; 2], [f32; 2]) {
+        let (center, half) = (self.center, self.geom.half);
+        (
+            [center[0] - half + inset, center[1] - half + inset],
+            [center[0] + half - inset, center[1] + half - inset],
+        )
+    }
+
     /// Screen position of the icon of zone `zone`.
     fn icon_anchor(&self, zone: usize) -> [f32; 2] {
         let offset = self.geom.icons.offsets.get(zone).copied().unwrap_or([0.0, 0.0]);
@@ -1367,14 +1440,7 @@ fn draw_wheel(
     draw_backing(c, &w);
     if w.geom.zones.is_empty() {
         let empty_label = empty_wheel_label(side, &c.cfg.state);
-        draw_centered_text(
-            c.draw,
-            c.ui,
-            center,
-            &empty_label,
-            rgb_a(COL_GOLD_MUTED, 0.72 * c.alpha),
-            c.alpha,
-        );
+        c.centered_text(center, &empty_label, rgb_a(COL_GOLD_MUTED, 0.72 * c.alpha), c.alpha);
     }
     draw_zone_fills(c, &w);
     draw_dividers(c, &w);
@@ -1389,103 +1455,57 @@ fn draw_wheel(
 }
 
 /// Layer 1: feathered dark outer shadow and deep obsidian trackpad backing. Around a center
-/// hole (`inner_r > 0.5`) both are drawn strictly outside `inner_r`, so `center_opacity` at
-/// zero lets Elden Ring's stock spell slot shine through the deadzone unobstructed.
+/// hole every layer is drawn strictly outside `inner_r`, so `center_opacity` at zero lets
+/// Elden Ring's stock spell slot shine through the deadzone unobstructed.
 fn draw_backing(c: &WheelCtx<'_>, w: &Wheel<'_>) {
     let &WheelCtx {
         draw, scale, alpha, ..
     } = c;
-    let (center, half, inner_r) = (w.center, w.geom.half, w.geom.inner_r);
+    let (center, half) = (w.center, w.geom.half);
     let corner_px = w.geom.corner_px();
-    let pad_min = [center[0] - half, center[1] - half];
-    let pad_max = [center[0] + half, center[1] + half];
-    let outer_halo = 10.0 * scale;
-    let inner_halo = 5.0 * scale;
-    if inner_r > 0.5 {
-        let ring_samples = &w.geom.ring;
-        let inner_halo_half = half + inner_halo;
-        let outer_halo_half = half + outer_halo;
-        let inner_halo_ratio =
-            ((corner_px + inner_halo * 0.85) / (2.0 * inner_halo_half)).clamp(0.0, 0.5);
-        let outer_halo_ratio =
-            ((corner_px + outer_halo * 0.85) / (2.0 * outer_halo_half)).clamp(0.0, 0.5);
+    if !w.geom.has_center_hole() {
+        for (reach, rgb, opacity) in BACKING_LAYERS {
+            let reach = reach * scale;
+            let (min, max) = w.pad_rect(-reach);
+            draw.add_rect(min, max, rgb_a(rgb, opacity * alpha))
+                .filled(true)
+                .rounding(corner_px + reach * HALO_CORNER_GROWTH)
+                .build();
+        }
+        return;
+    }
 
-        let inner_ring: Vec<[f32; 2]> = ring_samples
-            .iter()
-            .map(|&(a, _)| polar_point(center, inner_r, a))
-            .collect();
-        let pad_ring: Vec<[f32; 2]> = ring_samples
-            .iter()
-            .map(|&(_, p)| [center[0] + p[0] * half, center[1] + p[1] * half])
-            .collect();
-        let inner_halo_ring: Vec<[f32; 2]> = ring_samples
-            .iter()
-            .map(|&(a, _)| {
-                let p = rounded_square_boundary_point(a, inner_halo_ratio);
-                [
-                    center[0] + p[0] * inner_halo_half,
-                    center[1] + p[1] * inner_halo_half,
-                ]
-            })
-            .collect();
-        let outer_halo_ring: Vec<[f32; 2]> = ring_samples
-            .iter()
-            .map(|&(a, _)| {
-                let p = rounded_square_boundary_point(a, outer_halo_ratio);
-                [
-                    center[0] + p[0] * outer_halo_half,
-                    center[1] + p[1] * outer_halo_half,
-                ]
-            })
-            .collect();
-
-        draw_annular_strip(
-            draw,
-            &inner_ring,
-            &outer_halo_ring,
-            true,
-            rgba(0.015, 0.014, 0.012, 0.24 * alpha),
-        );
-        draw_annular_strip(
-            draw,
-            &inner_ring,
-            &inner_halo_ring,
-            true,
-            rgba(0.025, 0.023, 0.020, 0.50 * alpha),
-        );
-        draw_annular_strip(
-            draw,
-            &inner_ring,
-            &pad_ring,
-            true,
-            rgb_a(COL_OBSIDIAN, 0.85 * alpha),
-        );
-    } else {
-        draw.add_rect(
-            [pad_min[0] - outer_halo, pad_min[1] - outer_halo],
-            [pad_max[0] + outer_halo, pad_max[1] + outer_halo],
-            rgba(0.015, 0.014, 0.012, 0.24 * alpha),
-        )
-        .filled(true)
-        .rounding(corner_px + outer_halo * 0.85)
-        .build();
-        draw.add_rect(
-            [pad_min[0] - inner_halo, pad_min[1] - inner_halo],
-            [pad_max[0] + inner_halo, pad_max[1] + inner_halo],
-            rgba(0.025, 0.023, 0.020, 0.50 * alpha),
-        )
-        .filled(true)
-        .rounding(corner_px + inner_halo * 0.85)
-        .build();
-        draw.add_rect(pad_min, pad_max, rgb_a(COL_OBSIDIAN, 0.85 * alpha))
-            .filled(true)
-            .rounding(corner_px)
-            .build();
+    let ring = &w.geom.ring;
+    let inner_ring: Vec<[f32; 2]> = ring
+        .iter()
+        .map(|&(a, _)| polar_point(center, w.geom.inner_r, a))
+        .collect();
+    for (reach, rgb, opacity) in BACKING_LAYERS {
+        let outer_ring: Vec<[f32; 2]> = if reach == 0.0 {
+            // The pad's own outline is already sampled.
+            ring.iter().map(|&(_, p)| w.to_screen(p)).collect()
+        } else {
+            let reach = reach * scale;
+            let halo_half = half + reach;
+            let halo_ratio =
+                ((corner_px + reach * HALO_CORNER_GROWTH) / (2.0 * halo_half)).clamp(0.0, 0.5);
+            ring.iter()
+                .map(|&(a, _)| {
+                    offset_point(center, rounded_square_boundary_point(a, halo_ratio), halo_half)
+                })
+                .collect()
+        };
+        draw_annular_strip(draw, &inner_ring, &outer_ring, true, rgb_a(rgb, opacity * alpha));
     }
 }
 
 /// Layer 2: seamless wedge fills and restrained school / category / hover / active rims.
 fn draw_zone_fills(c: &WheelCtx<'_>, w: &Wheel<'_>) {
+    /// The category rim glow as `(opacity, inset, thickness)`, in pixels at scale 1. A wedge's
+    /// sits further in and is heavier than a full pad's.
+    const FULL_PAD_RIM: (f32, f32, f32) = (0.45, 2.0, 1.6);
+    const WEDGE_RIM: (f32, f32, f32) = (0.42, 2.5, 1.8);
+
     let &WheelCtx {
         draw,
         scale,
@@ -1493,108 +1513,75 @@ fn draw_zone_fills(c: &WheelCtx<'_>, w: &Wheel<'_>) {
         pulse,
         ..
     } = c;
-    let (center, half, inner_r) = (w.center, w.geom.half, w.geom.inner_r);
     let corner_px = w.geom.corner_px();
-    let pad_min = [center[0] - half, center[1] - half];
-    let pad_max = [center[0] + half, center[1] + half];
     for z in &w.view.slots {
         let Some(zone) = w.geom.zones.get(z.zone) else {
             continue;
         };
         let fill_col = slice_fill_color(z.slot, z.is_hovered, z.is_acting, pulse, alpha);
-        match zone.geometry {
+        let (rim_alpha, rim_inset, rim_thick) = match zone.geometry {
             ZoneGeometry::FullPad => {
-                draw.add_rect(pad_min, pad_max, fill_col)
+                let (min, max) = w.pad_rect(0.0);
+                draw.add_rect(min, max, fill_col)
                     .filled(true)
                     .rounding(corner_px)
                     .build();
-                if let Some(rim_col) = slot_rim_color(z.slot, alpha * 0.45) {
-                    let inset = 2.0 * scale;
-                    draw.add_rect(
-                        [pad_min[0] + inset, pad_min[1] + inset],
-                        [pad_max[0] - inset, pad_max[1] - inset],
-                        rim_col,
-                    )
-                    .thickness(1.6 * scale)
-                    .rounding((corner_px - inset).max(0.0))
-                    .build();
-                }
-                if z.is_hovered || z.is_selected_in_game || z.is_acting {
-                    let (rim_col, thick) = active_rim_style(
-                        z.is_hovered,
-                        z.is_acting,
-                        z.is_selected_in_game,
-                        pulse,
-                        scale,
-                        alpha,
-                    );
-                    let inset = 2.2 * scale;
-                    draw.add_rect(
-                        [pad_min[0] + inset, pad_min[1] + inset],
-                        [pad_max[0] - inset, pad_max[1] - inset],
-                        rim_col,
-                    )
-                    .thickness(thick)
-                    .rounding((corner_px - inset).max(0.0))
-                    .build();
-                }
+                FULL_PAD_RIM
             }
             ZoneGeometry::Wedge { span_deg, .. } => {
-                draw_clipped_wedge(draw, center, half, inner_r, span_deg, &zone.samples, fill_col);
-
-                // Subtle category/school rim glow around the outer perimeter of each zone.
-                if let Some(rim_col) = slot_rim_color(z.slot, alpha * 0.42) {
-                    draw_clipped_rim(
-                        draw,
-                        center,
-                        half,
-                        &zone.samples,
-                        2.5 * scale,
-                        rim_col,
-                        1.8 * scale,
-                    );
-                }
-
-                if z.is_hovered || z.is_selected_in_game || z.is_acting {
-                    let (rim_col, thick) = active_rim_style(
-                        z.is_hovered,
-                        z.is_acting,
-                        z.is_selected_in_game,
-                        pulse,
-                        scale,
-                        alpha,
-                    );
-                    draw_clipped_rim(
-                        draw,
-                        center,
-                        half,
-                        &zone.samples,
-                        2.2 * scale,
-                        rim_col,
-                        thick,
-                    );
-                }
+                draw_clipped_wedge(c, w, &zone.samples, span_deg, fill_col);
+                WEDGE_RIM
             }
+        };
+        // A line `inset` pixels inside the zone's outer edge.
+        let rim = |inset: f32, color: ImColor32, thickness: f32| match zone.geometry {
+            ZoneGeometry::FullPad => {
+                let (min, max) = w.pad_rect(inset);
+                draw.add_rect(min, max, color)
+                    .thickness(thickness)
+                    .rounding((corner_px - inset).max(0.0))
+                    .build();
+            }
+            ZoneGeometry::Wedge { .. } => {
+                draw_clipped_rim(c, w, &zone.samples, inset, color, thickness);
+            }
+        };
+
+        // Subtle category/school rim glow around the outer perimeter of each zone.
+        if let Some(rim_col) = slot_rim_color(z.slot, alpha * rim_alpha) {
+            rim(rim_inset * scale, rim_col, rim_thick * scale);
+        }
+        if z.is_hovered || z.is_selected_in_game || z.is_acting {
+            let (rim_col, thick) = active_rim_style(
+                z.is_hovered,
+                z.is_acting,
+                z.is_selected_in_game,
+                pulse,
+                scale,
+                alpha,
+            );
+            rim(2.2 * scale, rim_col, thick);
         }
     }
 }
 
 /// Layer 3: subtle antique-gold radial divider hairlines drawn uniformly over all wedges.
 fn draw_dividers(c: &WheelCtx<'_>, w: &Wheel<'_>) {
+    if w.geom.zones.len() < 2 {
+        return;
+    }
     let &WheelCtx {
         draw, scale, alpha, ..
     } = c;
-    let (center, half, inner_r) = (w.center, w.geom.half, w.geom.inner_r);
-    if w.geom.zones.len() >= 2 {
-        let div_col = rgb_a(COL_GOLD_MUTED, 0.34 * alpha);
-        let div_thick = (1.0 * scale).max(1.0);
-        for z in &w.view.slots {
-            let first_sample = w.geom.zones.get(z.zone).and_then(|zone| zone.samples.first());
-            if let Some(&(a0, p0_norm)) = first_sample {
-                let p0 = polar_point(center, inner_r, a0);
-                let p1 = [center[0] + p0_norm[0] * half, center[1] + p0_norm[1] * half];
-                draw.add_line(p0, p1, div_col).thickness(div_thick).build();
-            }
+    let div_col = rgb_a(COL_GOLD_MUTED, 0.34 * alpha);
+    let div_thick = (1.0 * scale).max(1.0);
+    for z in &w.view.slots {
+        let first_sample = w.geom.zones.get(z.zone).and_then(|zone| zone.samples.first());
+        if let Some(&(a0, p0_norm)) = first_sample {
+            let p0 = polar_point(w.center, w.geom.inner_r, a0);
+            draw.add_line(p0, w.to_screen(p0_norm), div_col)
+                .thickness(div_thick)
+                .build();
         }
     }
 }
@@ -1604,10 +1591,9 @@ fn draw_frame(c: &WheelCtx<'_>, w: &Wheel<'_>) {
     let &WheelCtx {
         draw, scale, alpha, ..
     } = c;
-    let (center, half) = (w.center, w.geom.half);
+    let center = w.center;
     let corner_px = w.geom.corner_px();
-    let pad_min = [center[0] - half, center[1] - half];
-    let pad_max = [center[0] + half, center[1] + half];
+    let (pad_min, pad_max) = w.pad_rect(0.0);
     draw.add_rect(pad_min, pad_max, rgb_a(COL_OBSIDIAN, 0.48 * alpha))
         .thickness(5.0 * scale)
         .rounding(corner_px)
@@ -1617,14 +1603,11 @@ fn draw_frame(c: &WheelCtx<'_>, w: &Wheel<'_>) {
         .rounding(corner_px)
         .build();
     let inner_inset = 4.0 * scale;
-    draw.add_rect(
-        [pad_min[0] + inner_inset, pad_min[1] + inner_inset],
-        [pad_max[0] - inner_inset, pad_max[1] - inner_inset],
-        rgb_a(COL_GOLD_DIM, 0.48 * alpha),
-    )
-    .thickness((0.9 * scale).max(0.8))
-    .rounding((corner_px - inner_inset * 0.85).max(0.0))
-    .build();
+    let (inner_min, inner_max) = w.pad_rect(inner_inset);
+    draw.add_rect(inner_min, inner_max, rgb_a(COL_GOLD_DIM, 0.48 * alpha))
+        .thickness((0.9 * scale).max(0.8))
+        .rounding((corner_px - inner_inset * 0.85).max(0.0))
+        .build();
 
     // Subtle cardinal filigree diamonds echoing Elden Ring's equipment frame / compass accents.
     let diamond_r = 3.2 * scale;
@@ -1643,9 +1626,11 @@ fn draw_frame(c: &WheelCtx<'_>, w: &Wheel<'_>) {
 /// so Elden Ring's stock spell slot shows through cleanly at `0.0`; the gold deadzone border
 /// ring stays clearly visible.
 fn draw_medallion(c: &WheelCtx<'_>, w: &Wheel<'_>) {
+    if !w.geom.has_deadzone() {
+        return;
+    }
     let &WheelCtx {
         draw,
-        ui,
         cfg,
         snap,
         scale,
@@ -1655,53 +1640,45 @@ fn draw_medallion(c: &WheelCtx<'_>, w: &Wheel<'_>) {
     let (center, inner_r, side) = (w.center, w.geom.inner_r, w.view.side);
     let pad = &snap.pads[side].state;
     let (sample, hovered_zone) = (pad.sample, pad.hovered_zone);
-    if inner_r > 0.0 {
-        let center_alpha = alpha * cfg.overlay.center_opacity.clamp(0.0, 1.0);
-        if center_alpha > 0.005 {
-            let centered_hover = sample.touched && hovered_zone.is_none();
-            let dead_fill = if centered_hover {
-                rgba(0.13, 0.115, 0.09, 0.94 * center_alpha)
-            } else {
-                rgb_a(COL_OBSIDIAN, 0.94 * center_alpha)
-            };
-            draw.add_circle(center, inner_r, dead_fill)
-                .filled(true)
-                .num_segments(40)
-                .build();
-        }
-        draw.add_circle(center, inner_r, rgb_a(COL_GOLD_MUTED, 0.72 * alpha))
-            .thickness((1.3 * scale).max(1.0))
-            .num_segments(40)
+    let center_alpha = alpha * cfg.overlay.center_opacity.clamp(0.0, 1.0);
+    if center_alpha > MIN_CENTER_ALPHA {
+        let centered_hover = sample.touched && hovered_zone.is_none();
+        let dead_fill = if centered_hover {
+            rgba(0.13, 0.115, 0.09, 0.94 * center_alpha)
+        } else {
+            rgb_a(COL_OBSIDIAN, 0.94 * center_alpha)
+        };
+        draw.add_circle(center, inner_r, dead_fill)
+            .filled(true)
+            .num_segments(MEDALLION_SEGMENTS)
             .build();
-        if inner_r > 6.0 * scale {
-            draw.add_circle(
-                center,
-                inner_r - 3.5 * scale,
-                rgb_a(COL_GOLD_DIM, 0.42 * alpha),
-            )
-            .thickness((0.9 * scale).max(0.8))
-            .num_segments(40)
-            .build();
-        }
+    }
+    draw.add_circle(center, inner_r, rgb_a(COL_GOLD_MUTED, 0.72 * alpha))
+        .thickness((1.3 * scale).max(1.0))
+        .num_segments(MEDALLION_SEGMENTS)
+        .build();
+    if inner_r > 6.0 * scale {
+        draw.add_circle(
+            center,
+            inner_r - 3.5 * scale,
+            rgb_a(COL_GOLD_DIM, 0.42 * alpha),
+        )
+        .thickness((0.9 * scale).max(0.8))
+        .num_segments(MEDALLION_SEGMENTS)
+        .build();
+    }
 
-        if center_alpha > 0.005 {
-            if hovered_zone.is_some() {
-                draw_diamond(
-                    draw,
-                    center,
-                    4.0 * scale,
-                    rgb_a(COL_GOLD_BRIGHT, 0.80 * center_alpha),
-                );
-            } else {
-                draw_centered_text(
-                    draw,
-                    ui,
-                    center,
-                    side.letter(),
-                    rgb_a(COL_GOLD_BRIGHT, 0.85 * center_alpha),
-                    center_alpha,
-                );
-            }
+    if center_alpha > MIN_CENTER_ALPHA {
+        if hovered_zone.is_some() {
+            draw_diamond(
+                draw,
+                center,
+                4.0 * scale,
+                rgb_a(COL_GOLD_BRIGHT, 0.80 * center_alpha),
+            );
+        } else {
+            let emblem_col = rgb_a(COL_GOLD_BRIGHT, 0.85 * center_alpha);
+            c.centered_text(center, side.letter(), emblem_col, center_alpha);
         }
     }
 }
@@ -1710,6 +1687,9 @@ fn draw_medallion(c: &WheelCtx<'_>, w: &Wheel<'_>) {
 /// hide it. It hugs the deadzone medallion, or rings a small fixed radius at the wheel center
 /// when there is no medallion (single-slot pad or `center_deadzone = 0`).
 fn draw_charge_arc(c: &WheelCtx<'_>, w: &Wheel<'_>) {
+    if !w.view.charge_locked {
+        return;
+    }
     let &WheelCtx {
         draw,
         snap,
@@ -1718,24 +1698,20 @@ fn draw_charge_arc(c: &WheelCtx<'_>, w: &Wheel<'_>) {
         pulse,
         ..
     } = c;
-    let (center, inner_r) = (w.center, w.geom.inner_r);
-    let pad_charge_locked = w.view.charge_locked;
-    if pad_charge_locked {
-        let arc_r = if inner_r > 0.0 {
-            inner_r + 1.5 * scale
-        } else {
-            12.0 * scale
-        };
-        draw_arc(
-            draw,
-            center,
-            arc_r,
-            snap.active_cast_charge_progress.clamp(0.05, 1.0),
-            rgba(1.0, 0.89 + 0.07 * pulse, 0.46 + 0.10 * pulse, 0.96 * alpha),
-            (2.8 * scale).max(2.0),
-            36,
-        );
-    }
+    let arc_r = if w.geom.has_deadzone() {
+        w.geom.inner_r + 1.5 * scale
+    } else {
+        12.0 * scale
+    };
+    draw_arc(
+        draw,
+        w.center,
+        arc_r,
+        snap.active_cast_charge_progress.clamp(0.05, 1.0),
+        rgba(1.0, 0.89 + 0.07 * pulse, 0.46 + 0.10 * pulse, 0.96 * alpha),
+        (2.8 * scale).max(2.0),
+        36,
+    );
 }
 
 /// Layers 7 and 8: role-aware top ribbon and Elden Ring vignette banner with smart
@@ -1753,6 +1729,7 @@ fn draw_banner(c: &WheelCtx<'_>, w: &Wheel<'_>, show_top_pad_badge: bool) {
         ..
     } = c;
     let (center, half, side) = (w.center, w.geom.half, w.view.side);
+    // The pad and its icons, which the banner and the ribbon stay clear of.
     let ([_, content_min_y], [_, content_max_y]) = w.geom.icons.content_bounds(center, half);
     let role_badge = role_badge(side, &cfg.state);
     let BannerText {
@@ -1762,8 +1739,8 @@ fn draw_banner(c: &WheelCtx<'_>, w: &Wheel<'_>, show_top_pad_badge: bool) {
         title_unusable,
     } = banner_text(cfg, snap, &w.view);
 
-    let [sub_w, sub_h] = ui.calc_text_size(&sub_line);
-    let ([title_w, title_h], banner_title_line_h) = {
+    let sub_size @ [sub_w, sub_h] = ui.calc_text_size(&sub_line);
+    let (title_size @ [title_w, title_h], banner_title_line_h) = {
         let _font_tok = banner_font.map(|f| ui.push_font(f));
         match title_line.as_deref() {
             Some(title) => {
@@ -1797,26 +1774,21 @@ fn draw_banner(c: &WheelCtx<'_>, w: &Wheel<'_>, show_top_pad_badge: bool) {
     // when the vignette banner auto-flips above the wheel near the bottom screen edge, it already
     // carries the role tag in its subtitle so the top stays clean and unobstructed.
     if show_top_pad_badge && !banner_pos.placed_above {
-        let [tw, th] = ui.calc_text_size(&role_badge);
+        let badge_size @ [tw, th] = ui.calc_text_size(&role_badge);
         let ribbon_w = (tw + 44.0 * scale).max(110.0 * scale);
         let ribbon_h = th + 8.0 * scale;
         let ribbon_y =
             (content_min_y - ribbon_h * 0.5 - 8.0 * scale).max(ribbon_h * 0.5 + 4.0 * scale);
         let ribbon_center = [center[0], ribbon_y];
         draw_elden_ring_ribbon(draw, ribbon_center, ribbon_w, ribbon_h, scale, alpha);
-        draw_centered_text(
-            draw,
-            ui,
-            ribbon_center,
-            &role_badge,
-            rgb_a(COL_IVORY, 0.94 * alpha),
-            alpha,
-        );
+        let badge_col = rgb_a(COL_IVORY, 0.94 * alpha);
+        c.sized_text(ribbon_center, badge_size, &role_badge, badge_col, alpha);
     }
 
     let banner_center = [banner_pos.center_x, banner_pos.center_y];
     draw_elden_ring_ribbon(draw, banner_center, banner_w, banner_h, scale, alpha);
 
+    let mut sub_pos = banner_center;
     if let Some(ref title) = title_line {
         let title_col = if title_unusable {
             rgb_a(COL_LOW_FP, 0.96 * alpha)
@@ -1828,27 +1800,12 @@ fn draw_banner(c: &WheelCtx<'_>, w: &Wheel<'_>, show_top_pad_badge: bool) {
         let title_y = banner_center[1] - sub_h * 0.5 - 2.0 * scale;
         {
             let _font_tok = banner_font.map(|f| ui.push_font(f));
-            draw_centered_text(draw, ui, [banner_center[0], title_y], title, title_col, alpha);
+            c.sized_text([banner_center[0], title_y], title_size, title, title_col, alpha);
         }
-        let sub_y = banner_center[1] + title_h * 0.5 + 1.0 * scale;
-        draw_centered_text(
-            draw,
-            ui,
-            [banner_center[0], sub_y],
-            &sub_line,
-            rgb_a(COL_GOLD_MUTED, 0.86 * alpha),
-            alpha,
-        );
-    } else {
-        draw_centered_text(
-            draw,
-            ui,
-            banner_center,
-            &sub_line,
-            rgb_a(COL_GOLD_MUTED, 0.86 * alpha),
-            alpha,
-        );
+        sub_pos[1] = banner_center[1] + title_h * 0.5 + 1.0 * scale;
     }
+    let sub_col = rgb_a(COL_GOLD_MUTED, 0.86 * alpha);
+    c.sized_text(sub_pos, sub_size, &sub_line, sub_col, alpha);
 }
 
 /// Layer 9: tactile thumb cursor dot, golden active pulse and Stage 2 force-gauge ring
@@ -1863,15 +1820,13 @@ fn draw_thumb_cursor(c: &WheelCtx<'_>, w: &Wheel<'_>) {
         pulse,
         ..
     } = c;
-    let (center, half, corner_ratio) = (w.center, w.geom.half, w.geom.corner_ratio);
     let (category, pad_acting, pad_charge_locked) =
         (w.view.category, w.view.pad_acting, w.view.charge_locked);
     let hovered_slot = w.view.hovered_slot();
     let pad = &snap.pads[w.view.side].state;
     let sample = pad.sample;
     if sample.touched {
-        let [tx, ty] = clamp_to_rounded_square(sample.x, sample.y, corner_ratio);
-        let dot = [center[0] + tx * half, center[1] + ty * half];
+        let dot = w.to_screen(clamp_to_rounded_square(sample.x, sample.y, w.geom.corner_ratio));
         let active_press = pad.effective_clicked || pad_acting;
         let stage2_flare = category == PadCategory::Spells
             && (pad_charge_locked || pad.effective_charge_pressed);
@@ -2032,13 +1987,7 @@ fn draw_slot_content(c: &WheelCtx<'_>, w: &Wheel<'_>, z: &SlotView<'_>) {
 }
 
 fn draw_slot_label(c: &WheelCtx<'_>, anchor: [f32; 2], slot: WheelSlot<'_>, is_hovered: bool) {
-    let &WheelCtx {
-        draw,
-        ui,
-        scale,
-        alpha,
-        ..
-    } = c;
+    let &WheelCtx { scale, alpha, .. } = c;
     let short_name = abbreviate_name(slot.name(), 14);
     let name_col = if !slot.can_use() {
         rgb_a(COL_LOW_FP, 0.92 * alpha)
@@ -2048,14 +1997,7 @@ fn draw_slot_label(c: &WheelCtx<'_>, anchor: [f32; 2], slot: WheelSlot<'_>, is_h
         rgb_a(COL_IVORY, 0.88 * alpha)
     };
 
-    draw_centered_text(
-        draw,
-        ui,
-        [anchor[0], anchor[1] - 7.0 * scale],
-        &short_name,
-        name_col,
-        alpha,
-    );
+    c.centered_text([anchor[0], anchor[1] - 7.0 * scale], &short_name, name_col, alpha);
 
     draw_slot_sub_caption(c, [anchor[0], anchor[1] + 10.0 * scale], false, slot);
 }
@@ -2082,7 +2024,7 @@ fn draw_slot_sub_caption(
         return;
     }
 
-    let [tw, th] = ui.calc_text_size(&sub);
+    let sub_size @ [tw, th] = ui.calc_text_size(&sub);
     let pad_x = 5.0 * scale;
     let pad_y = 1.5 * scale;
     let center = if align_bottom {
@@ -2128,7 +2070,7 @@ fn draw_slot_sub_caption(
             }
         }
     };
-    draw_centered_text(draw, ui, center, &sub, sub_col, alpha);
+    c.sized_text(center, sub_size, &sub, sub_col, alpha);
 }
 
 fn slice_fill_color(
@@ -2210,40 +2152,35 @@ fn active_rim_style(
     }
 }
 
-/// Draws a seamless rounded-square sector (`span_deg <= 180`), keeping the circular center
-/// deadzone (`r < inner_r`) completely untouched when `inner_r > 0.5`.
+/// Fills a rounded-square sector (`span_deg <= 180`) out to its sampled outline. Around a
+/// center hole the fill is a strip that leaves the circular deadzone (`r < inner_r`)
+/// completely untouched.
 fn draw_clipped_wedge(
-    draw: &DrawListMut<'_>,
-    center: [f32; 2],
-    half: f32,
-    inner_r: f32,
-    span_deg: f32,
+    c: &WheelCtx<'_>,
+    w: &Wheel<'_>,
     samples: &[(f32, [f32; 2])],
+    span_deg: f32,
     color: ImColor32,
 ) {
     if samples.len() < 2 {
         return;
     }
-    if inner_r > 0.5 {
+    let outer_pts = samples.iter().map(|&(_, p_norm)| w.to_screen(p_norm));
+    if w.geom.has_center_hole() {
         let inner_pts: Vec<[f32; 2]> = samples
             .iter()
-            .map(|&(a, _)| polar_point(center, inner_r, a))
+            .map(|&(a, _)| polar_point(w.center, w.geom.inner_r, a))
             .collect();
-        let outer_pts: Vec<[f32; 2]> = samples
-            .iter()
-            .map(|&(_, p_norm)| [center[0] + p_norm[0] * half, center[1] + p_norm[1] * half])
-            .collect();
-        draw_annular_strip(draw, &inner_pts, &outer_pts, false, color);
+        let outer_pts: Vec<[f32; 2]> = outer_pts.collect();
+        draw_annular_strip(c.draw, &inner_pts, &outer_pts, false, color);
         return;
     }
     let mut pts = Vec::with_capacity(samples.len() + 1);
     if span_deg < 179.9 {
-        pts.push(center);
+        pts.push(w.center);
     }
-    for &(_, p_norm) in samples {
-        pts.push([center[0] + p_norm[0] * half, center[1] + p_norm[1] * half]);
-    }
-    draw.add_polyline(pts, color).filled(true).build();
+    pts.extend(outer_pts);
+    c.draw.add_polyline(pts, color).filled(true).build();
 }
 
 /// Draws a seamless shared-vertex quad strip connecting paired `inner_pts` and `outer_pts`
@@ -2315,15 +2252,16 @@ fn draw_annular_strip(
     }
 }
 
+/// Strokes a sector's sampled outline `inset_px` pixels inside the pad edge.
 fn draw_clipped_rim(
-    draw: &DrawListMut<'_>,
-    center: [f32; 2],
-    half: f32,
+    c: &WheelCtx<'_>,
+    w: &Wheel<'_>,
     samples: &[(f32, [f32; 2])],
     inset_px: f32,
     color: ImColor32,
     thickness: f32,
 ) {
+    let half = w.geom.half;
     let pts: Vec<[f32; 2]> = samples
         .iter()
         .map(|&(_, p_norm)| {
@@ -2331,11 +2269,11 @@ fn draw_clipped_rim(
             let vy = p_norm[1] * half;
             let len = (vx * vx + vy * vy).sqrt().max(1.0);
             let s = ((len - inset_px) / len).max(0.0);
-            [center[0] + vx * s, center[1] + vy * s]
+            offset_point(w.center, [vx, vy], s)
         })
         .collect();
     if pts.len() >= 2 {
-        draw.add_polyline(pts, color).thickness(thickness).build();
+        c.draw.add_polyline(pts, color).thickness(thickness).build();
     }
 }
 
@@ -2432,22 +2370,9 @@ fn polar_point(center: [f32; 2], radius: f32, angle_deg: f32) -> [f32; 2] {
     [center[0] + radius * rad.sin(), center[1] - radius * rad.cos()]
 }
 
-fn draw_centered_text(
-    draw: &DrawListMut<'_>,
-    ui: &Ui,
-    pos: [f32; 2],
-    text: &str,
-    color: ImColor32,
-    alpha: f32,
-) {
-    let [tw, th] = ui.calc_text_size(text);
-    let top_left = [pos[0] - tw * 0.5, pos[1] - th * 0.5];
-    draw.add_text(
-        [top_left[0] + 1.2, top_left[1] + 1.2],
-        rgba(0.0, 0.0, 0.0, 0.80 * alpha),
-        text,
-    );
-    draw.add_text(top_left, color, text);
+/// `center + p * k`: a point given relative to `center` in units of `k` pixels.
+fn offset_point(center: [f32; 2], p: [f32; 2], k: f32) -> [f32; 2] {
+    [center[0] + p[0] * k, center[1] + p[1] * k]
 }
 
 fn rgb_a(rgb: [f32; 3], a: f32) -> ImColor32 {
