@@ -126,31 +126,40 @@ fn right_hand_button(cap: CatalystCapabilities) -> CastButton {
     }
 }
 
-fn right_button_for_stance(
+/// A drawn weapon and the in-game button that casts with it.
+type ActiveHand = (CatalystCapabilities, CastButton);
+
+/// Returns the drawn hands for `stance`: first the weapon on `R1`/`R2` (the right weapon, or the
+/// left one while two-handing it, which Elden Ring also does when drawing it on Torrent), then
+/// the one-handed left weapon on `L1`/`L2`. The second entry is `None` while two-handing, since
+/// the other weapon is sheathed and `L1`/`L2` act on the two-handed weapon.
+fn active_hands(
     stance: WeaponStance,
     right: CatalystCapabilities,
     left: CatalystCapabilities,
-) -> CastButton {
+) -> [Option<ActiveHand>; 2] {
+    let on_r1_r2 = |cap| Some((cap, right_hand_button(cap)));
     match stance {
-        // While two-handing the left weapon, R1/R2 act on the left weapon.
-        WeaponStance::TwoHandLeft => right_hand_button(left),
-        WeaponStance::OneHanded | WeaponStance::TwoHandRight => right_hand_button(right),
-    }
-}
-
-fn left_hand_button(cap: CatalystCapabilities, stance: WeaponStance) -> CastButton {
-    match stance {
-        // Two-handing a left-hand weapon (or drawing it on Torrent) uses the right-hand
-        // attack/strong-attack inputs in Elden Ring.
-        WeaponStance::TwoHandLeft => right_hand_button(cap),
-        WeaponStance::OneHanded | WeaponStance::TwoHandRight => {
-            if cap.is_weapon_catalyst {
+        WeaponStance::OneHanded => {
+            let left_button = if left.is_weapon_catalyst {
                 CastButton::LeftSkill
             } else {
                 CastButton::LeftLight
-            }
+            };
+            [on_r1_r2(right), Some((left, left_button))]
         }
+        WeaponStance::TwoHandRight => [on_r1_r2(right), None],
+        WeaponStance::TwoHandLeft => [on_r1_r2(left), None],
     }
+}
+
+/// Button of the first of `hands` that can cast `school`.
+fn first_casting_button(hands: [Option<ActiveHand>; 2], school: SpellSchool) -> Option<CastButton> {
+    hands
+        .into_iter()
+        .flatten()
+        .find(|(cap, _)| cap.can_cast(school))
+        .map(|(_, button)| button)
 }
 
 /// Resolves which in-game button should be injected to cast a spell of `school`.
@@ -158,7 +167,9 @@ fn left_hand_button(cap: CatalystCapabilities, stance: WeaponStance) -> CastButt
 /// In `CastHand::Auto` mode, returns `None` if no currently active hand can cast `school`
 /// (avoiding accidental melee swings or shields when no matching catalyst is active).
 /// Explicit overrides (`Right`, `Left`, `PerPad`) always return a button while still
-/// selecting heavy/skill inputs for weapon catalysts and respecting two-handed left stance.
+/// selecting heavy/skill inputs for weapon catalysts. While two-handing either weapon
+/// (`TwoHandRight` or `TwoHandLeft`), only that weapon is drawn and it is on `R1`/`R2`, so a
+/// right and a left preference both resolve to the two-handed weapon's `R1`/`R2` button.
 pub fn resolve_cast_button(
     hand_pref: CastHand,
     source_pad: PadSide,
@@ -167,39 +178,14 @@ pub fn resolve_cast_button(
     right: CatalystCapabilities,
     left: CatalystCapabilities,
 ) -> Option<CastButton> {
-    match hand_pref {
-        CastHand::Auto => match stance {
-            WeaponStance::OneHanded => {
-                if right.can_cast(school) {
-                    Some(right_hand_button(right))
-                } else if left.can_cast(school) {
-                    Some(left_hand_button(left, stance))
-                } else {
-                    None
-                }
-            }
-            WeaponStance::TwoHandRight => {
-                if right.can_cast(school) {
-                    Some(right_hand_button(right))
-                } else {
-                    None
-                }
-            }
-            WeaponStance::TwoHandLeft => {
-                if left.can_cast(school) {
-                    Some(left_hand_button(left, stance))
-                } else {
-                    None
-                }
-            }
-        },
-        CastHand::Right => Some(right_button_for_stance(stance, right, left)),
-        CastHand::Left => Some(left_hand_button(left, stance)),
-        CastHand::PerPad => match source_pad {
-            PadSide::Right => Some(right_button_for_stance(stance, right, left)),
-            PadSide::Left => Some(left_hand_button(left, stance)),
-        },
-    }
+    let hands = active_hands(stance, right, left);
+    let [r1_r2_hand, left_hand] = hands;
+    let hand = match (hand_pref, source_pad) {
+        (CastHand::Auto, _) => return first_casting_button(hands, school),
+        (CastHand::Right, _) | (CastHand::PerPad, PadSide::Right) => r1_r2_hand,
+        (CastHand::Left, _) | (CastHand::PerPad, PadSide::Left) => left_hand.or(r1_r2_hand),
+    };
+    hand.map(|(_, button)| button)
 }
 
 /// Returns the physical shoulder buttons (`R1`/`R2`/`L1`/`L2`) that trigger a spell cast for
@@ -211,20 +197,10 @@ pub fn active_cast_buttons(
     right: CatalystCapabilities,
     left: CatalystCapabilities,
 ) -> [Option<CastButton>; 2] {
-    match stance {
-        WeaponStance::OneHanded => [
-            right.can_cast_any().then(|| right_hand_button(right)),
-            left.can_cast_any().then(|| left_hand_button(left, stance)),
-        ],
-        WeaponStance::TwoHandRight => [
-            right.can_cast_any().then(|| right_hand_button(right)),
-            None,
-        ],
-        WeaponStance::TwoHandLeft => [
-            left.can_cast_any().then(|| left_hand_button(left, stance)),
-            None,
-        ],
-    }
+    active_hands(stance, right, left).map(|hand| {
+        hand.filter(|(cap, _)| cap.can_cast_any())
+            .map(|(_, button)| button)
+    })
 }
 
 /// Resolves which cast button to inject when intercepting heavy attack (`R2` / `StrongAttack`)
@@ -246,20 +222,14 @@ pub fn resolve_heavy_slot2_cast_button(
     left: CatalystCapabilities,
     slot2_school: SpellSchool,
 ) -> Option<CastButton> {
-    let r2_hand = match stance {
-        WeaponStance::TwoHandLeft => left,
-        WeaponStance::OneHanded | WeaponStance::TwoHandRight => right,
-    };
-    if !r2_hand.is_pure_catalyst() {
-        return None;
+    let hands = active_hands(stance, right, left);
+    // A pure catalyst on R2 is never a weapon catalyst, so its own cast button is `RightLight`.
+    match hands[0] {
+        Some((r2_hand, _)) if r2_hand.is_pure_catalyst() => {
+            first_casting_button(hands, slot2_school)
+        }
+        _ => None,
     }
-    if r2_hand.can_cast(slot2_school) {
-        return Some(CastButton::RightLight);
-    }
-    if stance == WeaponStance::OneHanded && left.can_cast(slot2_school) {
-        return Some(left_hand_button(left, stance));
-    }
-    None
 }
 
 #[cfg(test)]
@@ -287,52 +257,34 @@ mod tests {
         CatalystCapabilities::from_weapon_param(false, false, false, 3)
     }
 
+    /// `resolve_cast_button` in `CastHand::Auto` mode, where the source pad does not matter.
+    fn auto(
+        school: SpellSchool,
+        stance: WeaponStance,
+        right: CatalystCapabilities,
+        left: CatalystCapabilities,
+    ) -> Option<CastButton> {
+        resolve_cast_button(CastHand::Auto, PadSide::Right, school, stance, right, left)
+    }
+
     // Bugs caught: 0, False positives: 0
     #[test]
     fn auto_int_fth_staff_right_seal_left_picks_matching_hand() {
         assert_eq!(
-            resolve_cast_button(
-                CastHand::Auto,
-                PadSide::Right,
-                SpellSchool::Sorcery,
-                WeaponStance::OneHanded,
-                staff(),
-                seal(),
-            ),
+            auto(SpellSchool::Sorcery, WeaponStance::OneHanded, staff(), seal()),
             Some(CastButton::RightLight)
         );
         assert_eq!(
-            resolve_cast_button(
-                CastHand::Auto,
-                PadSide::Right,
-                SpellSchool::Incantation,
-                WeaponStance::OneHanded,
-                staff(),
-                seal(),
-            ),
+            auto(SpellSchool::Incantation, WeaponStance::OneHanded, staff(), seal()),
             Some(CastButton::LeftLight)
         );
         // Reversed hands (Seal Right, Staff Left)
         assert_eq!(
-            resolve_cast_button(
-                CastHand::Auto,
-                PadSide::Right,
-                SpellSchool::Sorcery,
-                WeaponStance::OneHanded,
-                seal(),
-                staff(),
-            ),
+            auto(SpellSchool::Sorcery, WeaponStance::OneHanded, seal(), staff()),
             Some(CastButton::LeftLight)
         );
         assert_eq!(
-            resolve_cast_button(
-                CastHand::Auto,
-                PadSide::Right,
-                SpellSchool::Incantation,
-                WeaponStance::OneHanded,
-                seal(),
-                staff(),
-            ),
+            auto(SpellSchool::Incantation, WeaponStance::OneHanded, seal(), staff()),
             Some(CastButton::RightLight)
         );
     }
@@ -354,25 +306,11 @@ mod tests {
         );
         // Staff of the Great Beyond in Left hand only -> L1 for both schools
         assert_eq!(
-            resolve_cast_button(
-                CastHand::Auto,
-                PadSide::Right,
-                SpellSchool::Sorcery,
-                WeaponStance::OneHanded,
-                plain_sword(),
-                dual_staff(),
-            ),
+            auto(SpellSchool::Sorcery, WeaponStance::OneHanded, plain_sword(), dual_staff()),
             Some(CastButton::LeftLight)
         );
         assert_eq!(
-            resolve_cast_button(
-                CastHand::Auto,
-                PadSide::Right,
-                SpellSchool::Incantation,
-                WeaponStance::OneHanded,
-                plain_sword(),
-                dual_staff(),
-            ),
+            auto(SpellSchool::Incantation, WeaponStance::OneHanded, plain_sword(), dual_staff()),
             Some(CastButton::LeftLight)
         );
     }
@@ -385,38 +323,17 @@ mod tests {
 
         // Right hand 1H -> R2
         assert_eq!(
-            resolve_cast_button(
-                CastHand::Auto,
-                PadSide::Right,
-                SpellSchool::Sorcery,
-                WeaponStance::OneHanded,
-                css,
-                seal(),
-            ),
+            auto(SpellSchool::Sorcery, WeaponStance::OneHanded, css, seal()),
             Some(CastButton::RightHeavy)
         );
         // Incantation still goes to Seal in Left hand (L1)
         assert_eq!(
-            resolve_cast_button(
-                CastHand::Auto,
-                PadSide::Right,
-                SpellSchool::Incantation,
-                WeaponStance::OneHanded,
-                css,
-                seal(),
-            ),
+            auto(SpellSchool::Incantation, WeaponStance::OneHanded, css, seal()),
             Some(CastButton::LeftLight)
         );
         // Left hand 1H -> L2 (Skill)
         assert_eq!(
-            resolve_cast_button(
-                CastHand::Auto,
-                PadSide::Right,
-                SpellSchool::Sorcery,
-                WeaponStance::OneHanded,
-                plain_sword(),
-                css,
-            ),
+            auto(SpellSchool::Sorcery, WeaponStance::OneHanded, plain_sword(), css),
             Some(CastButton::LeftSkill)
         );
         // Explicit Right override with weapon catalyst still injects R2 instead of thrusting R1
@@ -438,61 +355,31 @@ mod tests {
     fn two_handing_ignores_sheathed_hand_and_maps_left_2h_to_right_attacks() {
         // Two-handing right staff -> left seal is sheathed, so incantation skips instead of blocking
         assert_eq!(
-            resolve_cast_button(
-                CastHand::Auto,
-                PadSide::Right,
-                SpellSchool::Sorcery,
-                WeaponStance::TwoHandRight,
-                staff(),
-                seal(),
-            ),
+            auto(SpellSchool::Sorcery, WeaponStance::TwoHandRight, staff(), seal()),
             Some(CastButton::RightLight)
         );
         assert_eq!(
-            resolve_cast_button(
-                CastHand::Auto,
-                PadSide::Right,
-                SpellSchool::Incantation,
-                WeaponStance::TwoHandRight,
-                staff(),
-                seal(),
-            ),
+            auto(SpellSchool::Incantation, WeaponStance::TwoHandRight, staff(), seal()),
             None
         );
 
         // Two-handing left seal (or left seal drawn on Torrent) -> casts via R1, right staff sheathed
         assert_eq!(
-            resolve_cast_button(
-                CastHand::Auto,
-                PadSide::Right,
-                SpellSchool::Incantation,
-                WeaponStance::TwoHandLeft,
-                staff(),
-                seal(),
-            ),
+            auto(SpellSchool::Incantation, WeaponStance::TwoHandLeft, staff(), seal()),
             Some(CastButton::RightLight)
         );
         assert_eq!(
-            resolve_cast_button(
-                CastHand::Auto,
-                PadSide::Right,
-                SpellSchool::Sorcery,
-                WeaponStance::TwoHandLeft,
-                staff(),
-                seal(),
-            ),
+            auto(SpellSchool::Sorcery, WeaponStance::TwoHandLeft, staff(), seal()),
             None
         );
 
         // Two-handing left weapon catalyst -> casts via R2 (StrongAttack)
         assert_eq!(
-            resolve_cast_button(
-                CastHand::Auto,
-                PadSide::Right,
+            auto(
                 SpellSchool::Sorcery,
                 WeaponStance::TwoHandLeft,
                 plain_sword(),
-                carian_sorcery_sword(),
+                carian_sorcery_sword()
             ),
             Some(CastButton::RightHeavy)
         );
@@ -502,25 +389,11 @@ mod tests {
     #[test]
     fn auto_returns_none_when_no_matching_catalyst_is_active() {
         assert_eq!(
-            resolve_cast_button(
-                CastHand::Auto,
-                PadSide::Right,
-                SpellSchool::Sorcery,
-                WeaponStance::OneHanded,
-                plain_sword(),
-                seal(),
-            ),
+            auto(SpellSchool::Sorcery, WeaponStance::OneHanded, plain_sword(), seal()),
             None
         );
         assert_eq!(
-            resolve_cast_button(
-                CastHand::Auto,
-                PadSide::Right,
-                SpellSchool::Incantation,
-                WeaponStance::OneHanded,
-                plain_sword(),
-                plain_sword(),
-            ),
+            auto(SpellSchool::Incantation, WeaponStance::OneHanded, plain_sword(), plain_sword()),
             None
         );
     }
@@ -618,16 +491,48 @@ mod tests {
 
         // SpellSchool::Other in Auto mode matches any active catalyst (prefers Right).
         assert_eq!(
-            resolve_cast_button(
-                CastHand::Auto,
-                PadSide::Right,
-                SpellSchool::Other,
-                WeaponStance::OneHanded,
-                plain_sword(),
-                seal(),
-            ),
+            auto(SpellSchool::Other, WeaponStance::OneHanded, plain_sword(), seal()),
             Some(CastButton::LeftLight)
         );
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn explicit_left_overrides_in_two_handed_right_stance_use_the_right_weapon() {
+        // While two-handing the right weapon the left one is sheathed and L1/L2 are the right
+        // weapon's guard/skill, so every hand preference must cast with R1/R2.
+        // The sheathed left weapon (pure or weapon catalyst) must not affect the button.
+        for (right, left) in [
+            (staff(), seal()),
+            (staff(), carian_sorcery_sword()),
+            (carian_sorcery_sword(), seal()),
+        ] {
+            let expected = if right.is_weapon_catalyst {
+                CastButton::RightHeavy
+            } else {
+                CastButton::RightLight
+            };
+            for (hand_pref, source_pad) in [
+                (CastHand::Left, PadSide::Right),
+                (CastHand::Left, PadSide::Left),
+                (CastHand::PerPad, PadSide::Left),
+                (CastHand::PerPad, PadSide::Right),
+                (CastHand::Right, PadSide::Left),
+            ] {
+                assert_eq!(
+                    resolve_cast_button(
+                        hand_pref,
+                        source_pad,
+                        SpellSchool::Incantation,
+                        WeaponStance::TwoHandRight,
+                        right,
+                        left,
+                    ),
+                    Some(expected),
+                    "{hand_pref:?} from {source_pad:?} pad, right {right:?}, left {left:?}"
+                );
+            }
+        }
     }
 
     // Bugs caught: 0, False positives: 0
