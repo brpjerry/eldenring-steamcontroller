@@ -980,6 +980,7 @@ impl SpellWheelOverlay {
                     *cfg = ModConfig {
                         custom_spell_names: cfg.custom_spell_names.clone(),
                         custom_item_names: cfg.custom_item_names.clone(),
+                        custom_weapon_names: cfg.custom_weapon_names.clone(),
                         ..ModConfig::default()
                     };
                     *dirty = true;
@@ -1065,9 +1066,12 @@ impl SpellWheelOverlay {
                         snap.diag.use_item_vidx,
                     ));
                     ui.text(format!(
-                        "Last Action: {} | Goods FMG Names: {}",
-                        snap.diag.last_cast_summary, snap.diag.goods_names_loaded
+                        "Last Action: {} | FMG Names: Goods={} Weapons={}",
+                        snap.diag.last_cast_summary,
+                        snap.diag.goods_names_loaded,
+                        snap.diag.weapon_names_loaded,
                     ));
+                    ui.text(format!("Hardswap Routine: {}", snap.diag.hardswap_status));
                     let icon_stats = self.icons.stats();
                     ui.text(format!(
                         "Icons: {} GPU / {} decoded / {} queued / {} missing",
@@ -1161,6 +1165,48 @@ impl SpellWheelOverlay {
                                 && let Ok(mut m) = self.shared.manual_test_item.lock()
                             {
                                 *m = Some(item.compact_index);
+                            }
+                        }
+                    }
+
+                    if !snap.recent_weapons.is_empty() {
+                        ui.separator();
+                        ui.text(format!(
+                            "Recent Acquisition Weapons (top {}):",
+                            snap.recent_weapons.len()
+                        ));
+                        for wep in &snap.recent_weapons {
+                            let eq_tag = if wep.equipped_right_active {
+                                " [RH]"
+                            } else if wep.equipped_left_active {
+                                " [LH]"
+                            } else if wep.equipped_slot.is_some() {
+                                " [EQ]"
+                            } else {
+                                ""
+                            };
+                            ui.text(format!(
+                                "#{:02}{} [sort {}, inv {}, icon {:?}] {}",
+                                wep.compact_index + 1,
+                                eq_tag,
+                                wep.sort_id,
+                                wep.inventory_slot,
+                                wep.icon_id,
+                                wep.name,
+                            ));
+                            if snap.diag.hardswap_ready {
+                                ui.same_line();
+                                if ui.small_button(format!("Equip RH##wep_r_{}", wep.compact_index))
+                                    && let Ok(mut m) = self.shared.manual_test_hardswap.lock()
+                                {
+                                    *m = Some((wep.gaitem_handle, true));
+                                }
+                                ui.same_line();
+                                if ui.small_button(format!("Equip LH##wep_l_{}", wep.compact_index))
+                                    && let Ok(mut m) = self.shared.manual_test_hardswap.lock()
+                                {
+                                    *m = Some((wep.gaitem_handle, false));
+                                }
                             }
                         }
                     }
