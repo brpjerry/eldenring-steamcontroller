@@ -12,17 +12,23 @@
 //! 3. A separate non-blocking background writer thread opens a write handle to the active
 //!    Triton controller interface to emit discrete `0x82` haptic pulses aligned 1:1 with cast
 //!    events, falling back automatically to read-only operation if write access is unavailable.
+//!
+//! Every discovered interface gets a reader thread, and both backends are scanned each time.
+//! Which reader drives the pad state when several stream at once is decided by the ownership
+//! rule in `LiveHidState::apply_report` (`state.rs`).
 
 use std::collections::{HashMap, HashSet};
+use std::convert::Infallible;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread::Thread;
 use std::time::{Duration, Instant};
 
 use er_sc_core::{
-    HapticEvent, PadSample, ParsedReport, TRITON_HAPTIC_CMD_CLICK, TRITON_HAPTIC_CMD_TICK,
+    HapticEvent, ParsedReport, TRITON_HAPTIC_CMD_CLICK, TRITON_HAPTIC_CMD_TICK,
     VALVE_VENDOR_ID, encode_triton_haptic_command, frame_hid_output_report,
     haptic_strength_to_gain_db, is_supported_valve_pid, is_triton_pid, is_triton_puck,
     parse_hidraw_uevent, parse_report,
@@ -46,31 +52,39 @@ use windows::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Threading::{CreateEventW, ResetEvent};
 use windows::core::PCWSTR;
 
-use crate::state::{ActiveHapticTarget, HapticMessage, HapticRequest, SharedState};
+use crate::state::{
+    ActiveHapticTarget, HapticMessage, HapticRequest, HidEffect, ReaderRetry, SharedState,
+};
 
 const STALE_HOVER_TICK_MAX_AGE: Duration = Duration::from_millis(40);
 const CHARGE_LOCK_DOUBLE_PULSE_GAP: Duration = Duration::from_millis(45);
 const HAPTIC_WRITE_RETRY_BACKOFF: Duration = Duration::from_secs(5);
 
+/// Rescan interval while no reader is open, so a newly plugged controller attaches quickly.
+const SCAN_INTERVAL_IDLE: Duration = Duration::from_secs(2);
+/// Rescan interval while at least one reader is open. A reader exiting wakes the manager, so
+/// this only bounds how long an additional device waits to be noticed.
+const SCAN_INTERVAL_ATTACHED: Duration = Duration::from_secs(10);
+
 #[derive(Debug, Clone)]
 struct DiscoveredHidDevice {
-    path: String,
-    product_id: u16,
+    target: ActiveHapticTarget,
     report_len: usize,
-    output_report_len: usize,
-    is_win32_hid: bool,
     backend_label: &'static str,
 }
 
-impl DiscoveredHidDevice {
-    fn to_haptic_target(&self) -> ActiveHapticTarget {
-        ActiveHapticTarget {
-            path: self.path.clone(),
-            product_id: self.product_id,
-            output_report_len: self.output_report_len,
-            is_win32_hid: self.is_win32_hid,
-        }
-    }
+/// Manager-side bookkeeping for one discovered device path.
+#[derive(Default)]
+struct ReaderSlot {
+    /// A reader thread for the path is running.
+    open: bool,
+    retry: ReaderRetry,
+}
+
+type ReaderSlots = Arc<Mutex<HashMap<String, ReaderSlot>>>;
+
+fn lock_slots(slots: &ReaderSlots) -> MutexGuard<'_, HashMap<String, ReaderSlot>> {
+    slots.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Spawns the in-process HID manager thread (discovery, hotplug, passive report streaming)
@@ -81,21 +95,28 @@ pub fn spawn_hid_reader(shared: Arc<SharedState>) {
     if let Err(e) = std::thread::Builder::new()
         .name("er-sc-hid-mgr".to_string())
         .spawn(move || {
-            let active_paths: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+            let manager = std::thread::current();
+            let slots = ReaderSlots::default();
+            let mut known_win32_paths = HashSet::new();
             let mut last_logged_backend = String::new();
 
             loop {
-                let mut candidates = discover_win32_hid();
-                if candidates.is_empty() {
-                    candidates = discover_wine_hidraw();
-                }
+                // Both backends every scan: a controller Steam Input hides from `winebus` is
+                // only reachable through hidraw even while another one is visible to Win32.
+                // A device seen through both gets two readers, and the ownership rule in
+                // `LiveHidState::apply_report` lets only one of them drive the pad state.
+                let mut candidates = discover_win32_hid(&mut known_win32_paths);
+                candidates.extend(discover_wine_hidraw());
 
-                let backend_name = if let Some(first) = candidates.first() {
-                    first.backend_label.to_string()
-                } else if Path::new(r"Z:\sys\class\hidraw").is_dir() {
-                    "Wine-hidraw (no controller found)".to_string()
-                } else {
-                    "Win32-HID (no controller found)".to_string()
+                let backend_name = match (candidates.first(), candidates.last()) {
+                    (Some(first), Some(last)) if first.backend_label != last.backend_label => {
+                        format!("{} + {}", first.backend_label, last.backend_label)
+                    }
+                    (Some(first), _) => first.backend_label.to_string(),
+                    _ if Path::new(r"Z:\sys\class\hidraw").is_dir() => {
+                        "Wine-hidraw (no controller found)".to_string()
+                    }
+                    _ => "Win32-HID (no controller found)".to_string(),
                 };
 
                 if backend_name != last_logged_backend {
@@ -107,37 +128,43 @@ pub fn spawn_hid_reader(shared: Arc<SharedState>) {
                     last_logged_backend = backend_name.clone();
                 }
 
-                for dev in candidates {
-                    let already_open = active_paths
-                        .lock()
-                        .map(|s| s.contains(&dev.path))
-                        .unwrap_or(false);
-                    if already_open {
-                        continue;
-                    }
-
-                    let path = dev.path.clone();
-                    if let Ok(mut set) = active_paths.lock() {
-                        set.insert(path.clone());
-                    }
-
-                    if let Err(err) =
-                        spawn_device_reader(dev, shared.clone(), active_paths.clone())
-                    {
-                        if let Ok(mut set) = active_paths.lock() {
-                            set.remove(&path);
+                let now = Instant::now();
+                let open_count = {
+                    let mut slots_guard = lock_slots(&slots);
+                    // Retry state only matters while the device stays present.
+                    slots_guard.retain(|path, slot| {
+                        slot.open || candidates.iter().any(|dev| dev.target.path == *path)
+                    });
+                    for dev in candidates {
+                        let path = dev.target.path.clone();
+                        let slot = slots_guard.entry(path.clone()).or_default();
+                        if slot.open || !slot.retry.due(now) {
+                            continue;
                         }
-                        warn!(%path, "Could not start HID reader thread: {err}");
+                        slot.open = true;
+                        if let Err(err) =
+                            spawn_device_reader(dev, shared.clone(), slots.clone(), manager.clone())
+                        {
+                            slot.open = false;
+                            if slot.retry.record_failure(&err.to_string(), now) {
+                                warn!(%path, "Could not start HID reader thread: {err}");
+                            }
+                        }
                     }
-                }
-
-                let open_count = active_paths.lock().map(|s| s.len()).unwrap_or(0);
+                    slots_guard.values().filter(|slot| slot.open).count()
+                };
                 if let Ok(mut hid) = shared.hid.lock() {
                     hid.backend = backend_name;
                     hid.open_device_count = open_count;
                 }
 
-                std::thread::sleep(Duration::from_secs(2));
+                // A reader that exits unparks this thread, so a disconnect is followed by an
+                // immediate rescan instead of waiting out the attached interval.
+                std::thread::park_timeout(if open_count > 0 {
+                    SCAN_INTERVAL_ATTACHED
+                } else {
+                    SCAN_INTERVAL_IDLE
+                });
             }
         })
     {
@@ -148,56 +175,51 @@ pub fn spawn_hid_reader(shared: Arc<SharedState>) {
 fn spawn_device_reader(
     dev: DiscoveredHidDevice,
     shared: Arc<SharedState>,
-    active_paths: Arc<Mutex<HashSet<String>>>,
+    slots: ReaderSlots,
+    manager: Thread,
 ) -> std::io::Result<()> {
-    let thread_name = format!("er-sc-hid-{:04x}", dev.product_id);
+    let thread_name = format!("er-sc-hid-{:04x}", dev.target.product_id);
     std::thread::Builder::new()
         .name(thread_name)
         .spawn(move || {
-            if let Err(err) = run_device_read_loop(&dev, &shared) {
+            let path = &dev.target.path;
+            let started_at = Instant::now();
+            let Err(err) = run_device_read_loop(&dev, &shared, &slots);
+
+            let (error_changed, remaining) = {
+                let mut slots = lock_slots(&slots);
+                let slot = slots.entry(path.clone()).or_default();
+                slot.open = false;
+                let error_changed = slot.retry.record_failure(&err, started_at);
+                (error_changed, slots.values().filter(|slot| slot.open).count())
+            };
+            if error_changed {
                 warn!(
-                    path = %dev.path,
+                    %path,
                     backend = dev.backend_label,
                     error = %err,
-                    "HID reader stopped; will retry on next rescan"
+                    "HID reader stopped; retrying with backoff while the device stays present"
                 );
-                if let Ok(mut hid) = shared.hid.lock() {
-                    hid.last_error = Some(format!("{}: {err}", dev.path));
-                }
             }
 
-            if let Ok(mut set) = active_paths.lock() {
-                set.remove(&dev.path);
-            }
-            let remaining = active_paths.lock().map(|s| s.len()).unwrap_or(0);
-            let mut cleared_target = false;
-            if let Ok(mut hid) = shared.hid.lock() {
-                hid.open_device_count = remaining;
-                if hid.active_target.as_ref().is_some_and(|t| t.path == dev.path) {
-                    hid.active_target = None;
-                    cleared_target = true;
-                }
-                if remaining == 0 {
-                    hid.state.connected = false;
-                    hid.state.left = PadSample::default();
-                    hid.state.right = PadSample::default();
-                    hid.state.back_paddles = Default::default();
-                    hid.state.raw_buttons = 0;
-                    // Also clear any stale target left behind by another path once no readers remain.
-                    if hid.active_target.take().is_some() {
-                        cleared_target = true;
-                    }
-                }
-            }
-            if cleared_target {
-                shared.notify_haptics_disconnect();
-            }
+            let effect = shared.hid.lock().map_or(HidEffect::None, |mut hid| {
+                hid.last_error = Some(format!("{path}: {err}"));
+                hid.reader_exited(path, remaining)
+            });
+            shared.send_hid_effect(effect);
+            manager.unpark();
         })
         .map(|_| ())
 }
 
-fn run_device_read_loop(dev: &DiscoveredHidDevice, shared: &SharedState) -> Result<(), String> {
-    let wide_path = to_wide_null(&dev.path);
+/// Streams reports from `dev` into `shared.hid` until the device fails; the error says why.
+fn run_device_read_loop(
+    dev: &DiscoveredHidDevice,
+    shared: &SharedState,
+    slots: &ReaderSlots,
+) -> Result<Infallible, String> {
+    let path = &dev.target.path;
+    let wide_path = to_wide_null(path);
     let handle = unsafe {
         CreateFileW(
             PCWSTR(wide_path.as_ptr()),
@@ -219,8 +241,8 @@ fn run_device_read_loop(dev: &DiscoveredHidDevice, shared: &SharedState) -> Resu
     })?;
 
     info!(
-        path = %dev.path,
-        pid = format_args!("0x{:04x}", dev.product_id),
+        %path,
+        pid = format_args!("0x{:04x}", dev.target.product_id),
         backend = dev.backend_label,
         report_len = dev.report_len,
         "Attached to Steam Controller HID device (read-only)"
@@ -269,8 +291,9 @@ fn run_device_read_loop(dev: &DiscoveredHidDevice, shared: &SharedState) -> Resu
 
         if !logged_first_packet {
             logged_first_packet = true;
+            lock_slots(slots).entry(path.clone()).or_default().retry = ReaderRetry::default();
             info!(
-                path = %dev.path,
+                %path,
                 len = n,
                 report_id = format_args!("0x{:02x}", buf[0]),
                 "Receiving live HID reports from Steam Controller"
@@ -278,68 +301,18 @@ fn run_device_read_loop(dev: &DiscoveredHidDevice, shared: &SharedState) -> Resu
         }
 
         let report_id = if buf[0] == 0x00 && n > 1 { buf[1] } else { buf[0] };
-        let parsed = parse_report(dev.product_id, &buf[..n]);
+        let parsed = parse_report(dev.target.product_id, &buf[..n]);
+        if let ParsedReport::Wireless { connected } = parsed {
+            debug!(%path, connected, "Wireless link event");
+        }
 
-        let mut probe_haptics = false;
-        let mut disconnect_haptics = false;
-
-        if let Ok(mut hid) = shared.hid.lock() {
+        let now = Instant::now();
+        let effect = shared.hid.lock().map_or(HidEffect::None, |mut hid| {
             hid.total_reports = hid.total_reports.saturating_add(1);
             hid.last_report_id = Some(report_id);
-
-            match parsed {
-                ParsedReport::State {
-                    left,
-                    right,
-                    left_grip_touched,
-                    right_grip_touched,
-                    back_paddles,
-                    raw_buttons,
-                } => {
-                    hid.last_report_at = Some(Instant::now());
-                    hid.state.connected = true;
-                    hid.state.left = left;
-                    hid.state.right = right;
-                    hid.state.left_grip_touched = left_grip_touched;
-                    hid.state.right_grip_touched = right_grip_touched;
-                    hid.state.back_paddles = back_paddles;
-                    hid.state.raw_buttons = raw_buttons;
-                    if hid.active_target.is_none() {
-                        hid.active_target = Some(dev.to_haptic_target());
-                        probe_haptics = true;
-                    }
-                }
-                ParsedReport::Wireless { connected } => {
-                    debug!(path = %dev.path, connected, "Wireless link event");
-                    if connected {
-                        hid.state.connected = true;
-                        if hid.active_target.is_none() {
-                            hid.active_target = Some(dev.to_haptic_target());
-                            probe_haptics = true;
-                        }
-                    } else if hid
-                        .active_target
-                        .as_ref()
-                        .is_none_or(|t| t.path == dev.path)
-                    {
-                        hid.state.connected = false;
-                        hid.state.left = PadSample::default();
-                        hid.state.right = PadSample::default();
-                        hid.state.back_paddles = Default::default();
-                        hid.state.raw_buttons = 0;
-                        hid.active_target = None;
-                        disconnect_haptics = true;
-                    }
-                }
-                ParsedReport::Ignored => {}
-            }
-        }
-
-        if probe_haptics {
-            shared.probe_haptics();
-        } else if disconnect_haptics {
-            shared.notify_haptics_disconnect();
-        }
+            hid.apply_report(&dev.target, parsed, now)
+        });
+        shared.send_hid_effect(effect);
     };
 
     unsafe {
@@ -350,9 +323,12 @@ fn run_device_read_loop(dev: &DiscoveredHidDevice, shared: &SharedState) -> Resu
     result
 }
 
-/// Discovers Valve vendor HID interfaces via native Windows SetupAPI + HidD.
-fn discover_win32_hid() -> Vec<DiscoveredHidDevice> {
+/// Discovers Valve vendor HID interfaces via native Windows SetupAPI + HidD. `known_paths`
+/// carries the Valve interface paths seen by the previous scan, so each interface is only
+/// logged when it appears.
+fn discover_win32_hid(known_paths: &mut HashSet<String>) -> Vec<DiscoveredHidDevice> {
     let mut found = Vec::new();
+    let mut seen_paths = HashSet::new();
 
     let hid_guid = unsafe { HidD_GetHidGuid() };
     let Ok(dev_info) = (unsafe {
@@ -436,19 +412,21 @@ fn discover_win32_hid() -> Vec<DiscoveredHidDevice> {
             continue;
         }
 
-        if let Some(dev) = probe_win32_hid_path(&path) {
+        if let Some(dev) = probe_win32_hid_path(&path, !known_paths.contains(&path)) {
             found.push(dev);
         }
+        seen_paths.insert(path);
     }
 
     unsafe {
         let _ = SetupDiDestroyDeviceInfoList(dev_info);
     }
 
+    *known_paths = seen_paths;
     found
 }
 
-fn probe_win32_hid_path(path: &str) -> Option<DiscoveredHidDevice> {
+fn probe_win32_hid_path(path: &str, log_interface: bool) -> Option<DiscoveredHidDevice> {
     let wide = to_wide_null(path);
     // Open with dwDesiredAccess = 0 first to query attributes & caps safely (works even
     // for mouse/keyboard interfaces without triggering access-denied errors).
@@ -465,14 +443,18 @@ fn probe_win32_hid_path(path: &str) -> Option<DiscoveredHidDevice> {
     }
     .ok()?;
 
-    let result = inspect_win32_hid_handle(handle, path);
+    let result = inspect_win32_hid_handle(handle, path, log_interface);
     unsafe {
         let _ = CloseHandle(handle);
     }
     result
 }
 
-fn inspect_win32_hid_handle(handle: HANDLE, path: &str) -> Option<DiscoveredHidDevice> {
+fn inspect_win32_hid_handle(
+    handle: HANDLE,
+    path: &str,
+    log_interface: bool,
+) -> Option<DiscoveredHidDevice> {
     let mut attrs = HIDD_ATTRIBUTES {
         Size: std::mem::size_of::<HIDD_ATTRIBUTES>() as u32,
         ..Default::default()
@@ -498,15 +480,17 @@ fn inspect_win32_hid_handle(handle: HANDLE, path: &str) -> Option<DiscoveredHidD
         return None;
     }
 
-    debug!(
-        path,
-        pid = format_args!("0x{:04x}", attrs.ProductID),
-        usage_page = format_args!("0x{:04x}", caps.UsagePage),
-        usage = format_args!("0x{:04x}", caps.Usage),
-        input_len = caps.InputReportByteLength,
-        output_len = caps.OutputReportByteLength,
-        "Found Win32 Valve HID interface"
-    );
+    if log_interface {
+        debug!(
+            path,
+            pid = format_args!("0x{:04x}", attrs.ProductID),
+            usage_page = format_args!("0x{:04x}", caps.UsagePage),
+            usage = format_args!("0x{:04x}", caps.Usage),
+            input_len = caps.InputReportByteLength,
+            output_len = caps.OutputReportByteLength,
+            "Found Win32 Valve HID interface"
+        );
+    }
 
     // Only read Valve vendor-defined HID input report interfaces (skip lizard mouse/keyboard
     // and feature-only collections that cannot deliver input reports).
@@ -515,17 +499,19 @@ fn inspect_win32_hid_handle(handle: HANDLE, path: &str) -> Option<DiscoveredHidD
     }
 
     Some(DiscoveredHidDevice {
-        path: path.to_string(),
-        product_id: attrs.ProductID,
+        target: ActiveHapticTarget {
+            path: path.to_string(),
+            product_id: attrs.ProductID,
+            output_report_len: caps.OutputReportByteLength as usize,
+            is_win32_hid: true,
+        },
         report_len: (caps.InputReportByteLength as usize).max(65),
-        output_report_len: caps.OutputReportByteLength as usize,
-        is_win32_hid: true,
         backend_label: "Win32-HID",
     })
 }
 
-/// Wine / Proton fallback: discovers Valve controllers via `Z:\sys\class\hidraw`
-/// and maps them to `Z:\dev\hidrawN` (opened via Win32 `CreateFileW`).
+/// Wine / Proton: discovers Valve controllers via `Z:\sys\class\hidraw` and maps them to
+/// `Z:\dev\hidrawN` (opened via Win32 `CreateFileW`). Empty on native Windows.
 fn discover_wine_hidraw() -> Vec<DiscoveredHidDevice> {
     let mut found = Vec::new();
     let sys_hidraw = Path::new(r"Z:\sys\class\hidraw");
@@ -563,16 +549,18 @@ fn discover_wine_hidraw() -> Vec<DiscoveredHidDevice> {
         }
 
         found.push(DiscoveredHidDevice {
-            path: format!(r"Z:\dev\{name_str}"),
-            product_id: info.product_id,
+            target: ActiveHapticTarget {
+                path: format!(r"Z:\dev\{name_str}"),
+                product_id: info.product_id,
+                output_report_len: 64,
+                is_win32_hid: false,
+            },
             report_len: 64,
-            output_report_len: 64,
-            is_win32_hid: false,
             backend_label: "Wine-hidraw",
         });
     }
 
-    found.sort_by(|a, b| a.path.cmp(&b.path));
+    found.sort_by(|a, b| a.target.path.cmp(&b.target.path));
     found
 }
 
@@ -622,6 +610,11 @@ fn spawn_haptic_worker(shared: Arc<SharedState>) {
                     }
                     HapticMessage::Trigger(req) => {
                         if !shared.config.lock().is_ok_and(|c| c.haptics_enabled) {
+                            // The `CloseHandle` sent when haptics were disabled is dropped if
+                            // the queue was full, so a late pulse closes the handle as well.
+                            close_cached_handle(&mut cached);
+                            write_verified = false;
+                            set_haptics_status(&shared, false, "Disabled (read-only)");
                             continue;
                         }
                         if req.event == HapticEvent::HoverTick

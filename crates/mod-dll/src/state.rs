@@ -3,11 +3,11 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use er_sc_core::{
-    BackPaddles, CatalystCapabilities, HapticEvent, PadSample, PadSide, SprintState, TouchpadState,
-    WeaponStance,
+    BackPaddles, CatalystCapabilities, HapticEvent, PadSample, PadSide, ParsedReport, SprintState,
+    TouchpadState, WeaponStance, is_triton_pid,
 };
 
 use crate::config::ModConfig;
@@ -15,7 +15,17 @@ use crate::items::EquippedConsumableInfo;
 use crate::spells::AttunedSpellInfo;
 use crate::weapons::HardswapWeaponInfo;
 
-/// Active controller HID interface currently delivering live reports (targeted by haptic output).
+/// How long the owning device may go without a `State` report before another streaming device
+/// may take ownership from it.
+pub const OWNER_SILENCE_TAKEOVER: Duration = Duration::from_secs(1);
+
+/// First retry delay for a HID device path whose reader failed; doubles per consecutive failure.
+pub const READER_RETRY_MIN: Duration = Duration::from_secs(2);
+/// Upper bound of the reader retry delay.
+pub const READER_RETRY_MAX: Duration = Duration::from_secs(60);
+
+/// One controller HID interface with a reader thread. The interface that owns the live pad
+/// state (`LiveHidState::active_target`) is also the one targeted by haptic output.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActiveHapticTarget {
     pub path: String,
@@ -169,6 +179,133 @@ impl Default for LiveHidState {
     }
 }
 
+/// What the caller must tell the haptic writer after a `LiveHidState` transition, once it has
+/// dropped the `hid` lock (`SharedState::send_hid_effect`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub enum HidEffect {
+    None,
+    /// A new device owns the pad state: retarget the write handle.
+    Probe,
+    /// Ownership was released: close the write handle.
+    Disconnect,
+}
+
+impl LiveHidState {
+    /// Applies one parsed report read from `src` at `now`.
+    ///
+    /// Ownership rule: `active_target` is the owner, and only the owner's `State` reports
+    /// reach `state`. A `State` report makes `src` the owner when there is no owner, when
+    /// `src` is a Triton and the owner is not, or when the owner has sent no `State` report
+    /// for `OWNER_SILENCE_TAKEOVER`. Ownership is released, resetting `state`, by the owner's
+    /// wireless disconnect report and by its reader exiting (`reader_exited`). Every other
+    /// report is ignored.
+    pub fn apply_report(
+        &mut self,
+        src: &ActiveHapticTarget,
+        parsed: ParsedReport,
+        now: Instant,
+    ) -> HidEffect {
+        let is_owner = self.owns(&src.path);
+        match parsed {
+            ParsedReport::State {
+                left,
+                right,
+                left_grip_touched,
+                right_grip_touched,
+                back_paddles,
+                raw_buttons,
+            } => {
+                let claims = !is_owner
+                    && self.active_target.as_ref().is_none_or(|owner| {
+                        (is_triton_pid(src.product_id) && !is_triton_pid(owner.product_id))
+                            || self.last_report_at.is_none_or(|at| {
+                                now.duration_since(at) >= OWNER_SILENCE_TAKEOVER
+                            })
+                    });
+                if !is_owner && !claims {
+                    return HidEffect::None;
+                }
+                self.state = TouchpadState {
+                    connected: true,
+                    left_grip_touched,
+                    right_grip_touched,
+                    back_paddles,
+                    raw_buttons,
+                    left,
+                    right,
+                };
+                self.last_report_at = Some(now);
+                if claims {
+                    self.active_target = Some(src.clone());
+                    HidEffect::Probe
+                } else {
+                    HidEffect::None
+                }
+            }
+            ParsedReport::Wireless { connected: false } if is_owner => self.release_owner(),
+            ParsedReport::Wireless { .. } | ParsedReport::Ignored => HidEffect::None,
+        }
+    }
+
+    /// Records that the reader for `path` exited, leaving `remaining` readers open, and
+    /// releases ownership if that reader was the owner's.
+    pub fn reader_exited(&mut self, path: &str, remaining: usize) -> HidEffect {
+        self.open_device_count = remaining;
+        if self.owns(path) {
+            self.release_owner()
+        } else {
+            HidEffect::None
+        }
+    }
+
+    fn owns(&self, path: &str) -> bool {
+        self.active_target.as_ref().is_some_and(|t| t.path == path)
+    }
+
+    /// Returns to the disconnected state: no owner, nothing touched or held.
+    fn release_owner(&mut self) -> HidEffect {
+        self.active_target = None;
+        self.state = TouchpadState::default();
+        HidEffect::Disconnect
+    }
+}
+
+/// Retry backoff for one HID device path, kept by the HID manager across reader threads.
+/// Replaced with `ReaderRetry::default()` once a reader for the path delivers a report.
+#[derive(Debug, Default)]
+pub struct ReaderRetry {
+    /// Delay applied after the latest failure; zero until the first one.
+    delay: Duration,
+    retry_after: Option<Instant>,
+    last_error: Option<String>,
+}
+
+impl ReaderRetry {
+    /// Whether the manager may start another reader for this path at `now`.
+    pub fn due(&self, now: Instant) -> bool {
+        self.retry_after.is_none_or(|at| now >= at)
+    }
+
+    /// Records that the reader started at `started_at` failed with `error`, and schedules the
+    /// next attempt `READER_RETRY_MIN` after that start, doubling per consecutive failure up to
+    /// `READER_RETRY_MAX`. Returns whether `error` differs from the previous failure's text,
+    /// which is when the caller should log it.
+    pub fn record_failure(&mut self, error: &str, started_at: Instant) -> bool {
+        self.delay = if self.delay.is_zero() {
+            READER_RETRY_MIN
+        } else {
+            self.delay.saturating_mul(2).min(READER_RETRY_MAX)
+        };
+        self.retry_after = Some(started_at + self.delay);
+        let changed = self.last_error.as_deref() != Some(error);
+        if changed {
+            self.last_error = Some(error.to_string());
+        }
+        changed
+    }
+}
+
 /// Shared state coordinated across the HID threads, game tick thread, and ImGui render thread.
 pub struct SharedState {
     pub config_path: PathBuf,
@@ -255,8 +392,267 @@ impl SharedState {
         let _ = self.haptic_tx.try_send(HapticMessage::CloseHandle);
     }
 
-    /// Notifies the haptic writer thread to close any cached handle after controller disconnect.
-    pub fn notify_haptics_disconnect(&self) {
-        let _ = self.haptic_tx.try_send(HapticMessage::Disconnect);
+    /// Forwards the outcome of a `LiveHidState` transition to the haptic writer thread. Call it
+    /// after dropping the `hid` lock.
+    pub fn send_hid_effect(&self, effect: HidEffect) {
+        match effect {
+            HidEffect::None => {}
+            HidEffect::Probe => self.probe_haptics(),
+            HidEffect::Disconnect => {
+                let _ = self.haptic_tx.try_send(HapticMessage::Disconnect);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use er_sc_core::triton::{PID_STEAM_DECK, PID_TRITON_PUCK, PID_TRITON_WIRED};
+
+    use super::*;
+
+    fn device(path: &str, product_id: u16) -> ActiveHapticTarget {
+        ActiveHapticTarget {
+            path: path.to_string(),
+            product_id,
+            output_report_len: 64,
+            is_win32_hid: false,
+        }
+    }
+
+    /// A `State` report with everything held, told apart by `raw_buttons`.
+    fn held(raw_buttons: u32) -> ParsedReport {
+        let pad = PadSample {
+            touched: true,
+            clicked: true,
+            x: 0.5,
+            y: -0.5,
+            pressure: 1.0,
+        };
+        ParsedReport::State {
+            left: pad,
+            right: pad,
+            left_grip_touched: true,
+            right_grip_touched: true,
+            back_paddles: BackPaddles {
+                l4: true,
+                l5: true,
+                r4: true,
+                r5: true,
+            },
+            raw_buttons,
+        }
+    }
+
+    fn owner_path(hid: &LiveHidState) -> Option<&str> {
+        hid.active_target.as_ref().map(|t| t.path.as_str())
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn first_state_report_claims_ownership_and_later_ones_only_update() {
+        let t0 = Instant::now();
+        let triton = device("a", PID_TRITON_WIRED);
+        let mut hid = LiveHidState::default();
+
+        assert_eq!(hid.apply_report(&triton, ParsedReport::Ignored, t0), HidEffect::None);
+        assert_eq!(
+            hid.apply_report(&triton, ParsedReport::Wireless { connected: true }, t0),
+            HidEffect::None
+        );
+        assert_eq!(hid.active_target, None);
+        assert_eq!(hid.state, TouchpadState::default());
+
+        assert_eq!(hid.apply_report(&triton, held(1), t0), HidEffect::Probe);
+        assert_eq!(hid.active_target.as_ref(), Some(&triton));
+        assert!(hid.state.connected && hid.state.left.clicked && hid.state.right_grip_touched);
+        assert_eq!(hid.last_report_at, Some(t0));
+
+        let t1 = t0 + Duration::from_millis(4);
+        assert_eq!(hid.apply_report(&triton, held(2), t1), HidEffect::None);
+        assert_eq!(hid.state.raw_buttons, 2);
+        assert_eq!(hid.last_report_at, Some(t1));
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn claim_rule_covers_every_owner_source_and_silence_combination() {
+        let t0 = Instant::now();
+        for owner_pid in [None, Some(PID_TRITON_WIRED), Some(PID_STEAM_DECK)] {
+            for src_pid in [PID_TRITON_PUCK, PID_STEAM_DECK] {
+                for owner_silent in [false, true] {
+                    let mut hid = LiveHidState::default();
+                    if let Some(pid) = owner_pid {
+                        let _ = hid.apply_report(&device("owner", pid), held(1), t0);
+                    }
+                    let gap = if owner_silent {
+                        OWNER_SILENCE_TAKEOVER
+                    } else {
+                        OWNER_SILENCE_TAKEOVER - Duration::from_millis(1)
+                    };
+                    let src = device("src", src_pid);
+                    let effect = hid.apply_report(&src, held(2), t0 + gap);
+
+                    let preempts = owner_pid == Some(PID_STEAM_DECK) && src_pid == PID_TRITON_PUCK;
+                    let claims = owner_pid.is_none() || preempts || owner_silent;
+                    let case = format!("owner {owner_pid:?}, src {src_pid:#06x}, {owner_silent}");
+                    if claims {
+                        assert_eq!(effect, HidEffect::Probe, "{case}");
+                        assert_eq!(owner_path(&hid), Some("src"), "{case}");
+                        assert_eq!(hid.state.raw_buttons, 2, "{case}");
+                        assert_eq!(hid.last_report_at, Some(t0 + gap), "{case}");
+                    } else {
+                        assert_eq!(effect, HidEffect::None, "{case}");
+                        assert_eq!(owner_path(&hid), Some("owner"), "{case}");
+                        assert_eq!(hid.state.raw_buttons, 1, "{case}");
+                        assert_eq!(hid.last_report_at, Some(t0), "{case}");
+                    }
+                }
+            }
+        }
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn interleaved_reports_from_two_devices_never_mix() {
+        let t0 = Instant::now();
+        let (a, b) = (device("a", PID_TRITON_PUCK), device("b", PID_TRITON_PUCK));
+        let untouched = ParsedReport::State {
+            left: PadSample::default(),
+            right: PadSample::default(),
+            left_grip_touched: false,
+            right_grip_touched: false,
+            back_paddles: BackPaddles::default(),
+            raw_buttons: 0,
+        };
+        let mut hid = LiveHidState::default();
+        let _ = hid.apply_report(&a, held(7), t0);
+
+        // Both stream for well over the takeover bound; `b` never gets a turn because `a`
+        // is never silent.
+        for ms in (4..3000).step_by(4) {
+            let now = t0 + Duration::from_millis(ms);
+            assert_eq!(hid.apply_report(&b, untouched, now), HidEffect::None);
+            assert!(hid.state.left.touched, "non-owner report leaked at {ms} ms");
+            assert_eq!(hid.apply_report(&a, held(7), now), HidEffect::None);
+        }
+        assert_eq!(owner_path(&hid), Some("a"));
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn triton_preempts_legacy_owner_but_not_the_reverse() {
+        let t0 = Instant::now();
+        let (deck, triton) = (device("deck", PID_STEAM_DECK), device("triton", PID_TRITON_WIRED));
+        let mut hid = LiveHidState::default();
+
+        assert_eq!(hid.apply_report(&deck, held(1), t0), HidEffect::Probe);
+        assert_eq!(hid.apply_report(&triton, held(2), t0), HidEffect::Probe);
+        assert_eq!(hid.active_target.as_ref(), Some(&triton));
+        assert_eq!(hid.apply_report(&deck, held(1), t0), HidEffect::None);
+        assert_eq!(hid.state.raw_buttons, 2);
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn owner_reader_exit_resets_state_while_other_readers_stay_open() {
+        let t0 = Instant::now();
+        let (a, b) = (device("a", PID_TRITON_PUCK), device("b", PID_TRITON_PUCK));
+        let mut hid = LiveHidState::default();
+        let _ = hid.apply_report(&a, held(1), t0);
+
+        assert_eq!(hid.reader_exited("b", 4), HidEffect::None);
+        assert_eq!(hid.open_device_count, 4);
+        assert_eq!(owner_path(&hid), Some("a"));
+        assert!(hid.state.connected);
+
+        assert_eq!(hid.reader_exited("a", 3), HidEffect::Disconnect);
+        assert_eq!(hid.open_device_count, 3);
+        assert_eq!(hid.active_target, None);
+        // Everything is cleared, grips and paddles included.
+        assert_eq!(hid.state, TouchpadState::default());
+
+        // A remaining device takes over with its next report, without waiting out the
+        // silence bound.
+        assert_eq!(hid.apply_report(&b, held(2), t0), HidEffect::Probe);
+        assert_eq!(owner_path(&hid), Some("b"));
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn wireless_disconnect_releases_only_when_sent_by_the_owner() {
+        let t0 = Instant::now();
+        let (a, b) = (device("a", PID_TRITON_PUCK), device("b", PID_TRITON_PUCK));
+        let gone = ParsedReport::Wireless { connected: false };
+        let mut hid = LiveHidState::default();
+
+        assert_eq!(hid.apply_report(&b, gone, t0), HidEffect::None);
+
+        let _ = hid.apply_report(&a, held(1), t0);
+        assert_eq!(hid.apply_report(&b, gone, t0), HidEffect::None);
+        assert_eq!(owner_path(&hid), Some("a"));
+        assert_eq!(hid.state.raw_buttons, 1);
+
+        assert_eq!(hid.apply_report(&a, gone, t0), HidEffect::Disconnect);
+        assert_eq!(hid.active_target, None);
+        assert_eq!(hid.state, TouchpadState::default());
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn preempted_owner_reclaims_after_the_new_owner_goes_silent() {
+        let t0 = Instant::now();
+        let (deck, triton) = (device("deck", PID_STEAM_DECK), device("triton", PID_TRITON_WIRED));
+        let mut hid = LiveHidState::default();
+        let _ = hid.apply_report(&deck, held(1), t0);
+        let _ = hid.apply_report(&triton, held(2), t0);
+
+        let early = t0 + OWNER_SILENCE_TAKEOVER / 2;
+        assert_eq!(hid.apply_report(&deck, held(1), early), HidEffect::None);
+        assert_eq!(hid.state.raw_buttons, 2);
+
+        let late = t0 + OWNER_SILENCE_TAKEOVER;
+        assert_eq!(hid.apply_report(&deck, held(1), late), HidEffect::Probe);
+        assert_eq!(hid.active_target.as_ref(), Some(&deck));
+        assert_eq!(hid.state.raw_buttons, 1);
+
+        // The Triton preempts again as soon as it reports.
+        assert_eq!(hid.apply_report(&triton, held(2), late), HidEffect::Probe);
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn reader_retry_doubles_from_min_to_max_and_resets() {
+        let t0 = Instant::now();
+        let mut retry = ReaderRetry::default();
+        assert!(retry.due(t0));
+
+        for secs in [2, 4, 8, 16, 32, 60, 60] {
+            let _ = retry.record_failure("CreateFileW failed", t0);
+            let delay = Duration::from_secs(secs);
+            assert!(!retry.due(t0 + delay - Duration::from_millis(1)), "{secs} s");
+            assert!(retry.due(t0 + delay), "{secs} s");
+        }
+
+        retry = ReaderRetry::default();
+        assert!(retry.due(t0));
+        let _ = retry.record_failure("CreateFileW failed", t0);
+        assert!(retry.due(t0 + READER_RETRY_MIN));
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn reader_retry_reports_only_changed_error_text() {
+        let t0 = Instant::now();
+        let mut retry = ReaderRetry::default();
+        assert!(retry.record_failure("CreateFileW failed", t0));
+        assert!(!retry.record_failure("CreateFileW failed", t0));
+        assert!(retry.record_failure("ReadFile failed", t0));
+        assert!(!retry.record_failure("ReadFile failed", t0));
+        assert!(retry.record_failure("CreateFileW failed", t0));
+
+        // A reader that delivered a report starts over, so the next failure is logged again.
+        retry = ReaderRetry::default();
+        assert!(retry.record_failure("CreateFileW failed", t0));
     }
 }
