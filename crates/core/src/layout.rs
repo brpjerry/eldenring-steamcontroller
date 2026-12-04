@@ -760,7 +760,8 @@ pub struct PadOverlayActivity {
 /// 2. An actively executing (`casting` / `using`) pad beats a merely touched or fading pad.
 /// 3. An actively touched pad beats a fading pad. When both eligible pads are touched:
 ///    - Same category (`Spells` + `SpellOverflow`, etc.): Primary beats Overflow (ties favor Right).
-///    - Distinct categories (`Spells` + `Consumables`): higher `last_touch_seq` wins (ties favor Right).
+///    - Distinct categories (`Spells` + `Consumables`): higher `last_touch_seq` wins (ties favor a
+///      Primary pad over an Overflow pad, then Right).
 /// 4. During post-release fade-out, whichever eligible pad has the higher remaining `fade_alpha`
 ///    wins (ties favor the higher-precedence pad).
 pub fn select_shared_overlay_pad(
@@ -794,7 +795,7 @@ pub fn select_shared_overlay_pad(
         )
     };
 
-    // 1. Actively executing (casting / using item) wins over merely touched or fading pads.
+    // 2. Actively executing (casting / using item) wins over merely touched or fading pads.
     if p_elig && p.acting {
         return Some((primary, base_opacity));
     }
@@ -802,7 +803,7 @@ pub fn select_shared_overlay_pad(
         return Some((secondary, base_opacity));
     }
 
-    // 2. Actively touched beats fading.
+    // 3. Actively touched beats fading.
     let p_touched = p_elig && p.touched;
     let s_touched = s_elig && s.touched;
     match (p_touched, s_touched) {
@@ -819,7 +820,7 @@ pub fn select_shared_overlay_pad(
         (false, false) => {}
     }
 
-    // 3. Post-release fade-out: highest remaining fade alpha wins (ties go to primary).
+    // 4. Post-release fade-out: highest remaining fade alpha wins (ties go to primary).
     let p_fade = (p_elig && p.fade_alpha > 0.01).then_some(p.fade_alpha);
     let s_fade = (s_elig && s.fade_alpha > 0.01).then_some(s.fade_alpha);
     match (p_fade, s_fade) {
@@ -829,6 +830,54 @@ pub fn select_shared_overlay_pad(
         (None, Some(sa)) => Some((secondary, sa)),
         (None, None) => None,
     }
+}
+
+/// Clamps a trackpad overlay's screen center so neither the rounded pad border nor any
+/// overhanging slot icons (including their flush bottom captions) clip outside the viewport.
+///
+/// Leaves `center` completely unchanged whenever the wheel and its icons already fit inside
+/// `[edge_margin, disp - edge_margin]`, preserving pixel-exact HUD slot alignment where room exists.
+pub fn clamp_wheel_center_to_viewport(
+    center: [f32; 2],
+    half: f32,
+    icon_layout: &PadIconLayout,
+    disp_w: f32,
+    disp_h: f32,
+    scale: f32,
+) -> [f32; 2] {
+    let icon_r = icon_layout.base_side * 0.5;
+    let mut ext_left = half;
+    let mut ext_right = half;
+    let mut ext_top = half;
+    let mut ext_bottom = half;
+    for &[ox, oy] in &icon_layout.offsets {
+        ext_left = ext_left.max(-ox + icon_r);
+        ext_right = ext_right.max(ox + icon_r);
+        ext_top = ext_top.max(-oy + icon_r);
+        ext_bottom = ext_bottom.max(oy + icon_r);
+    }
+
+    let edge_pad = 4.0 * scale.max(0.5);
+    let min_x = ext_left + edge_pad;
+    let max_x = disp_w - ext_right - edge_pad;
+    let min_y = ext_top + edge_pad;
+    let max_y = disp_h - ext_bottom - edge_pad;
+
+    let clamped_x = if min_x <= max_x {
+        center[0].clamp(min_x, max_x)
+    } else if disp_w > 0.0 {
+        disp_w * 0.5
+    } else {
+        center[0]
+    };
+    let clamped_y = if min_y <= max_y {
+        center[1].clamp(min_y, max_y)
+    } else if disp_h > 0.0 {
+        disp_h * 0.5
+    } else {
+        center[1]
+    };
+    [clamped_x, clamped_y]
 }
 
 /// Computed screen placement for an overlay's vignette banner (below the wheel by default,
@@ -844,6 +893,9 @@ pub struct BannerPlacement {
 /// Places a vignette banner horizontally clamped inside the viewport and vertically below
 /// `content_max_y` unless clamping against the bottom screen edge would overlap `content_max_y`,
 /// in which case it flips cleanly above `content_min_y`.
+///
+/// `flip_check_h` should be the banner's full titled height so whether the banner sits above
+/// or below the wheel never jumps when a hovered title appears or disappears.
 #[allow(clippy::too_many_arguments)]
 pub fn compute_banner_placement(
     wheel_center_x: f32,
@@ -851,6 +903,7 @@ pub fn compute_banner_placement(
     content_max_y: f32,
     banner_w: f32,
     banner_h: f32,
+    flip_check_h: f32,
     disp_w: f32,
     disp_h: f32,
     scale: f32,
@@ -867,8 +920,9 @@ pub fn compute_banner_placement(
     let below_y = content_max_y + gap + banner_h * 0.5;
     let max_y = disp_h - banner_h * 0.5 - edge_pad;
     let min_y = banner_h * 0.5 + edge_pad;
+    let check_h = flip_check_h.max(banner_h);
 
-    if disp_h <= banner_h + edge_pad * 2.0 {
+    if disp_h <= check_h + edge_pad * 2.0 {
         return BannerPlacement {
             center_x,
             center_y: below_y,
@@ -876,12 +930,12 @@ pub fn compute_banner_placement(
         };
     }
 
-    let clamped_below_y = below_y.min(max_y);
-    let below_top = clamped_below_y - banner_h * 0.5;
-    if below_top >= content_max_y + 2.0 * scale {
+    let check_below_y = (content_max_y + gap + check_h * 0.5).min(disp_h - check_h * 0.5 - edge_pad);
+    let check_below_top = check_below_y - check_h * 0.5;
+    if check_below_top >= content_max_y + 2.0 * scale {
         BannerPlacement {
             center_x,
-            center_y: clamped_below_y,
+            center_y: below_y.min(max_y),
             placed_above: false,
         }
     } else {
@@ -1988,6 +2042,125 @@ mod tests {
             ),
             Some((PadSide::Right, 0.92))
         );
+        // Cross-category with Left as Primary (Consumables) and Right as Overflow (SpellOverflow):
+        // higher last_touch_seq still wins, and equal sequence ties favor the Primary (Left) pad.
+        assert_eq!(
+            select_shared_overlay_pad(
+                PadAssignment::Consumables,
+                PadAssignment::SpellOverflow,
+                PadOverlayActivity {
+                    has_items: true,
+                    touched: true,
+                    acting: false,
+                    fade_alpha: 0.92,
+                    last_touch_seq: 2,
+                },
+                PadOverlayActivity {
+                    has_items: true,
+                    touched: true,
+                    acting: false,
+                    fade_alpha: 0.92,
+                    last_touch_seq: 9,
+                },
+                0.92
+            ),
+            Some((PadSide::Right, 0.92))
+        );
+        assert_eq!(
+            select_shared_overlay_pad(
+                PadAssignment::Consumables,
+                PadAssignment::SpellOverflow,
+                PadOverlayActivity {
+                    has_items: true,
+                    touched: true,
+                    acting: false,
+                    fade_alpha: 0.92,
+                    last_touch_seq: 4,
+                },
+                PadOverlayActivity {
+                    has_items: true,
+                    touched: true,
+                    acting: false,
+                    fade_alpha: 0.92,
+                    last_touch_seq: 4,
+                },
+                0.92
+            ),
+            Some((PadSide::Left, 0.92))
+        );
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn wheel_center_clamp_preserves_inbounds_anchor_and_prevents_bottom_and_edge_clipping() {
+        let scale = 1.0_f32;
+        let disp_w = 1920.0_f32;
+        let disp_h = 1080.0_f32;
+        let half = 110.0_f32;
+        let inner_r = half * DEFAULT_CENTER_DEADZONE;
+
+        // Default Top Spell slot (0.097, 0.791) fits comfortably with 0 px shift.
+        let spell_anchor = [0.097 * disp_w, 0.791 * disp_h];
+        for n in [2, 4, 6, 8] {
+            let zones = dynamic_zones(n, false);
+            let layout = compute_icon_layout(
+                &zones,
+                half,
+                inner_r,
+                DEFAULT_TRACKPAD_CORNER_RATIO,
+                scale,
+            );
+            let clamped =
+                clamp_wheel_center_to_viewport(spell_anchor, half, &layout, disp_w, disp_h, scale);
+            assert!(
+                (clamped[0] - spell_anchor[0]).abs() < 1e-4
+                    && (clamped[1] - spell_anchor[1]).abs() < 1e-4,
+                "in-bounds spell wheel (n={n}) should not shift: got {clamped:?} vs {spell_anchor:?}"
+            );
+        }
+
+        // Default Bottom Quick Item slot (0.097, 0.900) with 2, 4, or 6 items keeps the entire
+        // South icon (and its flush bottom quantity pill) cleanly inside the 1080p viewport.
+        let item_anchor = [0.097 * disp_w, 0.900 * disp_h];
+        for n in [2, 4, 6] {
+            let zones = dynamic_zones(n, false);
+            let layout = compute_icon_layout(
+                &zones,
+                half,
+                inner_r,
+                DEFAULT_TRACKPAD_CORNER_RATIO,
+                scale,
+            );
+            let clamped =
+                clamp_wheel_center_to_viewport(item_anchor, half, &layout, disp_w, disp_h, scale);
+            let icon_r = layout.base_side * 0.5;
+            assert!(
+                clamped[1] + half <= disp_h - 4.0 + 1e-3,
+                "pad bottom must fit inside viewport for n={n}"
+            );
+            for &[ox, oy] in &layout.offsets {
+                assert!(
+                    clamped[1] + oy + icon_r <= disp_h - 4.0 + 1e-3,
+                    "South icon must not clip below viewport for n={n}: bottom={}",
+                    clamped[1] + oy + icon_r
+                );
+                assert!(
+                    clamped[0] + ox - icon_r >= 4.0 - 1e-3,
+                    "West icon must not clip left of viewport for n={n}"
+                );
+            }
+        }
+
+        // Degenerate tiny viewport centers gracefully without panicking or inverting clamp bounds.
+        let layout4 = compute_icon_layout(
+            &dynamic_zones(4, false),
+            half,
+            inner_r,
+            DEFAULT_TRACKPAD_CORNER_RATIO,
+            scale,
+        );
+        let tiny = clamp_wheel_center_to_viewport(item_anchor, half, &layout4, 120.0, 120.0, scale);
+        assert!((tiny[0] - 60.0).abs() < 1e-4 && (tiny[1] - 60.0).abs() < 1e-4);
     }
 
     // Bugs caught: 0, False positives: 0
@@ -2001,6 +2174,7 @@ mod tests {
             1940.0, // content_max_y
             520.0,  // banner_w
             96.0,   // banner_h
+            96.0,   // flip_check_h
             3840.0,
             2160.0,
             2.0,
@@ -2014,27 +2188,62 @@ mod tests {
             spell.center_y + 48.0 <= 2160.0 - 12.0,
             "below banner must stay inside bottom viewport margin"
         );
-        // Horizontal clamping keeps wide banner inside left screen edge.
-        assert!(spell.center_x - 260.0 >= 24.0 - 1e-3);
 
-        // Near bottom viewport edge (Bottom Quick Item slot at y=0.900 -> ~1944, content_max_y ~2170),
-        // clamping below would collide with the South icon, so banner flips cleanly above content_min_y.
+        // Horizontal clamping keeps a wide banner inside the left screen edge when wheel_center_x
+        // is closer to x=0 than half the banner width + horizontal margin (260 + 24 = 284).
+        let left_clamped = compute_banner_placement(
+            120.0, // below margin_x = 284.0
+            1480.0, 1940.0, 520.0, 96.0, 96.0, 3840.0, 2160.0, 2.0,
+        );
+        assert!(
+            (left_clamped.center_x - 284.0).abs() < 1e-3,
+            "wide banner near left edge should clamp to margin_x=284, got {}",
+            left_clamped.center_x
+        );
+
+        // Near bottom viewport edge (Bottom Quick Item slot), clamping below would collide with
+        // the South icon, so banner flips cleanly above content_min_y.
         let consumable = compute_banner_placement(
-            373.0,
-            1714.0, // content_min_y
-            2170.0, // content_max_y (past/near viewport bottom)
-            520.0,
-            96.0,
-            3840.0,
-            2160.0,
-            2.0,
+            373.0, 1640.0, 2140.0, 520.0, 96.0, 96.0, 3840.0, 2160.0, 2.0,
         );
         assert!(consumable.placed_above);
         assert!(
-            consumable.center_y + 48.0 <= 1714.0 - 20.0 + 1e-3,
+            consumable.center_y + 48.0 <= 1640.0 - 20.0 + 1e-3,
             "flipped above banner must clear content_min_y"
         );
         assert!(consumable.center_y - 48.0 >= 12.0 - 1e-3);
+
+        // Flip decision is driven by `flip_check_h` (titled height), so toggling between titled
+        // (banner_h=56) and untitled (banner_h=28) in the threshold band never jumps sides.
+        let titled = compute_banner_placement(
+            400.0, 750.0, 1020.0, 260.0, 56.0, 56.0, 1920.0, 1080.0, 1.0,
+        );
+        let untitled = compute_banner_placement(
+            400.0, 750.0, 1020.0, 260.0, 28.0, 56.0, 1920.0, 1080.0, 1.0,
+        );
+        assert!(titled.placed_above);
+        assert_eq!(
+            titled.placed_above, untitled.placed_above,
+            "banner side must stay invariant when title line appears/disappears"
+        );
+
+        // Flipped banner near top edge clamps cleanly at `min_y = banner_h/2 + edge_pad`.
+        let top_clamped = compute_banner_placement(
+            400.0, 15.0, 1030.0, 260.0, 56.0, 56.0, 1920.0, 1080.0, 1.0,
+        );
+        assert!(top_clamped.placed_above);
+        assert!(
+            (top_clamped.center_y - (28.0 + 6.0)).abs() < 1e-3,
+            "top-clamped flipped banner should rest at min_y=34, got {}",
+            top_clamped.center_y
+        );
+
+        // Tiny viewport early return stays finite and unflipped.
+        let tiny_vp = compute_banner_placement(
+            200.0, 10.0, 40.0, 200.0, 56.0, 56.0, 320.0, 60.0, 1.0,
+        );
+        assert!(!tiny_vp.placed_above);
+        assert!(tiny_vp.center_y.is_finite());
     }
 
     // Bugs caught: 0, False positives: 0

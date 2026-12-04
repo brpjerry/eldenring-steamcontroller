@@ -12,7 +12,8 @@ use er_sc_core::{
     CastHand, HapticEvent, MAX_FULL_CHARGE_HOLD_MS, MAX_PRESSURE, MAX_PRIMARY_PAD_CONSUMABLES,
     MAX_PRIMARY_PAD_SPELLS, MIN_FULL_CHARGE_HOLD_MS, PadAssignment, PadCategory,
     PadOverlayActivity, PadSample, PadSide, PadZoneSpec, TriggerMode, ZoneGeometry,
-    clamp_to_rounded_square, compute_banner_placement, compute_icon_layout, dynamic_zones,
+    clamp_to_rounded_square, clamp_wheel_center_to_viewport, compute_banner_placement,
+    compute_icon_layout, dynamic_zones,
     ease_out_fade_alpha, pad_consumable_indices, pad_spell_indices, preferred_pad_for_category,
     resolve_cast_button, resolve_heavy_slot2_cast_button, rounded_square_boundary_point,
     rounded_square_sector_samples, select_shared_overlay_pad,
@@ -397,10 +398,13 @@ impl SpellWheelOverlay {
             .map(|cat| pad_slot_indices(PadSide::Left, cat, cfg, snap, reserve_slot2))
             .unwrap_or_default();
         let base_opacity = cfg.overlay.opacity.clamp(0.0, 1.0);
-        let right_acting = snap.active_cast.is_some_and(|(p, _)| p == PadSide::Right)
-            || snap.active_item.is_some_and(|(p, _)| p == PadSide::Right);
-        let left_acting = snap.active_cast.is_some_and(|(p, _)| p == PadSide::Left)
-            || snap.active_item.is_some_and(|(p, _)| p == PadSide::Left);
+        let acting_on = |side: PadSide| match cfg.pad_assignment(side).category() {
+            Some(PadCategory::Spells) => snap.active_cast.is_some_and(|(p, _)| p == side),
+            Some(PadCategory::Consumables) => snap.active_item.is_some_and(|(p, _)| p == side),
+            None => false,
+        };
+        let right_acting = acting_on(PadSide::Right);
+        let left_acting = acting_on(PadSide::Left);
         let right_activity = PadOverlayActivity {
             has_items: !r_slots.is_empty(),
             touched: snap.right_sample.touched,
@@ -1329,8 +1333,6 @@ fn draw_trackpad_overlay(
 ) {
     let corner_ratio = cfg.overlay.pad_corner_ratio.clamp(0.0, 0.5);
     let corner_px = half * 2.0 * corner_ratio;
-    let pad_min = [center[0] - half, center[1] - half];
-    let pad_max = [center[0] + half, center[1] + half];
     let pulse = 0.5 + 0.5 * (ui.time() as f32 * 14.0).sin();
 
     let has_wedges = zones.len() >= 2;
@@ -1341,6 +1343,12 @@ fn draw_trackpad_overlay(
         0.0
     };
     let inner_r = half * inner_norm;
+
+    let icon_layout = compute_icon_layout(zones, half, inner_r, corner_ratio, scale);
+    let [disp_w, disp_h] = ui.io().display_size;
+    let center = clamp_wheel_center_to_viewport(center, half, &icon_layout, disp_w, disp_h, scale);
+    let pad_min = [center[0] - half, center[1] - half];
+    let pad_max = [center[0] + half, center[1] + half];
 
     // Layer 1: Feathered dark outer shadow + deep obsidian trackpad backing.
     // When a center deadzone hole is active (`inner_r > 0.5`), draw the backing and outer halos
@@ -1455,8 +1463,6 @@ fn draw_trackpad_overlay(
             alpha,
         );
     }
-
-    let icon_layout = compute_icon_layout(zones, half, inner_r, corner_ratio, scale);
 
     // Precompute zone metadata and clipped boundary samples so painter's order stays clean.
     struct PreparedZone<'a> {
@@ -1922,17 +1928,21 @@ fn draw_trackpad_overlay(
     };
 
     let [sub_w, sub_h] = ui.calc_text_size(&sub_line);
-    let [title_w, title_h] = if let Some(ref title) = title_line {
+    let ([title_w, title_h], banner_title_line_h) = {
         let _font_tok = banner_font.map(|f| ui.push_font(f));
-        ui.calc_text_size(title)
-    } else {
-        [0.0, 0.0]
+        match title_line.as_deref() {
+            Some(title) => {
+                let sz = ui.calc_text_size(title);
+                (sz, sz[1])
+            }
+            None => ([0.0, 0.0], ui.calc_text_size("Mg")[1]),
+        }
     };
 
-    let [disp_w, disp_h] = ui.io().display_size;
     let banner_w = (title_w.max(sub_w) + 64.0 * scale).max(half * 1.9);
+    let titled_banner_h = banner_title_line_h + sub_h + 16.0 * scale;
     let banner_h = if title_line.is_some() {
-        title_h + sub_h + 16.0 * scale
+        titled_banner_h
     } else {
         sub_h + 12.0 * scale
     };
@@ -1942,6 +1952,7 @@ fn draw_trackpad_overlay(
         content_max_y,
         banner_w,
         banner_h,
+        titled_banner_h,
         disp_w,
         disp_h,
         scale,

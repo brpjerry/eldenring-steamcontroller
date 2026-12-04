@@ -145,7 +145,7 @@ struct LegacyOverlayProbe {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
-struct LegacyPadProbe {
+struct LegacyKeyProbe {
     right_pad_assignment: Option<toml::Value>,
     left_pad_assignment: Option<toml::Value>,
     split_order: Option<String>,
@@ -208,11 +208,11 @@ impl ModConfig {
     }
 
     /// Parses a TOML config string, automatically migrating legacy `split_order`,
-    /// `secondary_pad_enabled`, and `rotate_zones_half_step` keys when the newer
-    /// per-pad keys are not present.
+    /// `secondary_pad_enabled`, `rotate_zones_half_step`, and `overlay.shared_anchor_x/y`
+    /// keys when the newer keys are not present.
     pub fn from_toml_str(contents: &str) -> Result<Self, String> {
         let mut cfg: Self = toml::from_str(contents).map_err(|e| e.to_string())?;
-        if let Ok(probe) = toml::from_str::<LegacyPadProbe>(contents) {
+        if let Ok(probe) = toml::from_str::<LegacyKeyProbe>(contents) {
             if probe.right_pad_assignment.is_none()
                 && probe.left_pad_assignment.is_none()
                 && (probe.split_order.is_some() || probe.secondary_pad_enabled.is_some())
