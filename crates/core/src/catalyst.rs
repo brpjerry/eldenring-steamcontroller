@@ -501,7 +501,12 @@ mod tests {
     fn explicit_left_overrides_in_two_handed_right_stance_use_the_right_weapon() {
         // While two-handing the right weapon the left one is sheathed and L1/L2 are the right
         // weapon's guard/skill, so every hand preference must cast with R1/R2.
-        for right in [staff(), carian_sorcery_sword()] {
+        // The sheathed left weapon (pure or weapon catalyst) must not affect the button.
+        for (right, left) in [
+            (staff(), seal()),
+            (staff(), carian_sorcery_sword()),
+            (carian_sorcery_sword(), seal()),
+        ] {
             let expected = if right.is_weapon_catalyst {
                 CastButton::RightHeavy
             } else {
@@ -521,10 +526,10 @@ mod tests {
                         SpellSchool::Incantation,
                         WeaponStance::TwoHandRight,
                         right,
-                        seal(),
+                        left,
                     ),
                     Some(expected),
-                    "{hand_pref:?} from {source_pad:?} pad, right weapon {right:?}"
+                    "{hand_pref:?} from {source_pad:?} pad, right {right:?}, left {left:?}"
                 );
             }
         }
