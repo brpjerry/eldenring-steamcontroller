@@ -19,6 +19,10 @@ use crate::weapons::HardswapWeaponInfo;
 /// may take ownership from it.
 pub const OWNER_SILENCE_TAKEOVER: Duration = Duration::from_secs(1);
 
+/// How long the game task keeps using the last pad state without a new report before it reads
+/// the controller as disconnected.
+pub const STALE_HID_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// First retry delay for a HID device path whose reader failed; doubles per consecutive failure.
 pub const READER_RETRY_MIN: Duration = Duration::from_secs(2);
 /// Upper bound of the reader retry delay.
@@ -158,6 +162,9 @@ pub struct LiveHidState {
     pub last_report_id: Option<u8>,
     pub last_error: Option<String>,
     pub active_target: Option<ActiveHapticTarget>,
+    /// Changes every time ownership is claimed or released, so a reader of `state` can tell
+    /// one owner's samples from the next owner's (`frame_input`).
+    pub owner_generation: u64,
     pub haptics_ok: bool,
     pub haptics_status: String,
 }
@@ -173,6 +180,7 @@ impl Default for LiveHidState {
             last_report_id: None,
             last_error: None,
             active_target: None,
+            owner_generation: 0,
             haptics_ok: false,
             haptics_status: "Idle (waiting for controller)".to_string(),
         }
@@ -238,6 +246,7 @@ impl LiveHidState {
                 self.last_report_at = Some(now);
                 if claims {
                     self.active_target = Some(src.clone());
+                    self.owner_generation += 1;
                     HidEffect::Probe
                 } else {
                     HidEffect::None
@@ -259,6 +268,27 @@ impl LiveHidState {
         }
     }
 
+    /// The pad state the game task steps with at `now`. `seen_generation` is the
+    /// `owner_generation` the game task saw on its previous frame and is updated in place.
+    ///
+    /// The state reads as disconnected once no report has arrived for `STALE_HID_TIMEOUT`, and
+    /// on the first frame after ownership was claimed or released: that frame takes every
+    /// controller through its disconnect reset, so no gesture or toggle carries over from one
+    /// owner's samples to the next (or to the same device after a reclaim), and the new owner's
+    /// samples start from a fresh first frame.
+    pub fn frame_input(&self, now: Instant, seen_generation: &mut u64) -> TouchpadState {
+        let handoff =
+            std::mem::replace(seen_generation, self.owner_generation) != self.owner_generation;
+        let fresh = self
+            .last_report_at
+            .is_some_and(|at| now.duration_since(at) <= STALE_HID_TIMEOUT);
+        if fresh && !handoff {
+            self.state
+        } else {
+            TouchpadState::default()
+        }
+    }
+
     fn owns(&self, path: &str) -> bool {
         self.active_target.as_ref().is_some_and(|t| t.path == path)
     }
@@ -266,6 +296,7 @@ impl LiveHidState {
     /// Returns to the disconnected state: no owner, nothing touched or held.
     fn release_owner(&mut self) -> HidEffect {
         self.active_target = None;
+        self.owner_generation += 1;
         self.state = TouchpadState::default();
         HidEffect::Disconnect
     }
@@ -413,6 +444,7 @@ impl SharedState {
 #[cfg(test)]
 mod tests {
     use er_sc_core::triton::{PID_STEAM_DECK, PID_TRITON_PUCK, PID_TRITON_WIRED};
+    use er_sc_core::{CastAction, CastStateMachine, StateConfig, TriggerMode};
 
     use super::*;
 
@@ -623,6 +655,137 @@ mod tests {
 
         // The Triton preempts again as soon as it reports.
         assert_eq!(hid.apply_report(&triton, held(2), late), HidEffect::Probe);
+    }
+
+    /// A `State` report with only the right pad set.
+    fn right_pad(right: PadSample) -> ParsedReport {
+        ParsedReport::State {
+            left: PadSample::default(),
+            right,
+            left_grip_touched: false,
+            right_grip_touched: false,
+            back_paddles: BackPaddles::default(),
+            raw_buttons: 0,
+        }
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn owner_handoff_between_frames_never_completes_a_touch_release() {
+        let cfg = StateConfig {
+            trigger_mode: TriggerMode::TouchRelease,
+            ..StateConfig::default()
+        };
+        let hovering = right_pad(PadSample {
+            touched: true,
+            y: -0.8,
+            pressure: 0.1,
+            ..PadSample::default()
+        });
+        let lifted = right_pad(PadSample::default());
+        let deck = device("deck", PID_STEAM_DECK);
+        let t0 = Instant::now();
+        let t1 = t0 + OWNER_SILENCE_TAKEOVER;
+
+        // Each case moves the hovering deck's pad state to a lifted pad between two frames.
+        type Handoff = fn(&mut LiveHidState, ParsedReport, Instant);
+        let cases: [(&str, Handoff); 5] = [
+            ("same owner lifts", |hid, lifted, t1| {
+                let _ = hid.apply_report(&device("deck", PID_STEAM_DECK), lifted, t1);
+            }),
+            ("triton preempts", |hid, lifted, t1| {
+                let _ = hid.apply_report(&device("triton", PID_TRITON_WIRED), lifted, t1);
+            }),
+            ("silence takeover", |hid, lifted, t1| {
+                let _ = hid.apply_report(&device("deck2", PID_STEAM_DECK), lifted, t1);
+            }),
+            ("reader exit and reclaim", |hid, lifted, t1| {
+                let _ = hid.reader_exited("deck", 0);
+                let _ = hid.apply_report(&device("deck", PID_STEAM_DECK), lifted, t1);
+            }),
+            ("wireless disconnect and reclaim", |hid, lifted, t1| {
+                let deck = device("deck", PID_STEAM_DECK);
+                let _ = hid.apply_report(&deck, ParsedReport::Wireless { connected: false }, t1);
+                let _ = hid.apply_report(&deck, lifted, t1);
+            }),
+        ];
+        let mut fired_cases = Vec::new();
+        for (case, handoff) in cases {
+            let mut hid = LiveHidState::default();
+            let mut sm = CastStateMachine::new();
+            // What the game task does each frame (`game.rs::step_game_frame`).
+            let mut seen_generation = 0;
+            let mut frame = |hid: &LiveHidState, now| {
+                let input = hid.frame_input(now, &mut seen_generation);
+                sm.step(&input, &cfg, 4, true)
+            };
+            let _ = hid.apply_report(&deck, hovering, t0);
+            for _ in 0..2 {
+                assert_eq!(frame(&hid, t0), CastAction::None, "{case}");
+            }
+
+            handoff(&mut hid, lifted, t1);
+            for _ in 0..3 {
+                if frame(&hid, t1) != CastAction::None {
+                    fired_cases.push(case);
+                    break;
+                }
+            }
+        }
+        // Only the owner that was touching may complete its own release.
+        assert_eq!(fired_cases, ["same owner lifts"]);
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn owner_generation_changes_on_every_claim_and_release_only() {
+        let t0 = Instant::now();
+        let (deck, triton) = (device("deck", PID_STEAM_DECK), device("triton", PID_TRITON_WIRED));
+        let gone = ParsedReport::Wireless { connected: false };
+        let mut hid = LiveHidState::default();
+        let mut last = hid.owner_generation;
+        let mut changed = |hid: &LiveHidState| {
+            std::mem::replace(&mut last, hid.owner_generation) != hid.owner_generation
+        };
+
+        let _ = hid.apply_report(&deck, held(1), t0);
+        assert!(changed(&hid), "first claim");
+        // Owner updates, non-owner reports and a non-owner reader exit leave it alone.
+        let _ = hid.apply_report(&deck, held(2), t0);
+        let _ = hid.apply_report(&device("other", PID_STEAM_DECK), held(3), t0);
+        let _ = hid.apply_report(&triton, gone, t0);
+        let _ = hid.reader_exited("other", 1);
+        assert!(!changed(&hid), "no ownership change");
+
+        let _ = hid.apply_report(&triton, held(4), t0);
+        assert!(changed(&hid), "preemption");
+        let _ = hid.apply_report(&triton, gone, t0);
+        assert!(changed(&hid), "wireless disconnect");
+        let _ = hid.apply_report(&triton, held(5), t0);
+        assert!(changed(&hid), "reclaim of the same path");
+        let _ = hid.reader_exited("triton", 0);
+        assert!(changed(&hid), "owner reader exit");
+        let _ = hid.apply_report(&triton, held(6), t0);
+        assert!(changed(&hid), "reclaim after reader exit");
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn frame_input_reads_disconnected_once_per_handoff_and_when_stale() {
+        let t0 = Instant::now();
+        let mut hid = LiveHidState::default();
+        let mut seen = 0;
+        assert_eq!(hid.frame_input(t0, &mut seen), TouchpadState::default());
+
+        let _ = hid.apply_report(&device("a", PID_TRITON_PUCK), held(1), t0);
+        // First frame of the new owner: disconnected, and the generation is now seen.
+        assert_eq!(hid.frame_input(t0, &mut seen), TouchpadState::default());
+        assert_eq!(seen, hid.owner_generation);
+        assert_eq!(hid.frame_input(t0, &mut seen), hid.state);
+        assert_eq!(hid.frame_input(t0 + STALE_HID_TIMEOUT, &mut seen), hid.state);
+        let stale = t0 + STALE_HID_TIMEOUT + Duration::from_millis(1);
+        assert_eq!(hid.frame_input(stale, &mut seen), TouchpadState::default());
+        assert_eq!(seen, hid.owner_generation);
     }
 
     // Bugs caught: 0, False positives: 0
