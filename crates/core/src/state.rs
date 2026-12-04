@@ -2139,10 +2139,11 @@ mod tests {
 
     // Bugs caught: 0, False positives: 1
     #[test]
-    fn cast_modes_preview_on_hover_without_hover_select() {
+    fn click_mode_previews_on_hover_without_hover_select() {
         let mut rig = Rig::new(test_base_cfg(), 8);
 
         assert_eq!(rig.frame(right(touch(NORTH))), CastAction::None);
+        assert_eq!(rig.sm.active_hover_spell(), Some(0));
         assert_eq!(rig.sm.hover_select_spell(), None);
     }
 
@@ -2193,6 +2194,10 @@ mod tests {
     #[test]
     fn hover_only_hover_while_actions_disabled_does_not_select_then_or_on_resume() {
         let mut rig = Rig::new(hover_only_cfg(), 8);
+        // East is selected on the frame before the menu opens, so the disabled frame has a
+        // selection to clear.
+        assert_eq!(rig.frame(right(touch(EAST))), CastAction::None);
+        assert_eq!(rig.sm.hover_select_spell(), Some(2));
 
         // Hovering while menu/settings is open does not switch, nor on resume while stationary.
         let _ = rig.frame_disabled(right(touch(SOUTH)));
@@ -2204,7 +2209,13 @@ mod tests {
     // Bugs caught: 0, False positives: 0
     #[test]
     fn switching_to_hover_only_mid_cast_cancels_the_cast_and_selects_the_hovered_zone() {
-        let mut rig = Rig::new(test_base_cfg(), 8);
+        // Starts in HoverOnly with a hover selected, so the Click cast below also shows a cast
+        // mode taking over cleanly from HoverOnly.
+        let mut rig = Rig::new(hover_only_cfg(), 8);
+        let _ = rig.frame(right(touch(SOUTH)));
+        assert_eq!(rig.sm.hover_select_spell(), Some(4));
+        rig.cfg = test_base_cfg();
+        let _ = rig.frame(lifted());
         assert_eq!(rig.frame(right(click(NORTH))), Inject(press(Right, Spell(0))));
 
         rig.cfg = hover_only_cfg();
@@ -2263,15 +2274,16 @@ mod tests {
     // Bugs caught: 0, False positives: 0
     #[test]
     fn hover_only_precedence_follows_the_primary_pad_assignment() {
+        let mut rig = Rig::new(hover_only_overflow_cfg(), 6);
+        // Right is the primary pad at first and Left's overflow half is hovered, so the
+        // assignments swap under pads in use.
+        let _ = rig.frame(left(touch(SOUTH)));
+        assert_eq!(rig.sm.hover_select_spell(), Some(5));
+
         // Left = Spells, Right = SpellOverflow reverses precedence so Left wins when both pads
         // are hovered.
-        let cfg = StateConfig {
-            left_pad_assignment: PadAssignment::Spells,
-            right_pad_assignment: PadAssignment::SpellOverflow,
-            ..hover_only_overflow_cfg()
-        };
-        let mut rig = Rig::new(cfg, 6);
-
+        rig.cfg.left_pad_assignment = PadAssignment::Spells;
+        rig.cfg.right_pad_assignment = PadAssignment::SpellOverflow;
         let _ = rig.frame(pads(touch(SOUTH), touch(EAST)));
         // Under Left = Spells, Left gets 0..4 (South = 2) and Right gets 4..6.
         assert_eq!(rig.sm.hover_select_spell(), Some(2));
@@ -2546,6 +2558,11 @@ mod tests {
         assert_eq!(rig.frame_disabled(lifted()), CastAction::None);
         assert!(!rig.sm.right.is_charge_locked);
         assert_eq!(rig.frame(lifted()), CastAction::None);
+        // The cancel leaves nothing behind: a new hard press latches again.
+        assert_eq!(
+            rig.frame(right(click(NORTH).p(1.10))),
+            Inject(press(Right, Spell(0)).lock_engaged())
+        );
     }
 
     // Bugs caught: 0, False positives: 0
@@ -2830,10 +2847,14 @@ mod tests {
     // Bugs caught: 0, False positives: 0
     #[test]
     fn lock_slot1_with_a_single_spell_leaves_the_wheel_empty() {
-        // With only 1 attuned spell and Slot 1 locked, the wheel stays cleanly empty/inert.
         let cfg = StateConfig { lock_slot1_default_spell: true, ..mode_cfg(TriggerMode::Click, 2) };
-        let mut rig = Rig::new(cfg, 1);
+        let mut rig = Rig::new(cfg, 5);
+        // The thumb hovers a live 5-spell wheel first, so the count drops under a pad in use.
+        assert_eq!(rig.frame(right(touch(NORTH))), CastAction::None);
+        assert_eq!(rig.sm.active_hover_spell(), Some(1));
 
+        // With only 1 attuned spell and Slot 1 locked, the wheel stays cleanly empty/inert.
+        rig.spells = 1;
         assert_eq!(rig.frame(right(click(NORTH))), CastAction::None);
         assert_eq!(rig.sm.right.hovered_spell_index(), None);
         assert_eq!(rig.sm.active_hover_spell(), None);
@@ -2998,10 +3019,13 @@ mod tests {
     // Bugs caught: 0, False positives: 0
     #[test]
     fn heavy_slot2_and_slot1_lock_together_exclude_both_slots_from_wheel() {
-        // With BOTH Slot 1 and Slot 2 excluded, 6 spells -> Right pad has [2, 3, 4, 5].
-        let cfg = StateConfig { lock_slot1_default_spell: true, ..heavy_slot2_wheel_cfg() };
-        let mut rig = Rig::new(cfg, 6);
+        let mut rig = Rig::new(heavy_slot2_wheel_cfg(), 6);
+        // Only Slot 2 is excluded at first, so the Slot 1 lock turns on under a pad in use.
+        let _ = rig.frame(right(touch(NORTH)));
+        assert_eq!(rig.sm.right.hovered_spell_index(), Some(0));
 
+        // With BOTH Slot 1 and Slot 2 excluded, 6 spells -> Right pad has [2, 3, 4, 5].
+        rig.cfg.lock_slot1_default_spell = true;
         let _ = rig.frame(right(touch(NORTH)));
         assert_eq!(rig.sm.right.hovered_spell_index(), Some(2));
         let _ = rig.frame(right(touch(EAST)));
@@ -3368,6 +3392,9 @@ mod tests {
         // Slide to East (item 2), squeeze hard (must NOT Stage-2 fire), lift -> uses item 2.
         assert_eq!(rig.frame(left(click(EAST).p(1.2))), CastAction::None);
         assert_eq!(rig.frame(lifted()), Inject(press(Left, Consumable(2))));
+        // The use is one 2-frame pulse.
+        assert_eq!(rig.frame(lifted()), Inject(hold(Left, Consumable(2))));
+        assert_eq!(rig.frame(lifted()), CastAction::None);
     }
 
     // Bugs caught: 0, False positives: 0
@@ -3425,6 +3452,11 @@ mod tests {
             rig.frame(pads(click(EAST).p(0.5), click(NORTH).p(0.5))),
             Inject(press(Right, Spell(0)))
         );
+        // The losing click is dropped, not queued: the spell pulse runs out, and a fresh Left
+        // click then fires at once.
+        assert_eq!(rig.frame(lifted()), Inject(hold(Right, Spell(0))));
+        assert_eq!(rig.frame(lifted()), CastAction::None);
+        assert_eq!(rig.frame(left(click(EAST).p(0.5))), Inject(press(Left, Consumable(1))));
     }
 
     // Bugs caught: 0, False positives: 0
@@ -3484,6 +3516,9 @@ mod tests {
             Inject(press(Left, Consumable(0)))
         );
         assert_eq!(rig.sm.right.hovered_consumable_index(), Some(4));
+        // The losing overflow click is dropped, not queued behind the winning pulse.
+        assert_eq!(rig.frame(lifted()), Inject(hold(Left, Consumable(0))));
+        assert_eq!(rig.frame(lifted()), CastAction::None);
     }
 
     // Bugs caught: 0, False positives: 0
@@ -3532,7 +3567,7 @@ mod tests {
 
     // Bugs caught: 0, False positives: 0
     #[test]
-    fn hardswap_click_previews_on_touch_and_hard_press_is_one_pulse_without_charge_latch() {
+    fn hardswap_click_is_one_pulse_without_charge_latch_and_overflow_pad_targets_its_own_hand() {
         let mut rig = Rig::new(match_pad_hardswap_cfg(), 4).consumables(4).weapons(8);
         let right_hand_weapon0 = Hardswap { weapon_index: 0, is_right_hand: true };
 
@@ -3548,15 +3583,10 @@ mod tests {
         // clicked.
         assert_eq!(rig.frame(hard), Inject(hold(Right, right_hand_weapon0)));
         assert_eq!(rig.frame(hard), CastAction::None);
-    }
 
-    // Bugs caught: 0, False positives: 0
-    #[test]
-    fn hardswap_overflow_pad_targets_its_own_hand_under_match_pad() {
-        let mut rig = Rig::new(match_pad_hardswap_cfg(), 4).consumables(4).weapons(8);
-
-        // Overflow Left pad targets Left Hand under MatchPad and indexes weapon 4 (North of
-        // 2-item overflow).
+        // Kept in this test because it also shows the finished pulse left nothing queued: a
+        // soft press on the other pad fires at once. Overflow Left pad targets Left Hand under
+        // MatchPad and indexes weapon 4 (North of 2-item overflow).
         assert_eq!(
             rig.frame(left(touch(NORTH).p(0.25))),
             Inject(press(Left, Hardswap { weapon_index: 4, is_right_hand: false }))
@@ -3713,25 +3743,19 @@ mod tests {
     fn sprint_dodge_disabled_passes_through_and_reconnect_with_b_held_does_not_dodge() {
         let mut ctrl = SprintDodgeController::new();
         let base = sprint_input(false);
+        let b_held = SprintDodgeInput { physical_face_dodge_held: true, ..base };
 
         // Disabled (e.g. Steam Controller disconnected) passes everything through untouched.
         assert_eq!(
-            ctrl.step(SprintDodgeInput {
-                enabled: false,
-                physical_face_dodge_held: true,
-                sprint_paddle_held: true,
-                ..base
-            }),
+            ctrl.step(SprintDodgeInput { enabled: false, sprint_paddle_held: true, ..b_held }),
             SprintDodgeAction::default()
         );
         // Reconnecting while B/Circle is still physically held must pass through cleanly without
         // firing a spurious dodge or suppressing the ongoing hold.
-        assert_eq!(
-            ctrl.step(SprintDodgeInput { physical_face_dodge_held: true, ..base }),
-            SprintDodgeAction::default()
-        );
-        // Releasing the face button stays untouched too.
+        assert_eq!(ctrl.step(b_held), SprintDodgeAction::default());
+        // Releasing the face button stays untouched too, and only then is a press a fresh dodge.
         assert_eq!(ctrl.step(base), SprintDodgeAction::default());
+        assert!(ctrl.step(b_held).trigger_instant_dodge);
     }
 
     // Bugs caught: 0, False positives: 0
@@ -3756,8 +3780,9 @@ mod tests {
             assert!(!hold.sprint_active);
         }
 
-        // Releasing B/Circle clears suppression cleanly.
+        // Releasing B/Circle clears suppression cleanly, and the next press dodges again.
         assert_eq!(ctrl.step(base), SprintDodgeAction::default());
+        assert!(ctrl.step(b_held).trigger_instant_dodge);
     }
 
     // Bugs caught: 0, False positives: 0
@@ -3825,6 +3850,11 @@ mod tests {
             ctrl.step(SprintDodgeInput { physical_face_dodge_held: true, ..base });
         assert!(!first_after_menu.trigger_instant_dodge);
         assert!(first_after_menu.suppress_face_backstep_hold);
+
+        // Releasing B ends the suppression, and the next press is a fresh dodge.
+        assert_eq!(ctrl.step(base), SprintDodgeAction::default());
+        let fresh_press = ctrl.step(SprintDodgeInput { physical_face_dodge_held: true, ..base });
+        assert!(fresh_press.trigger_instant_dodge);
     }
 
     // Bugs caught: 0, False positives: 0
@@ -3926,6 +3956,10 @@ mod tests {
         assert!(!off.sprint_active);
         assert!(!off.set_on_foot_dash);
         assert_eq!(off.sprint_state, SprintState::Idle);
+
+        // A third tap latches on again.
+        let _ = ctrl.step(base);
+        assert!(ctrl.step(tap).sprint_active);
     }
 
     // Bugs caught: 0, False positives: 0
@@ -3960,6 +3994,10 @@ mod tests {
         let dodged = ctrl.step(SprintDodgeInput { physical_face_dodge_held: true, ..base });
         assert!(dodged.trigger_instant_dodge);
         assert!(!dodged.sprint_active);
+
+        // The cancel is not sticky: once B is released, a new tap latches again.
+        let _ = ctrl.step(base);
+        assert!(ctrl.step(SprintDodgeInput { sprint_paddle_held: true, ..base }).sprint_active);
     }
 
     // Bugs caught: 0, False positives: 0
@@ -4007,6 +4045,9 @@ mod tests {
         let dismounted = ctrl.step(base);
         assert!(!dismounted.sprint_active);
         assert!(dismounted.suppress_sp_move);
+
+        // The dismount cancel is not sticky: a new tap on foot latches again.
+        assert!(ctrl.step(SprintDodgeInput { sprint_paddle_held: true, ..base }).sprint_active);
     }
 
     // Bugs caught: 0, False positives: 0
@@ -4057,6 +4098,10 @@ mod tests {
         let (mut ctrl, base) = toggled_sprint_ctrl();
 
         assert!(!ctrl.step(SprintDodgeInput { on_ladder: true, ..base }).sprint_active);
+
+        // Stepping off again, a new tap latches as usual.
+        let _ = ctrl.step(base);
+        assert!(ctrl.step(SprintDodgeInput { sprint_paddle_held: true, ..base }).sprint_active);
     }
 
     // Bugs caught: 0, False positives: 0
