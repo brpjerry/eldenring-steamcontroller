@@ -681,17 +681,7 @@ pub fn compute_icon_layout(
         };
     }
 
-    // (Desired side as a fraction of `half`, minimum side at `scale = 1`) per zone count.
-    let (desired_ratio, min_desired) = match n {
-        2 => (0.66, 72.0),
-        3 => (0.74, 68.0),
-        4 => (0.70, 64.0),
-        5 => (0.62, 56.0),
-        6 => (0.56, 50.0),
-        7 => (0.50, 44.0),
-        8 => (0.46, 40.0),
-        _ => (0.38, 32.0),
-    };
+    let (desired_ratio, min_desired) = icon_size_targets(n);
     let floor_side = min_desired * scale;
     let target_side = (half * desired_ratio).max(floor_side).min(150.0 * scale);
     let peak_side = target_side * MAX_ICON_HOVER_BOOST;
@@ -719,7 +709,8 @@ pub fn compute_icon_layout(
     let floor_peak = floor_side * MAX_ICON_HOVER_BOOST;
     let floor_cheb = (floor_peak + pair_gap).min(floor_peak / 0.90);
     let mut min_cheb = min_pairwise_chebyshev(&offsets);
-    if min_cheb < floor_cheb {
+    // Coinciding centers (`min_cheb == 0`) cannot be spread by scaling; leave them finite.
+    if min_cheb > 0.0 && min_cheb < floor_cheb {
         let k = floor_cheb / min_cheb;
         for o in &mut offsets {
             o[0] *= k;
@@ -734,6 +725,21 @@ pub fn compute_icon_layout(
         offsets,
         base_side,
         max_boosted_side,
+    }
+}
+
+/// (Desired icon side as a fraction of the pad half-size, minimum side at `scale = 1`) for a pad
+/// with `n >= 2` zones.
+fn icon_size_targets(n: usize) -> (f32, f32) {
+    match n {
+        2 => (0.66, 72.0),
+        3 => (0.74, 68.0),
+        4 => (0.70, 64.0),
+        5 => (0.62, 56.0),
+        6 => (0.56, 50.0),
+        7 => (0.50, 44.0),
+        8 => (0.46, 40.0),
+        _ => (0.38, 32.0),
     }
 }
 
@@ -2041,6 +2047,14 @@ mod tests {
                                 );
                                 assert_eq!(layout.offsets.len(), n);
                                 assert!(layout.base_side > 0.0);
+                                if n >= 2 {
+                                    let floor = icon_size_targets(n).1 * scale;
+                                    assert!(
+                                        layout.base_side >= floor - 1e-3,
+                                        "icon below floor for n={n} rot={rotate} r={wheel_r} dz={dz} cr={corner_ratio} scale={scale}: {} < {floor}",
+                                        layout.base_side
+                                    );
+                                }
                                 assert!(layout.max_boosted_side >= layout.base_side - 1e-4);
 
                                 let peak_half = layout.max_boosted_side * 0.5;
@@ -2127,6 +2141,18 @@ mod tests {
             scale,
         );
         assert!(zero_dz.base_side >= 62.0, "zero-dz 4-zone icon was {}", zero_dz.base_side);
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn icon_layout_stays_finite_for_coinciding_zone_centers() {
+        let full = PadZoneSpec {
+            geometry: ZoneGeometry::FullPad,
+        };
+        let layout = compute_icon_layout(&[full, full], 110.0, 44.0, 0.18, 1.0);
+        assert!(layout.offsets.iter().flatten().all(|v| v.is_finite()));
+        assert!(layout.base_side.is_finite() && layout.max_boosted_side.is_finite());
+        assert!(layout.max_boosted_side <= 1.0 + 1e-6);
     }
 
     // Bugs caught: 0, False positives: 0

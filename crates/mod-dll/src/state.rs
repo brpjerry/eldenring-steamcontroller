@@ -752,7 +752,7 @@ mod tests {
         assert_eq!(hid.reader_exited("a", 3), HidEffect::Disconnect);
         assert_eq!(hid.open_device_count, 3);
         assert_eq!(hid.active_target, None);
-        // Everything is cleared, grips and paddles included.
+        // Everything is cleared, paddles included.
         assert_eq!(hid.state, TouchpadState::default());
 
         // A remaining device takes over with its next report, without waiting out the

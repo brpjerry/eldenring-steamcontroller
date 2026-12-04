@@ -6,7 +6,7 @@ Standalone single-DLL Elden Ring mod (`fromsoftware-rs` + `hudhook` DX12 overlay
 
 Everything runs inside a single Windows DLL (`er_steamcontroller.dll`):
 
-- **`crates/core` (`er-sc-core`)** — Cross-platform pure Rust crate containing the Triton (`0x28de:0x1302/1303/1304/1305`) and legacy Valve HID report parser (including rear paddle bitmasks), dynamic N-slot touchpad zone solver with angular hysteresis, per-pad role splitter, catalyst/stance resolver, multi-slot spell/Quick-Item compaction, recent-acquisition weapon sorter, cast/consumable/hardswap state machines, and Split Sprint / Toggle Sprint controller.
+- **`crates/core` (`er-sc-core`)** — Cross-platform pure Rust crate containing the Triton (`0x28de:0x1302/1303/1304/1305`) and legacy Valve HID report parser (including rear paddle bitmasks), dynamic N-slot touchpad zone solver with angular hysteresis, per-pad role splitter, catalyst/stance resolver, recent-acquisition weapon sorter, cast/consumable/hardswap state machines, and Split Sprint / Toggle Sprint controller.
 - **`crates/mod-dll` (`er_steamcontroller.dll`)** — 64-bit Windows MSVC DLL loaded via **Mod Engine 3 (`me3`)**:
   - **In-Process HID Reader & Aligned Haptics (`hid.rs`):**
     - On **native Windows**, enumerates Valve vendor HID interfaces (`VID 0x28DE`, `UsagePage >= 0xFF00`) via `SetupAPI` + `HidD` and reads reports passively (`GENERIC_READ`, `FILE_SHARE_READ | FILE_SHARE_WRITE`, one blocking read per report).

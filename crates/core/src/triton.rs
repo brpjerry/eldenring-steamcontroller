@@ -607,6 +607,16 @@ mod tests {
             }
         }
 
+        // Right pad click bit alone.
+        let mut right_click = legacy(1);
+        right_click[8..12].copy_from_slice(&(1u32 << 18).to_le_bytes());
+        match parse_report(PID_SC1_DONGLE, &right_click) {
+            ParsedReport::State { left, right, .. } => {
+                assert!(right.clicked && !right.touched && !left.clicked && !left.touched);
+            }
+            other => panic!("expected SC1 State, got {other:?}"),
+        }
+
         // Truncated state reports and legacy wireless notifications.
         assert_eq!(parse_report(PID_STEAM_DECK, &legacy(9)[..59]), ParsedReport::Ignored);
         assert_eq!(parse_report(PID_SC1_DONGLE, &legacy(1)[..23]), ParsedReport::Ignored);
@@ -722,6 +732,9 @@ HID_UNIQ=
         assert_eq!(info.vendor_id, 0x28de);
         assert_eq!(info.product_id, 0x1304);
         assert_eq!(info.interface_num, Some(2));
+
+        // A malformed (empty) hex field rejects the device instead of reading as ID 0.
+        assert_eq!(parse_hidraw_uevent("HID_ID=0003::00001304\n"), None);
     }
 
     // Bugs caught: 0, False positives: 0
