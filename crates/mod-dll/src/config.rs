@@ -1,8 +1,18 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+
+use er_sc_core::{
+    BackPaddle, CastHand, DEFAULT_CENTER_DEADZONE, DEFAULT_CHARGE_PRESSURE_THRESHOLD,
+    DEFAULT_FULL_CHARGE_HOLD_MS, DEFAULT_HAPTIC_STRENGTH, DEFAULT_HARDSWAP_MAX_WEAPONS,
+    DEFAULT_PRESSURE_CLICK_THRESHOLD, DEFAULT_PRIMARY_PAD_MAX_CONSUMABLES,
+    DEFAULT_PRIMARY_PAD_MAX_SPELLS, DEFAULT_TRACKPAD_CORNER_RATIO, HardswapHand,
+    MAX_HARDSWAP_WEAPONS, MAX_PRIMARY_PAD_CONSUMABLES, MAX_PRIMARY_PAD_SPELLS, PadAssignment,
+    PadCategory, PadSide, StateConfig, TriggerMode, preferred_pad_for_category,
+};
+use serde::{Deserialize, Serialize};
 
 pub const AUTO_SAVE_DEBOUNCE: Duration = Duration::from_millis(350);
 pub const AUTO_SAVE_MAX_DELAY: Duration = Duration::from_millis(1000);
@@ -26,16 +36,6 @@ pub fn should_flush_auto_save(
     }
     !any_item_active && since_last_edit.is_some_and(|d| d >= AUTO_SAVE_DEBOUNCE)
 }
-
-use er_sc_core::{
-    BackPaddle, CastHand, DEFAULT_CENTER_DEADZONE, DEFAULT_CHARGE_PRESSURE_THRESHOLD,
-    DEFAULT_FULL_CHARGE_HOLD_MS, DEFAULT_HAPTIC_STRENGTH, DEFAULT_HARDSWAP_MAX_WEAPONS,
-    DEFAULT_PRESSURE_CLICK_THRESHOLD, DEFAULT_PRIMARY_PAD_MAX_CONSUMABLES,
-    DEFAULT_PRIMARY_PAD_MAX_SPELLS, DEFAULT_TRACKPAD_CORNER_RATIO, HardswapHand,
-    MAX_HARDSWAP_WEAPONS, MAX_PRIMARY_PAD_CONSUMABLES, MAX_PRIMARY_PAD_SPELLS, PadAssignment,
-    PadCategory, PadSide, StateConfig, TriggerMode, preferred_pad_for_category,
-};
-use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -303,7 +303,18 @@ impl ModConfig {
             fs::create_dir_all(parent).map_err(|e| format!("create dir failed: {e}"))?;
         }
         let encoded = toml::to_string_pretty(self).map_err(|e| format!("serialize failed: {e}"))?;
-        fs::write(path, encoded).map_err(|e| format!("write failed: {e}"))
+        // Write a sibling `<path>.tmp` and rename it over the target, so a kill or full disk
+        // mid-write never leaves a truncated config (`fs::rename` replaces on Windows too).
+        let mut tmp = path.as_os_str().to_owned();
+        tmp.push(".tmp");
+        let tmp = PathBuf::from(tmp);
+        let result = fs::write(&tmp, encoded)
+            .map_err(|e| format!("write failed: {e}"))
+            .and_then(|()| fs::rename(&tmp, path).map_err(|e| format!("rename failed: {e}")));
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        result
     }
 }
 
@@ -320,7 +331,7 @@ pub struct OverlayConfig {
     pub wheel_radius_px: f32,
     /// Rounded-square trackpad corner radius as a fraction of full side length (`0.0..=0.5`).
     pub pad_corner_ratio: f32,
-    /// Overall alpha multiplier (0.2..1.0).
+    /// Overall alpha multiplier (`0.0..=1.0`, settings slider `0.25..=1.0`).
     pub opacity: f32,
     /// Center deadzone fill and `R`/`L` emblem alpha multiplier (`0.0..=1.0`, default `0.0`
     /// so Elden Ring's native active spell slot shows cleanly through the deadzone center).
@@ -347,9 +358,10 @@ pub struct OverlayConfig {
     /// Normalized screen anchor `(x, y)` in `0.0..1.0` for the Left pad when `always_show == true`.
     pub left_anchor_x: f32,
     pub left_anchor_y: f32,
-    /// Show FP cost / item quantity / upgrade level pill on each slice.
+    /// Show each slot's FP cost, consumable quantity (`x3`), or weapon upgrade level (`+N`) in
+    /// its caption.
     pub show_fp_cost: bool,
-    /// Show slot numbers and direction labels (`#1`, etc.).
+    /// Show each slot's number (`#1`, `#2`, ...) in its caption.
     pub show_slot_badges: bool,
 }
 
@@ -404,9 +416,9 @@ mod i32_key_map {
         for (key, name) in raw {
             let id = key
                 .parse::<i32>()
-                .map_err(|e| de::Error::custom(format!("invalid spell ID '{key}': {e}")))?;
+                .map_err(|e| de::Error::custom(format!("invalid ID '{key}': {e}")))?;
             if parsed.insert(id, name).is_some() {
-                return Err(de::Error::custom(format!("duplicate spell ID {id}")));
+                return Err(de::Error::custom(format!("duplicate ID {id}")));
             }
         }
         Ok(Arc::new(parsed))
@@ -562,10 +574,110 @@ mod tests {
         );
 
         let dup_toml = "[custom_spell_names]\n4000 = \"A\"\n04000 = \"B\"\n";
-        assert!(
-            ModConfig::from_toml_str(dup_toml).is_err(),
-            "duplicate numeric spell IDs must be rejected"
+        let dup_err = ModConfig::from_toml_str(dup_toml)
+            .expect_err("duplicate numeric spell IDs must be rejected");
+        assert!(dup_err.contains("duplicate ID 4000"), "{dup_err}");
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn custom_name_table_errors_do_not_mislabel_items_and_weapons_as_spells() {
+        for table in ["custom_item_names", "custom_weapon_names"] {
+            let dup_err =
+                ModConfig::from_toml_str(&format!("[{table}]\n1014 = \"A\"\n01014 = \"B\"\n"))
+                    .expect_err("duplicate numeric IDs must be rejected");
+            assert!(dup_err.contains("duplicate ID 1014"), "{dup_err}");
+            assert!(!dup_err.contains("spell"), "{dup_err}");
+
+            let bad_err = ModConfig::from_toml_str(&format!("[{table}]\nabc = \"A\"\n"))
+                .expect_err("non-numeric IDs must be rejected");
+            assert!(bad_err.contains("invalid ID 'abc'"), "{bad_err}");
+            assert!(!bad_err.contains("spell"), "{bad_err}");
+        }
+    }
+
+    fn fresh_temp_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "er_sc_test_{tag}_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        fs::create_dir(&dir).expect("should create fresh test dir");
+        dir
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn save_replaces_existing_file_and_leaves_no_temp_file() {
+        let dir = fresh_temp_dir("save_replace");
+        let path = dir.join("er-steamcontroller.toml");
+        fs::write(&path, "cast_hand = \"Left\"\n").expect("should seed existing config");
+
+        let mut cfg = ModConfig {
+            primary_pad_max_spells: 7,
+            ..Default::default()
+        };
+        Arc::make_mut(&mut cfg.custom_item_names).insert(1014, "Crimson Estus".to_string());
+        cfg.save(&path).expect("save over an existing file should succeed");
+
+        let reloaded = ModConfig::load_or_create(&path).expect("saved config should load");
+        assert_eq!(reloaded.cast_hand, CastHand::Auto);
+        assert_eq!(reloaded.primary_pad_max_spells, 7);
+        assert_eq!(
+            reloaded.custom_item_names.get(&1014).map(String::as_str),
+            Some("Crimson Estus")
         );
+        let entries: Vec<_> = fs::read_dir(&dir)
+            .expect("test dir should be readable")
+            .map(|e| e.expect("dir entry").file_name())
+            .collect();
+        assert_eq!(entries, [std::ffi::OsString::from("er-steamcontroller.toml")]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn failed_save_leaves_existing_file_untouched() {
+        let dir = fresh_temp_dir("save_fail");
+        let path = dir.join("er-steamcontroller.toml");
+        let original = "[custom_spell_names]\n4000 = \"Keep Me\"\n";
+        fs::write(&path, original).expect("should seed existing config");
+        // A directory squatting on the temp file path makes the temp write fail on every OS.
+        fs::create_dir(dir.join("er-steamcontroller.toml.tmp")).expect("should block temp path");
+
+        let err = ModConfig::default()
+            .save(&path)
+            .expect_err("save must fail when the temp file cannot be written");
+        assert!(err.starts_with("write failed"), "{err}");
+        assert_eq!(
+            fs::read_to_string(&path).expect("original config should still exist"),
+            original
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn failed_rename_removes_temp_file() {
+        let dir = fresh_temp_dir("save_rename_fail");
+        // A directory at the target path lets the temp write succeed but makes the rename fail
+        // on every OS.
+        let path = dir.join("er-steamcontroller.toml");
+        fs::create_dir(&path).expect("should block target path");
+
+        let err = ModConfig::default()
+            .save(&path)
+            .expect_err("save must fail when the rename cannot replace the target");
+        assert!(err.starts_with("rename failed"), "{err}");
+        assert!(
+            !dir.join("er-steamcontroller.toml.tmp").exists(),
+            "temp file must be removed after a failed rename"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     // Bugs caught: 0, False positives: 0
