@@ -22,11 +22,11 @@ pub use layout::{
     zone_rotation_offset_deg,
 };
 pub use state::{
-    CastAction, CastIntent, CastStateMachine, DEFAULT_CHARGE_PRESSURE_THRESHOLD,
+    CastIntent, CastStateMachine, DEFAULT_CHARGE_PRESSURE_THRESHOLD,
     DEFAULT_FULL_CHARGE_HOLD_MS, DEFAULT_PRESSURE_CLICK_THRESHOLD, FrameHapticInput,
     HeavySlot2Action, HeavySlot2Controller, HeavySlot2Input, MAX_FULL_CHARGE_HOLD_MS, MAX_PRESSURE,
     MIN_FULL_CHARGE_HOLD_MS, MIN_STAGE2_PRESSURE_GAP, PadActionTarget, PadRuntimeState, PadSample,
-    SLOT1_RESTORE_GRACE_MS, Slot1LockController, Slot1LockInput, SprintDodgeAction,
+    SLOT_RESTORE_GRACE_MS, Slot1LockController, Slot1LockInput, SprintDodgeAction,
     SprintDodgeController, SprintDodgeInput, SprintState, StateConfig, StepInput,
     TOGGLE_SPRINT_STOP_GRACE_MS, TouchpadState, select_frame_haptic,
 };

@@ -16,7 +16,7 @@ use eldenring::cs::{
 };
 use eldenring::fd4::{FD4PadManager, FD4TaskData, InputType};
 use er_sc_core::{
-    CastAction, CastButton, CastStateMachine, CatalystCapabilities, FrameHapticInput,
+    CastButton, CastStateMachine, CatalystCapabilities, FrameHapticInput,
     HeavySlot2Controller, HeavySlot2Input, PadActionTarget, PadCategory,
     PadSide, PerPad, Slot1LockController, Slot1LockInput, SprintDodgeAction, SprintDodgeController,
     SprintDodgeInput, SprintState, StepInput, TouchpadState, WeaponInventoryCandidate, WeaponStance,
@@ -581,7 +581,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         actions_enabled: allow_polling && !settings_open,
         dt_ms,
     };
-    let cast_action = local.sm.step(frame, |idx| {
+    let sm_intent = local.sm.step(frame, |idx| {
         attuned_spells
             .get(idx)
             .is_some_and(|s| s.chargeable && s.has_enough_fp)
@@ -596,13 +596,8 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         from_state_machine: bool,
     }
 
-    let sm_intent = match cast_action {
-        CastAction::Inject(intent) => Some(intent),
-        CastAction::None => None,
-    };
-
-    let effective_action = match cast_action {
-        CastAction::Inject(intent) => Some(EffectiveAction {
+    let effective_action = match sm_intent {
+        Some(intent) => Some(EffectiveAction {
             source_pad: intent.source_pad,
             target: intent.target,
             is_new_press: intent.is_new_press,
@@ -610,7 +605,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
             charge_lock_engaged: intent.charge_lock_engaged,
             from_state_machine: true,
         }),
-        CastAction::None => {
+        None => {
             if local.manual_pulse_remaining > 0 && allow_polling {
                 local.manual_pulse_remaining -= 1;
                 let is_first = local.manual_pulse_first;
@@ -933,12 +928,12 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
     if let Some(compact_idx) = local.slot1_lock.step(Slot1LockInput {
         lock_enabled: cfg.state.lock_slot1_default_spell && spells_assigned,
         trigger_mode: cfg.state.trigger_mode,
-        attuned_spell_count: attuned_spells.len(),
+        slot_count: attuned_spells.len(),
         allow_update: slot_control_allowed,
         cast_active: cast_injected || heavy_cast_injected,
-        hovered_spell: local.sm.active_hover_spell(),
-        hover_edge_spell: local.sm.hover_select_spell(),
-        physical_cast_held,
+        hovered_slot: local.sm.active_hover_spell(),
+        hover_edge_slot: local.sm.hover_select_spell(),
+        physical_button_held: physical_cast_held,
         dt_ms,
     }) && let Some(spell) = attuned_spells.get(compact_idx)
     {
@@ -960,12 +955,12 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
     if let Some(compact_idx) = local.quick_slot1_lock.step(Slot1LockInput {
         lock_enabled: cfg.state.lock_slot1_default_consumable && consumables_assigned,
         trigger_mode: cfg.state.trigger_mode,
-        attuned_spell_count: equipped_consumables.len(),
+        slot_count: equipped_consumables.len(),
         allow_update: slot_control_allowed,
         cast_active: item_injected,
-        hovered_spell: local.sm.active_hover_consumable(),
-        hover_edge_spell: local.sm.hover_select_consumable(),
-        physical_cast_held: physical_use_item_held,
+        hovered_slot: local.sm.active_hover_consumable(),
+        hover_edge_slot: local.sm.hover_select_consumable(),
+        physical_button_held: physical_use_item_held,
         dt_ms,
     }) && let Some(item) = equipped_consumables.get(compact_idx)
     {
@@ -1070,6 +1065,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
 
         hud.pads = PerPad::from_fn(|side| PadHud {
             state: local.sm.pads[side],
+            charge_locked: local.sm.charge_locked_pad() == Some(side),
             peak_pressure: local.peak_pressure[side],
             last_touch: local.last_touch[side],
         });

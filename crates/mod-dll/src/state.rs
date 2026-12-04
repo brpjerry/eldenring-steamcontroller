@@ -127,6 +127,8 @@ pub struct PadHud {
     /// The state machine's view of the pad as of this game tick. With no player loaded, only
     /// `sample` is populated.
     pub state: PadRuntimeState,
+    /// True while this pad owns the state machine's latched full-charge cast.
+    pub charge_locked: bool,
     /// Highest pressure seen on the pad since the last "Reset Peak".
     pub peak_pressure: f32,
     /// When the pad was last touched in game; times the tap-to-show fade-out.
@@ -605,7 +607,7 @@ impl SharedState {
 mod tests {
     use er_sc_core::triton::{PID_STEAM_DECK, PID_TRITON_PUCK, PID_TRITON_WIRED};
     use er_sc_core::{
-        CastAction, CastStateMachine, PadSample, StepInput, TriggerMode, WheelCounts, plan_wheels,
+        CastStateMachine, PadSample, StepInput, TriggerMode, WheelCounts, plan_wheels,
     };
 
     use super::*;
@@ -884,12 +886,12 @@ mod tests {
             };
             let _ = hid.apply_report(&deck, hovering, t0);
             for _ in 0..2 {
-                assert_eq!(frame(&hid, t0), CastAction::None, "{case}");
+                assert_eq!(frame(&hid, t0), None, "{case}");
             }
 
             handoff(&mut hid, lifted, t1);
             for _ in 0..3 {
-                if frame(&hid, t1) != CastAction::None {
+                if frame(&hid, t1).is_some() {
                     fired_cases.push(case);
                     break;
                 }
