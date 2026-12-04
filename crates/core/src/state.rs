@@ -2664,6 +2664,22 @@ mod tests {
 
     // Bugs caught: 0, False positives: 0
     #[test]
+    fn touch_release_lift_after_a_hard_press_rearms_the_next_contact() {
+        // Hard-press A (fires on the squeeze, not on lift) -> lift -> light touch on B -> lift =>
+        // B casts on its own lift; the hard press consumed only its own contact's release.
+        assert_eq!(
+            touch_release_new_presses(&[
+                right(touch(NORTH).p(0.95)),
+                lifted(),
+                right(touch(EAST).p(0.40)),
+                lifted(),
+            ]),
+            vec![0, 1]
+        );
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
     fn touch_release_non_chargeable_same_zone_re_squeeze_stays_silent() {
         // Non-chargeable spell in TouchRelease — after the short pulse finishes, same-zone
         // pressure wobble must not bypass stage2_zone_consumed via fallback path.
@@ -2699,6 +2715,25 @@ mod tests {
         // charge_lock_engaged.
         assert_eq!(rig.frame(right(click(EAST).p(0.60))), Inject(hold(Right, Spell(1)).locked()));
         assert_eq!(rig.frame(right(click(EAST).p(0.98))), Inject(hold(Right, Spell(1)).locked()));
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn stage2_hysteresis_holds_a_clickless_hard_press_through_pressure_wobble() {
+        // Click mode with soft-press off: a hard press without the hardware click is "clicked"
+        // only through Stage 2. Non-chargeable, so the cast lasts exactly while it stays pressed.
+        let mut rig = Rig::new(charge_cfg(0.85, 1000), 4).non_chargeable();
+        let north = |pressure| right(touch(NORTH).p(pressure));
+
+        assert_eq!(rig.frame(north(0.90)), Inject(press(Right, Spell(0))));
+        // 0.83 is below the 0.85 threshold but above the 0.82 exit: still one held cast, well
+        // past the 2-frame pulse, with no release gap and no second new press.
+        for pressure in [0.83, 0.90, 0.83, 0.83, 0.90, 0.83] {
+            assert_eq!(rig.frame(north(pressure)), Inject(hold(Right, Spell(0))));
+        }
+        // Dropping below the exit releases; squeezing again is a new press.
+        assert_eq!(rig.frame(north(0.70)), CastAction::None);
+        assert_eq!(rig.frame(north(0.90)), Inject(press(Right, Spell(0))));
     }
 
     // Bugs caught: 0, False positives: 0
