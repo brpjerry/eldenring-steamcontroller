@@ -507,8 +507,8 @@ impl Slot1LockController {
             if let Some(slot_idx) = input.hovered_slot {
                 let hover_changed = Some(slot_idx) != self.last_hovered_slot;
                 if self.post_cast_grace && !hover_changed && !input.physical_button_held {
-                    // Thumb stayed stationary on the pre-cast spell while an R2/touchpad cast
-                    // finished: preserve the cast spell across the roll/recovery buffer window.
+                    // Thumb stayed stationary on the pre-cast slot while an R2/touchpad action
+                    // finished: preserve that slot across the roll/recovery buffer window.
                     if !count_down_grace(&mut self.restore_grace_ms, dt_ms) {
                         return None;
                     }
@@ -532,11 +532,11 @@ impl Slot1LockController {
             if input.physical_button_held {
                 if self.hold_through_lift {
                     // Player lifted finger off the trackpad while continuously holding the same
-                    // shoulder-button cast from hover: keep that spell selected until release.
+                    // cast/use button press from hover: keep that slot selected until release.
                     self.restore_grace_ms = SLOT_RESTORE_GRACE_MS;
                     return None;
                 }
-                // Fresh shoulder-button press while not hovering any spell: always cast Slot 1.
+                // Fresh cast/use button press while not hovering any slot: always use Slot 1.
                 self.restore_grace_ms = 0.0;
                 return Some(0);
             }
@@ -548,8 +548,8 @@ impl Slot1LockController {
         }
 
         // Touchpad cast modes (`Click`, `TouchRelease`, `TouchImmediate`) with Slot 1 locked:
-        // keep Slot 1 pinned while idle, honor immediate physical shoulder casts, and otherwise
-        // preserve the touchpad-cast slot across the post-cast buffer grace window.
+        // keep Slot 1 pinned while idle, honor immediate physical cast/use presses, and otherwise
+        // preserve the touchpad-triggered slot across the post-cast buffer grace window.
         self.last_hovered_slot = None;
         self.hold_through_lift = false;
         self.post_cast_grace = false;
