@@ -3404,6 +3404,10 @@ mod tests {
 
         // Entering South (item 3) uses immediately.
         assert_eq!(rig.frame(left(touch(SOUTH).p(0.3))), Inject(press(Left, Consumable(3))));
+
+        // Switching to HoverOnly cancels the remaining frame of the item pulse.
+        rig.cfg.trigger_mode = TriggerMode::HoverOnly;
+        assert_eq!(rig.frame(lifted()), CastAction::None);
     }
 
     // Bugs caught: 0, False positives: 0
@@ -3452,9 +3456,10 @@ mod tests {
             rig.frame(pads(click(EAST).p(0.5), click(NORTH).p(0.5))),
             Inject(press(Right, Spell(0)))
         );
-        // The losing click is dropped, not queued: the spell pulse runs out, and a fresh Left
-        // click then fires at once.
+        // The losing click is dropped, not queued: the spell pulse runs out, the idle frame
+        // after it stays silent, and a fresh Left click then fires at once.
         assert_eq!(rig.frame(lifted()), Inject(hold(Right, Spell(0))));
+        assert_eq!(rig.frame(lifted()), CastAction::None);
         assert_eq!(rig.frame(lifted()), CastAction::None);
         assert_eq!(rig.frame(left(click(EAST).p(0.5))), Inject(press(Left, Consumable(1))));
     }
@@ -3516,8 +3521,10 @@ mod tests {
             Inject(press(Left, Consumable(0)))
         );
         assert_eq!(rig.sm.right.hovered_consumable_index(), Some(4));
-        // The losing overflow click is dropped, not queued behind the winning pulse.
+        // The losing overflow click is dropped, not queued behind the winning pulse: nothing
+        // fires on the frame the pulse ends or on the one after it.
         assert_eq!(rig.frame(lifted()), Inject(hold(Left, Consumable(0))));
+        assert_eq!(rig.frame(lifted()), CastAction::None);
         assert_eq!(rig.frame(lifted()), CastAction::None);
     }
 
@@ -3583,9 +3590,11 @@ mod tests {
         // clicked.
         assert_eq!(rig.frame(hard), Inject(hold(Right, right_hand_weapon0)));
         assert_eq!(rig.frame(hard), CastAction::None);
+        // Still clicked on the frame after the pulse: nothing was queued behind it.
+        assert_eq!(rig.frame(hard), CastAction::None);
 
-        // Kept in this test because it also shows the finished pulse left nothing queued: a
-        // soft press on the other pad fires at once. Overflow Left pad targets Left Hand under
+        // Kept in this test because it follows the finished pulse on the same machine: a soft
+        // press on the other pad fires at once. Overflow Left pad targets Left Hand under
         // MatchPad and indexes weapon 4 (North of 2-item overflow).
         assert_eq!(
             rig.frame(left(touch(NORTH).p(0.25))),
@@ -4024,6 +4033,8 @@ mod tests {
 
         assert!(!ctrl.step(SprintDodgeInput { enabled: false, ..base }).sprint_active);
         assert!(!ctrl.step(base).sprint_active);
+        // The paddle was released across the reconnect, so the next tap is deliberate and latches.
+        assert!(ctrl.step(SprintDodgeInput { sprint_paddle_held: true, ..base }).sprint_active);
     }
 
     // Bugs caught: 0, False positives: 0
@@ -4106,9 +4117,8 @@ mod tests {
 
     // Bugs caught: 0, False positives: 0
     #[test]
-    fn toggle_sprint_standstill_tap_latches_without_dash_and_toggle_off_falls_back_to_hold() {
-        // Standstill tap on foot latches without forcing dash while idle, engages dash on move;
-        // turning toggle_sprint off while latched immediately falls back to hold semantics.
+    fn toggle_sprint_standstill_tap_latches_without_dash_until_movement_starts() {
+        // Standstill tap on foot latches without forcing dash while idle, engages dash on move.
         let base = sprint_input(true);
         let mut ctrl = sprint_ctrl_in_gameplay(base);
 
@@ -4122,6 +4132,14 @@ mod tests {
         let started_moving = ctrl.step(base);
         assert!(started_moving.sprint_active);
         assert!(started_moving.set_on_foot_dash);
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn turning_toggle_sprint_off_while_latched_falls_back_to_hold() {
+        // Turning toggle_sprint off while latched immediately falls back to hold semantics.
+        let (mut ctrl, base) = toggled_sprint_ctrl();
+
         let switched_to_hold = ctrl.step(SprintDodgeInput { toggle_sprint: false, ..base });
         assert!(!switched_to_hold.sprint_active);
         assert_eq!(switched_to_hold.sprint_state, SprintState::Idle);
