@@ -323,7 +323,7 @@ pub fn decode_png_rgba(png_bytes: &[u8], max_dim: u32) -> Result<DecodedIcon, St
 /// is) with an unweighted box filter: each output pixel is the plain mean of every source pixel
 /// its footprint touches, without weighting edge pixels by coverage. Color is averaged weighted
 /// by alpha (premultiplied space) to prevent dark edge fringes.
-pub fn downscale_rgba(src: Vec<u8>, src_w: u32, src_h: u32, max_dim: u32) -> DecodedIcon {
+fn downscale_rgba(src: Vec<u8>, src_w: u32, src_h: u32, max_dim: u32) -> DecodedIcon {
     if max_dim == 0 || (src_w <= max_dim && src_h <= max_dim) {
         return DecodedIcon {
             width: src_w,
@@ -404,9 +404,7 @@ mod runtime {
     use hudhook::imgui::TextureId;
     use tracing::{debug, info, warn};
 
-    use crate::bhd::{
-        MAX_DCX_UNCOMPRESSED_BYTES, SoloEntry, extract_tpf_dds, parse_bhf4_knowledge_index,
-    };
+    use crate::bhd::{MAX_ENTRY_BYTES, SoloEntry, extract_tpf_dds, parse_bhf4_knowledge_index};
     use crate::game_files::GameFiles;
 
     use super::{
@@ -574,7 +572,7 @@ mod runtime {
             let Some(&entry) = self.index.get(&icon_id) else {
                 return Ok(None);
             };
-            if entry.size == 0 || entry.size > MAX_DCX_UNCOMPRESSED_BYTES {
+            if entry.size == 0 || entry.size > MAX_ENTRY_BYTES {
                 return Err(format!(
                     "icon {icon_id} entry size {} out of bounds",
                     entry.size
