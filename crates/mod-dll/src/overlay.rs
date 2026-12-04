@@ -656,7 +656,7 @@ impl SpellWheelOverlay {
                     ui.text("Consumables");
                     let _col = ui.push_style_color(StyleColor::Text, [0.95, 0.78, 0.35, 0.95]);
                     ui.text_wrapped(
-                        "Consumables data & overlay are not wired yet; Consumables pads stay inert until enabled.",
+                        "Consumables touchpad activation is active; the dedicated Consumables wheel overlay is coming next.",
                     );
                     drop(_col);
                     if ui.checkbox(
@@ -1076,6 +1076,12 @@ impl SpellWheelOverlay {
                                 qty_tag,
                                 fp_tag,
                             ));
+                            ui.same_line();
+                            if ui.small_button(format!("Use##item_{}", item.compact_index))
+                                && let Ok(mut m) = self.shared.manual_test_item.lock()
+                            {
+                                *m = Some(item.compact_index);
+                            }
                         }
                     }
                 }

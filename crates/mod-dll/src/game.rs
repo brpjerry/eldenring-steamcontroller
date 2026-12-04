@@ -17,10 +17,10 @@ use eldenring::cs::{
 use eldenring::fd4::{FD4PadManager, FD4TaskData, InputType};
 use er_sc_core::{
     CastAction, CastButton, CastStateMachine, CatalystCapabilities, FrameHapticInput,
-    HeavySlot2Controller, HeavySlot2Input, PadCategory, PadSide, Slot1LockController,
-    Slot1LockInput, TouchpadState, WeaponStance, active_cast_buttons, compact_attuned_spells,
-    compact_equipped_items, resolve_cast_button, resolve_heavy_slot2_cast_button,
-    select_frame_haptic,
+    HeavySlot2Controller, HeavySlot2Input, PadActionTarget, PadCategory, PadSide,
+    Slot1LockController, Slot1LockInput, TouchpadState, WeaponStance, active_cast_buttons,
+    compact_attuned_spells, compact_equipped_items, resolve_cast_button,
+    resolve_heavy_slot2_cast_button, select_frame_haptic,
 };
 use fromsoftware_shared::{FromStatic, SharedTaskImpExt};
 use tracing::{debug, info};
@@ -35,6 +35,7 @@ const STALE_HID_TIMEOUT: Duration = Duration::from_secs(5);
 struct GameTickState {
     sm: CastStateMachine,
     slot1_lock: Slot1LockController,
+    quick_slot1_lock: Slot1LockController,
     heavy_slot2: HeavySlot2Controller,
     last_frame_at: Option<Instant>,
     last_left_touch: Option<Instant>,
@@ -42,7 +43,7 @@ struct GameTickState {
     left_peak_pressure: f32,
     right_peak_pressure: f32,
     manual_pulse_remaining: u8,
-    manual_pulse_spell: Option<usize>,
+    manual_pulse_target: Option<PadActionTarget>,
     manual_pulse_first: bool,
     last_cast_summary: String,
     logged_vidx: bool,
@@ -55,6 +56,7 @@ impl Default for GameTickState {
         Self {
             sm: CastStateMachine::new(),
             slot1_lock: Slot1LockController::new(),
+            quick_slot1_lock: Slot1LockController::new(),
             heavy_slot2: HeavySlot2Controller::new(),
             last_frame_at: None,
             last_left_touch: None,
@@ -62,7 +64,7 @@ impl Default for GameTickState {
             left_peak_pressure: 0.0,
             right_peak_pressure: 0.0,
             manual_pulse_remaining: 0,
-            manual_pulse_spell: None,
+            manual_pulse_target: None,
             manual_pulse_first: false,
             last_cast_summary: "None yet".to_string(),
             logged_vidx: false,
@@ -175,15 +177,19 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
             .sm
             .step_with_timing(&input, &cfg.to_state_config(), 0, false, dt_ms, |_| false);
         local.slot1_lock.reset();
+        local.quick_slot1_lock.reset();
         local.heavy_slot2.reset();
         local.last_left_touch = None;
         local.last_right_touch = None;
         local.manual_pulse_remaining = 0;
-        local.manual_pulse_spell = None;
+        local.manual_pulse_target = None;
         local.manual_pulse_first = false;
         local.last_cast_summary = "None yet".to_string();
         if let Ok(mut manual) = shared.manual_test_cast.lock() {
             *manual = None;
+        }
+        if let Ok(mut manual_item) = shared.manual_test_item.lock() {
+            *manual_item = None;
         }
         if let Ok(mut hud) = shared.hud.lock() {
             *hud = Default::default();
@@ -233,7 +239,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
     let right_catalyst = inspect_catalyst(solo_param, right_weapon_id);
     let left_catalyst = inspect_catalyst(solo_param, left_weapon_id);
 
-    let (active_quick_raw_slot, equipped_consumables, goods_names_loaded) = {
+    let (equipped_consumables, goods_names_loaded) = {
         let goods_guard = shared.goods_names.try_read().ok();
         let empty_names = BTreeMap::new();
         let goods_names = goods_guard.as_deref().unwrap_or(&empty_names);
@@ -244,14 +250,11 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
             goods_names,
             &cfg.custom_item_names,
         );
-        (
-            player_data.equipment.equip_item_data.selected_quick_slot,
-            items,
-            goods_names.len(),
-        )
+        (items, goods_names.len())
     };
 
     let equip_magic = &mut *player_data.equipment.equip_magic_data;
+    let equip_item = &mut player_data.equipment.equip_item_data;
     let raw_ids: [i32; 14] = std::array::from_fn(|i| equip_magic.entries[i].param_id);
     let compacted = compact_attuned_spells(&raw_ids);
 
@@ -300,6 +303,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         allow_polling,
         physical_cast_held,
         physical_strong_attack,
+        physical_use_item_held,
         attack_vidx,
         strong_attack_vidx,
         guard_vidx,
@@ -314,15 +318,16 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
                     .flatten()
                     .any(|btn| pad.poll_digital_input(cast_button_to_user_input_key(btn))),
                 pad.poll_digital_input(UserInputKey::StrongAttack),
+                pad.poll_digital_input(UserInputKey::UseItem),
                 resolve_digital_vidx(pad, UserInputKey::Attack),
                 resolve_digital_vidx(pad, UserInputKey::StrongAttack),
                 resolve_digital_vidx(pad, UserInputKey::Guard),
                 resolve_digital_vidx(pad, UserInputKey::Skill),
                 resolve_digital_vidx(pad, UserInputKey::UseItem),
             ),
-            None => (false, false, false, None, None, None, None, None),
+            None => (false, false, false, false, None, None, None, None, None),
         },
-        _ => (false, false, false, None, None, None, None, None),
+        _ => (false, false, false, false, None, None, None, None, None),
     };
 
     if !local.logged_vidx
@@ -346,7 +351,14 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
     if let Ok(mut manual) = shared.manual_test_cast.lock()
         && let Some(idx) = manual.take()
     {
-        local.manual_pulse_spell = Some(idx);
+        local.manual_pulse_target = Some(PadActionTarget::Spell(idx));
+        local.manual_pulse_remaining = cfg.min_cast_pulse_frames.max(4);
+        local.manual_pulse_first = true;
+    }
+    if let Ok(mut manual_item) = shared.manual_test_item.lock()
+        && let Some(idx) = manual_item.take()
+    {
+        local.manual_pulse_target = Some(PadActionTarget::Consumable(idx));
         local.manual_pulse_remaining = cfg.min_cast_pulse_frames.max(4);
         local.manual_pulse_first = true;
     }
@@ -358,10 +370,11 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
     // Reserve Slot 2 off the trackpad wheel only while R2 can actually cast it with the
     // currently active pure catalyst; otherwise keep Slot 2 reachable on the wheel.
     state_cfg.catalyst_heavy_casts_slot2 &= heavy_slot2_button.is_some();
-    let cast_action = local.sm.step_with_timing(
+    let cast_action = local.sm.step_with_slots(
         &input,
         &state_cfg,
         attuned_spells.len(),
+        equipped_consumables.len(),
         allow_polling && !settings_open,
         dt_ms,
         |idx| {
@@ -371,9 +384,9 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         },
     );
 
-    struct EffectiveCast {
+    struct EffectiveAction {
         source_pad: PadSide,
-        compact_idx: usize,
+        target: PadActionTarget,
         is_new_press: bool,
         is_charge_locked: bool,
         charge_lock_engaged: bool,
@@ -385,10 +398,10 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         CastAction::None => None,
     };
 
-    let effective_cast = match cast_action {
-        CastAction::Inject(intent) => Some(EffectiveCast {
+    let effective_action = match cast_action {
+        CastAction::Inject(intent) => Some(EffectiveAction {
             source_pad: intent.source_pad,
-            compact_idx: intent.spell_index,
+            target: intent.target,
             is_new_press: intent.is_new_press,
             is_charge_locked: intent.is_charge_locked,
             charge_lock_engaged: intent.charge_lock_engaged,
@@ -399,16 +412,16 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
                 local.manual_pulse_remaining -= 1;
                 let is_first = local.manual_pulse_first;
                 local.manual_pulse_first = false;
-                local.manual_pulse_spell.map(|idx| EffectiveCast {
+                local.manual_pulse_target.map(|target| EffectiveAction {
                     source_pad: PadSide::Right,
-                    compact_idx: idx,
+                    target,
                     is_new_press: is_first,
                     is_charge_locked: false,
                     charge_lock_engaged: false,
                     from_state_machine: false,
                 })
             } else {
-                local.manual_pulse_spell = None;
+                local.manual_pulse_target = None;
                 local.manual_pulse_first = false;
                 None
             }
@@ -416,86 +429,146 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
     };
 
     let mut active_cast_for_hud = None;
+    let mut active_item_for_hud = None;
     let mut active_cast_charge_locked = false;
     let mut cast_injected = false;
-    let mut sm_cast_succeeded = false;
-    let mut sm_cast_blocked = false;
+    let mut item_injected = false;
+    let mut sm_action_succeeded = false;
+    let mut sm_action_blocked = false;
 
-    if let Some(ref cast) = effective_cast
-        && let Some(spell) = attuned_spells.get(cast.compact_idx)
-    {
-        match resolve_cast_button(
-            cfg.cast_hand,
-            cast.source_pad,
-            spell.school,
-            stance,
-            right_catalyst,
-            left_catalyst,
-        ) {
-            Some(button) => {
-                let input_key = cast_button_to_user_input_key(button);
-                if let Some(pm) = pad_man.as_deref_mut()
-                    && let Some(in_game_pad) = pm.get_in_game_pad_mut()
-                    && inject_digital_key(in_game_pad, input_key)
-                {
-                    cast_injected = true;
-                    equip_magic.selected_slot = spell.raw_slot_index as i32;
-                    active_cast_for_hud = Some((cast.source_pad, cast.compact_idx));
-                    active_cast_charge_locked = cast.is_charge_locked;
-                    if cast.from_state_machine {
-                        if spell.has_enough_fp {
-                            sm_cast_succeeded = true;
-                        } else {
-                            sm_cast_blocked = true;
+    if let Some(ref action) = effective_action {
+        match action.target {
+            PadActionTarget::Spell(compact_idx) => {
+                if let Some(spell) = attuned_spells.get(compact_idx) {
+                    match resolve_cast_button(
+                        cfg.cast_hand,
+                        action.source_pad,
+                        spell.school,
+                        stance,
+                        right_catalyst,
+                        left_catalyst,
+                    ) {
+                        Some(button) => {
+                            let input_key = cast_button_to_user_input_key(button);
+                            if let Some(pm) = pad_man.as_deref_mut()
+                                && let Some(in_game_pad) = pm.get_in_game_pad_mut()
+                                && inject_digital_key(in_game_pad, input_key)
+                            {
+                                cast_injected = true;
+                                equip_magic.selected_slot = spell.raw_slot_index as i32;
+                                active_cast_for_hud = Some((action.source_pad, compact_idx));
+                                active_cast_charge_locked = action.is_charge_locked;
+                                if action.from_state_machine {
+                                    if spell.has_enough_fp {
+                                        sm_action_succeeded = true;
+                                    } else {
+                                        sm_action_blocked = true;
+                                    }
+                                }
+                                if action.is_new_press || action.charge_lock_engaged {
+                                    let btn = button.label();
+                                    let suffix = if action.is_charge_locked {
+                                        " [FULL CHARGE]"
+                                    } else {
+                                        ""
+                                    };
+                                    local.last_cast_summary = format!(
+                                        "{} (slot {}, {}){}",
+                                        spell.name,
+                                        spell.raw_slot_index + 1,
+                                        btn,
+                                        suffix
+                                    );
+                                    if action.charge_lock_engaged {
+                                        debug!(
+                                            spell = %spell.name,
+                                            raw_slot = spell.raw_slot_index,
+                                            button = btn,
+                                            hold_ms = state_cfg.effective_full_charge_hold_ms(),
+                                            "Engaged Stage 2 full-charge cast lock"
+                                        );
+                                    } else {
+                                        debug!(
+                                            spell = %spell.name,
+                                            raw_slot = spell.raw_slot_index,
+                                            button = btn,
+                                            stance = stance.label(),
+                                            "Triggered immediate spell cast"
+                                        );
+                                    }
+                                }
+                            }
                         }
-                    }
-                    if cast.is_new_press || cast.charge_lock_engaged {
-                        let btn = button.label();
-                        let suffix = if cast.is_charge_locked {
-                            " [FULL CHARGE]"
-                        } else {
-                            ""
-                        };
-                        local.last_cast_summary = format!(
-                            "{} (slot {}, {}){}",
-                            spell.name,
-                            spell.raw_slot_index + 1,
-                            btn,
-                            suffix
-                        );
-                        if cast.charge_lock_engaged {
-                            debug!(
-                                spell = %spell.name,
-                                raw_slot = spell.raw_slot_index,
-                                button = btn,
-                                hold_ms = state_cfg.effective_full_charge_hold_ms(),
-                                "Engaged Stage 2 full-charge cast lock"
-                            );
-                        } else {
-                            debug!(
-                                spell = %spell.name,
-                                raw_slot = spell.raw_slot_index,
-                                button = btn,
-                                stance = stance.label(),
-                                "Triggered immediate spell cast"
-                            );
+                        None => {
+                            if action.from_state_machine {
+                                local.sm.cancel_active_cast();
+                                sm_action_blocked = true;
+                            } else {
+                                local.manual_pulse_remaining = 0;
+                                local.manual_pulse_target = None;
+                            }
+                            if action.is_new_press {
+                                local.last_cast_summary =
+                                    format!("No matching catalyst for {}", spell.name);
+                                debug!(
+                                    spell = %spell.name,
+                                    school = ?spell.school,
+                                    stance = stance.label(),
+                                    "Skipped cast: no active catalyst can cast spell"
+                                );
+                            }
                         }
                     }
                 }
             }
-            None => {
-                if cast.from_state_machine {
-                    local.sm.cancel_active_cast();
-                    sm_cast_blocked = true;
-                }
-                if cast.is_new_press {
-                    local.last_cast_summary = format!("No matching catalyst for {}", spell.name);
-                    debug!(
-                        spell = %spell.name,
-                        school = ?spell.school,
-                        stance = stance.label(),
-                        "Skipped cast: no active catalyst can cast spell"
-                    );
+            PadActionTarget::Consumable(compact_idx) => {
+                if let Some(item) = equipped_consumables.get(compact_idx) {
+                    if !item.can_use {
+                        if action.from_state_machine {
+                            local.sm.cancel_active_cast();
+                            sm_action_blocked = true;
+                        } else {
+                            local.manual_pulse_remaining = 0;
+                            local.manual_pulse_target = None;
+                        }
+                        if action.is_new_press {
+                            local.last_cast_summary = if item.is_consumable && item.quantity == 0 {
+                                format!("Empty: {}", item.name)
+                            } else {
+                                format!("Not enough FP: {}", item.name)
+                            };
+                            debug!(
+                                item = %item.name,
+                                raw_slot = item.raw_slot_index,
+                                quantity = item.quantity,
+                                fp_cost = item.fp_cost,
+                                "Skipped consumable use: item empty or insufficient FP"
+                            );
+                        }
+                    } else if let Some(pm) = pad_man.as_deref_mut()
+                        && let Some(in_game_pad) = pm.get_in_game_pad_mut()
+                        && inject_digital_key(in_game_pad, UserInputKey::UseItem)
+                    {
+                        item_injected = true;
+                        equip_item.selected_quick_slot = item.raw_slot_index as i32;
+                        active_item_for_hud = Some((action.source_pad, compact_idx));
+                        if action.from_state_machine {
+                            sm_action_succeeded = true;
+                        }
+                        if action.is_new_press {
+                            local.last_cast_summary = format!(
+                                "{} (quick slot {}, X)",
+                                item.name,
+                                item.raw_slot_index + 1
+                            );
+                            debug!(
+                                item = %item.name,
+                                raw_slot = item.raw_slot_index,
+                                quantity = item.quantity,
+                                "Triggered immediate Quick Item use"
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -597,11 +670,39 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         }
     }
 
+    let consumables_assigned = cfg.has_category(PadCategory::Consumables);
+    if let Some(compact_idx) = local.quick_slot1_lock.step(Slot1LockInput {
+        lock_enabled: cfg.lock_slot1_default_consumable && consumables_assigned,
+        trigger_mode: cfg.trigger_mode,
+        attuned_spell_count: equipped_consumables.len(),
+        allow_update: allow_polling && !settings_open,
+        cast_active: item_injected,
+        hovered_spell: local.sm.active_hover_consumable(),
+        hover_edge_spell: local.sm.hover_select_consumable(),
+        physical_cast_held: physical_use_item_held,
+        dt_ms,
+    }) && let Some(item) = equipped_consumables.get(compact_idx)
+    {
+        let raw_slot = item.raw_slot_index as i32;
+        let prev_raw_slot = equip_item.selected_quick_slot;
+        if prev_raw_slot != raw_slot {
+            equip_item.selected_quick_slot = raw_slot;
+            debug!(
+                item = %item.name,
+                prev_raw_slot,
+                raw_slot = item.raw_slot_index,
+                lock_slot1 = cfg.lock_slot1_default_consumable,
+                "Updated active Quick Item slot"
+            );
+        }
+    }
+
+    let primary_haptic_pad = Some(state_cfg.priority_pad());
     if let Some((pad, event)) = select_frame_haptic(FrameHapticInput {
         intent: sm_intent,
-        cast_succeeded: sm_cast_succeeded,
-        cast_blocked: sm_cast_blocked,
-        primary_pad: cfg.primary_spell_pad(),
+        cast_succeeded: sm_action_succeeded,
+        cast_blocked: sm_action_blocked,
+        primary_pad: primary_haptic_pad,
         left_zone_crossed: local.sm.left.zone_crossed,
         right_zone_crossed: local.sm.right.zone_crossed,
         haptics_enabled: cfg.haptics_enabled,
@@ -611,6 +712,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
     }
 
     let active_raw_slot = equip_magic.selected_slot;
+    let active_quick_raw_slot = equip_item.selected_quick_slot;
     let active_charge_progress = if active_cast_charge_locked {
         local.sm.active_charge_progress()
     } else {
@@ -641,9 +743,12 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         hud.right_peak_pressure = local.right_peak_pressure;
         hud.left_hovered_zone = local.sm.left.hovered_zone;
         hud.right_hovered_zone = local.sm.right.hovered_zone;
-        hud.left_hovered_spell = local.sm.left.hovered_spell_index;
-        hud.right_hovered_spell = local.sm.right.hovered_spell_index;
+        hud.left_hovered_spell = local.sm.left.hovered_spell_index();
+        hud.right_hovered_spell = local.sm.right.hovered_spell_index();
+        hud.left_hovered_consumable = local.sm.left.hovered_consumable_index();
+        hud.right_hovered_consumable = local.sm.right.hovered_consumable_index();
         hud.active_cast = active_cast_for_hud;
+        hud.active_item = active_item_for_hud;
         hud.active_cast_charge_locked = active_cast_charge_locked;
         hud.active_cast_charge_progress = active_charge_progress;
         hud.last_left_touch = local.last_left_touch;

@@ -103,9 +103,13 @@ pub struct HudSnapshot {
     pub right_hovered_zone: Option<usize>,
     pub left_hovered_spell: Option<usize>,
     pub right_hovered_spell: Option<usize>,
+    pub left_hovered_consumable: Option<usize>,
+    pub right_hovered_consumable: Option<usize>,
 
     /// Currently casting `(source_pad, compacted_spell_index)`, if any.
     pub active_cast: Option<(PadSide, usize)>,
+    /// Currently activating `(source_pad, compacted_consumable_index)`, if any.
+    pub active_item: Option<(PadSide, usize)>,
     /// True while `active_cast` is latched into a Stage 2 full-charge hold.
     pub active_cast_charge_locked: bool,
     /// Normalized `0.0..=1.0` elapsed progress of the latched Stage 2 full-charge hold.
@@ -160,6 +164,8 @@ pub struct SharedState {
     pub settings_open: AtomicBool,
     /// Optional manual test-cast triggered from the Page Up diagnostics panel (`compacted_spell_idx`).
     pub manual_test_cast: Mutex<Option<usize>>,
+    /// Optional manual test Quick Item use triggered from the Page Up diagnostics panel (`compacted_item_idx`).
+    pub manual_test_item: Mutex<Option<usize>>,
     /// One-shot flag set from Page Up settings to clear peak pressure calibration readouts.
     pub reset_peak_pressure: AtomicBool,
     haptic_tx: SyncSender<HapticMessage>,
@@ -177,6 +183,7 @@ impl SharedState {
             goods_names: RwLock::new(BTreeMap::new()),
             settings_open: AtomicBool::new(false),
             manual_test_cast: Mutex::new(None),
+            manual_test_item: Mutex::new(None),
             reset_peak_pressure: AtomicBool::new(false),
             haptic_tx,
             haptic_rx: Mutex::new(Some(haptic_rx)),
