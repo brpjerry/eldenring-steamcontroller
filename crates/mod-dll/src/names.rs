@@ -1,5 +1,5 @@
-//! Native localized item and weapon names: the `GoodsName` and `WeaponName` FMG tables inside
-//! Elden Ring's `item*.msgbnd.dcx` binders, loaded once on a background thread.
+//! Native localized spell, item and weapon names: the `GoodsName` and `WeaponName` FMG tables
+//! inside Elden Ring's `item*.msgbnd.dcx` binders, loaded once on a background thread.
 
 use std::collections::BTreeMap;
 
@@ -113,7 +113,7 @@ mod runtime {
                     return;
                 };
                 let (goods, weapons) = load_item_names(files);
-                publish("GoodsName", "item", goods, &shared.goods_names);
+                publish("GoodsName", "item and spell", goods, &shared.goods_names);
                 publish("WeaponName", "weapon", weapons, &shared.weapon_names);
             });
         if let Err(e) = spawn {
@@ -391,6 +391,15 @@ mod tests {
             goods.get(&2010000).map(String::as_str),
             Some("Scadutree Fragment")
         );
+        // Spell names come from `GoodsName` under the `Magic` row id: a sorcery, an
+        // incantation, and a Shadow of the Erdtree sorcery.
+        for (id, spell) in [
+            (4000, "Glintstone Pebble"),
+            (6000, "Catch Flame"),
+            (2004320, "Rellana's Twin Moons"),
+        ] {
+            assert_eq!(goods.get(&id).map(String::as_str), Some(spell), "spell {id}");
+        }
         assert!(
             weapons.values().any(|v| v == "Milady"),
             "expected the DLC weapon Milady in loaded WeaponName entries"

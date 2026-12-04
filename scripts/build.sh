@@ -3,7 +3,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-echo "==> Running unit tests (core HID parser, layouts, state machine, config, spell table)..."
+echo "==> Running unit tests (core HID parser, layouts, state machine, config, names)..."
 cargo test --workspace
 
 echo "==> Cross-compiling Windows Elden Ring DLL (er_steamcontroller.dll)..."

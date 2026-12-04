@@ -413,6 +413,9 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
 
     let raw_ids: [i32; 14] =
         std::array::from_fn(|i| player_data.equipment.equip_magic_data.entries[i].param_id);
+    let goods_guard = shared.goods_names.try_read().ok();
+    let empty_names = BTreeMap::new();
+    let goods_names = goods_guard.as_deref().unwrap_or(&empty_names);
     // Skip `-1` empty and multi-slot continuation holes so every zone maps to a real spell.
     let attuned_spells: Vec<AttunedSpellInfo> = raw_ids
         .into_iter()
@@ -439,7 +442,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
             let school = param
                 .map(|p| SpellSchool::from_ez_state_behavior_type(p.ez_state_behavior_type()))
                 .unwrap_or(SpellSchool::Other);
-            let name = lookup_spell_name(param_id, &cfg.custom_spell_names);
+            let name = lookup_spell_name(param_id, goods_names, &cfg.custom_spell_names);
 
             AttunedSpellInfo {
                 compact_index,
@@ -455,6 +458,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
             }
         })
         .collect();
+    drop(goods_guard);
 
     let cast_buttons = active_cast_buttons(stance, right_catalyst, left_catalyst);
     let mut pad_man = unsafe { FD4PadManager::instance_mut() }.ok();
