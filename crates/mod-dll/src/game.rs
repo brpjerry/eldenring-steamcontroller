@@ -12,16 +12,16 @@ use std::time::Instant;
 use eldenring::cs::{
     CSInGamePad, CSMenuManImp, CSMouseMan, CSPad, CSTaskGroupIndex, CSTaskImp, ChrAsmArmStyle,
     ChrAsmSlot, EquipGameData, EquipParamGoods, GaitemHandle, GameDataMan, ItemCategory,
-    LadderState, Magic, SoloParamRepository, UserInputKey, WorldChrMan,
+    LadderState, Magic, PlayerGameData, PlayerIns, SoloParamRepository, UserInputKey, WorldChrMan,
 };
 use eldenring::fd4::{FD4PadManager, FD4TaskData, InputType};
 use er_sc_core::{
-    CastButton, CastStateMachine, CatalystCapabilities, FrameHapticInput, HeavySlot2Controller,
-    HeavySlot2Input, PadActionTarget, PadCategory, PadSide, PadWheel, PerPad, Slot1LockController,
-    Slot1LockInput, SprintDodgeAction, SprintDodgeController, SprintDodgeInput, StateConfig,
-    StepInput, TouchpadState, WeaponInventoryCandidate, WeaponStance, WheelCounts,
-    active_cast_buttons, plan_wheels, resolve_cast_button, resolve_heavy_slot2_cast_button,
-    select_frame_haptic, select_recent_weapons,
+    CastButton, CastIntent, CastStateMachine, CatalystCapabilities, FrameHapticInput,
+    HeavySlot2Controller, HeavySlot2Input, PadActionTarget, PadCategory, PadSide, PadWheel,
+    PerPad, Slot1LockController, Slot1LockInput, SprintDodgeAction, SprintDodgeController,
+    SprintDodgeInput, SprintState, StepInput, TouchpadState, WeaponInventoryCandidate,
+    WeaponStance, WheelCounts, active_cast_buttons, plan_wheels, resolve_cast_button,
+    resolve_heavy_slot2_cast_button, select_frame_haptic, select_recent_weapons,
 };
 use fromsoftware_shared::{FromStatic, SharedTaskImpExt};
 use tracing::{debug, info, warn};
@@ -42,10 +42,15 @@ use crate::weapons::{
     weapon_upgrade_level,
 };
 
+/// Frame time assumed on the first frame, which has no previous frame to measure from.
+const FIRST_FRAME_DT_MS: f32 = 1000.0 / 60.0;
+
 /// `CSRideNode::ride_state` value while actively riding Torrent (`0 = none`, `3 = getting on`,
 /// `5 = riding`, `7 = dismounting`); checked alongside `ride.is_mounted` during transitions.
 const RIDE_STATE_RIDING: u32 = 5;
 
+/// Per-frame state of the game task, owned by its closure.
+#[derive(Default)]
 struct GameTickState {
     sm: CastStateMachine,
     slot1_lock: Slot1LockController,
@@ -66,6 +71,108 @@ struct GameTickState {
     saved_disable_mouse_cursor: Option<bool>,
 }
 
+/// What every step of one game frame reads: the config and HID view it started with, and its
+/// timing.
+struct Frame<'a> {
+    shared: &'a SharedState,
+    cfg: ModConfig,
+    /// The pad state this frame is stepped with (`LiveHidState::frame_input`).
+    input: TouchpadState,
+    hid: HidDiag,
+    /// Real time since the previous frame.
+    dt_ms: f32,
+    settings_open: bool,
+}
+
+/// The game objects an in-game frame reads and writes; built for one frame and dropped with it.
+struct Game {
+    player: &'static PlayerIns,
+    data: &'static mut PlayerGameData,
+    params: Option<&'static SoloParamRepository>,
+    pad_man: Option<&'static mut FD4PadManager>,
+}
+
+impl Game {
+    /// `None` while no player, or no `GameDataMan` yet, is loaded.
+    fn acquire() -> Option<Self> {
+        let player = unsafe { WorldChrMan::instance() }.ok()?.main_player.as_deref()?;
+        let game_data_man = unsafe { GameDataMan::instance_mut() }.ok()?;
+        Some(Self {
+            player,
+            data: &mut *game_data_man.main_player_game_data,
+            params: unsafe { SoloParamRepository::instance() }.ok(),
+            pad_man: unsafe { FD4PadManager::instance_mut() }.ok(),
+        })
+    }
+
+    /// The in-game pad to poll, unless the game window is in the background.
+    fn pad(&self) -> Option<&CSInGamePad> {
+        let pad_man = self.pad_man.as_deref().filter(|pm| !pm.is_back_ground_window)?;
+        pad_man.get_in_game_pad()
+    }
+
+    fn pad_mut(&mut self) -> Option<&mut CSInGamePad> {
+        self.pad_man.as_deref_mut()?.get_in_game_pad_mut()
+    }
+
+    /// Presses `key` on the in-game pad for this frame. False when there is no pad or the key
+    /// has no usable binding.
+    fn inject(&mut self, key: UserInputKey) -> bool {
+        self.pad_mut().is_some_and(|pad| inject_digital_key(pad, key))
+    }
+
+    /// Releases `key` on the in-game pad (`clear_digital_key`).
+    fn clear(&mut self, key: UserInputKey) {
+        if let Some(pad) = self.pad_mut() {
+            clear_digital_key(pad, key);
+        }
+    }
+}
+
+/// The player's FP and loadout as read from game memory at the start of the frame.
+struct Loadout {
+    current_fp: u32,
+    max_fp: u32,
+    unlocked_magic_slots: u32,
+    stance: WeaponStance,
+    /// The active armament slot of each hand.
+    right_slot: ChrAsmSlot,
+    left_slot: ChrAsmSlot,
+    arms: Armaments,
+    consumables: Vec<EquippedConsumableInfo>,
+    spells: Vec<AttunedSpellInfo>,
+}
+
+/// The part of the loadout a weapon swap changes; read again after one (`read_armaments`).
+struct Armaments {
+    right_weapon_id: i32,
+    left_weapon_id: i32,
+    right_catalyst: CatalystCapabilities,
+    left_catalyst: CatalystCapabilities,
+    /// The Hardswaps pool. Empty on frames where nothing shows or uses it.
+    weapons: Vec<HardswapWeaponInfo>,
+}
+
+/// What the frame's action did, for the controllers that run after it, the haptic cue and the
+/// HUD.
+#[derive(Default)]
+struct Acted {
+    /// The `(source_pad, target)` the HUD shows as acting.
+    active: Option<(PadSide, PadActionTarget)>,
+    /// The cast is latched into a Stage 2 full-charge hold.
+    charge_locked: bool,
+    cast_injected: bool,
+    item_injected: bool,
+    /// The state machine's action went through.
+    sm_succeeded: bool,
+    /// The state machine's action was refused, or the game will refuse it (not enough FP).
+    sm_blocked: bool,
+}
+
+fn hand_label(is_right_hand: bool) -> &'static str {
+    if is_right_hand { "RH" } else { "LH" }
+}
+
 impl GameTickState {
     /// Resolves `EquipGear` by scanning the executable's code sections, so this is called on the
     /// init thread instead of a game frame.
@@ -78,42 +185,501 @@ impl GameTickState {
             }
         };
         Self {
-            sm: CastStateMachine::new(),
-            slot1_lock: Slot1LockController::new(),
-            quick_slot1_lock: Slot1LockController::new(),
-            heavy_slot2: HeavySlot2Controller::new(),
-            sprint_dodge: SprintDodgeController::new(),
-            hid_generation: 0,
-            last_frame_at: None,
-            last_touch: PerPad::default(),
-            peak_pressure: PerPad::default(),
-            manual_pulse: None,
             last_cast_summary: "None yet".to_string(),
-            logged_vidx: false,
             equip_gear_fn,
             hardswap_status,
-            saved_show_cursor: None,
-            saved_disable_mouse_cursor: None,
+            ..Self::default()
         }
     }
-}
 
-impl GameTickState {
+    /// Starts a frame: copies the config and the HID view, measures the frame time, and tracks
+    /// each pad's last touch and peak pressure.
+    fn begin_frame<'a>(&mut self, shared: &'a SharedState) -> Frame<'a> {
+        let cfg = shared.config.lock().map(|g| g.clone()).unwrap_or_default();
+        let now = Instant::now();
+        // A frame after an ownership change reads as disconnected, so every controller's
+        // disconnect handling resets it before the new owner's samples are stepped.
+        let (input, hid) = match shared.hid.lock() {
+            Ok(h) => (h.frame_input(now, &mut self.hid_generation), h.diag.clone()),
+            Err(_) => (
+                TouchpadState::default(),
+                HidDiag {
+                    backend: "Lock error".into(),
+                    haptics_status: "Lock error",
+                    ..HidDiag::default()
+                },
+            ),
+        };
+        let dt_ms = self
+            .last_frame_at
+            .map_or(FIRST_FRAME_DT_MS, |t| now.duration_since(t).as_secs_f32() * 1000.0);
+        self.last_frame_at = Some(now);
+
+        if shared.reset_peak_pressure.swap(false, Ordering::AcqRel) {
+            self.peak_pressure = PerPad::default();
+        }
+        for side in PadSide::BOTH {
+            let sample = input.pads[side];
+            if input.connected && sample.touched {
+                self.last_touch[side] = Some(now);
+                self.peak_pressure[side] = self.peak_pressure[side].max(sample.pressure);
+            }
+        }
+        let settings_open = shared.settings_open.load(Ordering::Acquire);
+        Frame { shared, cfg, input, hid, dt_ms, settings_open }
+    }
+
+    /// A frame with no player (or no `GameDataMan` yet): resets every controller and the sprint
+    /// flags read by the `ChrIns_PreBehaviorSafe` task, drops pending test actions and publishes
+    /// a snapshot without player data, so nothing keeps stale in-game values.
+    fn idle_frame(&mut self, frame: Frame<'_>) {
+        // Nothing to put on the wheels, but each assigned pad still has one for the settings
+        // preview to draw.
+        let wheels = plan_wheels(&frame.cfg.state, WheelCounts::default(), false);
+        let step = StepInput {
+            touchpad: &frame.input,
+            cfg: &frame.cfg.state,
+            wheels: &wheels,
+            actions_enabled: false,
+            dt_ms: frame.dt_ms,
+        };
+        let _ = self.sm.step(step, |_| false);
+        self.slot1_lock.reset();
+        self.quick_slot1_lock.reset();
+        self.heavy_slot2.reset();
+        self.sprint_dodge.reset();
+        let shared = frame.shared;
+        shared.sprint_dash_active.store(false, Ordering::Release);
+        shared.sprint_suppress_sp_move.store(false, Ordering::Release);
+        self.last_touch = PerPad::default();
+        self.manual_pulse = None;
+        self.last_cast_summary = "None yet".to_string();
+        if let Ok(mut manual) = shared.manual_test.lock() {
+            *manual = None;
+        }
+        self.publish_hud(frame, wheels, None);
+    }
+
+    /// Logs the Diagnostics input indices the first time any of them resolves.
+    fn log_vidx_once(&mut self, vidx: InputIndices) {
+        if self.logged_vidx || vidx == InputIndices::default() {
+            return;
+        }
+        info!(
+            attack_vidx = ?vidx.attack,
+            strong_attack_vidx = ?vidx.strong_attack,
+            guard_vidx = ?vidx.guard,
+            skill_vidx = ?vidx.skill,
+            use_item_vidx = ?vidx.use_item,
+            backstep_vidx = ?vidx.backstep,
+            "Resolved CSInGamePad virtual digital input indices"
+        );
+        self.logged_vidx = true;
+    }
+
+    /// The one hardswap path: swaps `wep` into the active slot of the given hand through
+    /// `EquipGear` and records the outcome as the last action. After a swap the armaments are
+    /// read again, so the rest of the frame and the HUD see the new weapons.
+    fn hardswap(
+        &mut self,
+        frame: &Frame<'_>,
+        game: &mut Game,
+        loadout: &mut Loadout,
+        wep: &HardswapWeaponInfo,
+        is_right_hand: bool,
+    ) -> HardswapOutcome {
+        let target_slot = if is_right_hand { loadout.right_slot } else { loadout.left_slot };
+        let outcome = execute_hardswap(
+            self.equip_gear_fn,
+            game.player,
+            &mut game.data.equipment,
+            target_slot,
+            wep.inventory_slot,
+            GaitemHandle(wep.gaitem_handle),
+        );
+        self.last_cast_summary = outcome.summary(hand_label(is_right_hand), &wep.name);
+        if outcome == HardswapOutcome::Swapped {
+            loadout.arms = read_armaments(frame, game, loadout.right_slot, loadout.left_slot, true);
+        }
+        outcome
+    }
+
+    /// The Diagnostics panel's "Equip RH / LH": swaps the pooled weapon instance with
+    /// `gaitem_handle`, if the game is polling the pad.
+    fn manual_hardswap(
+        &mut self,
+        frame: &Frame<'_>,
+        game: &mut Game,
+        loadout: &mut Loadout,
+        gaitem_handle: u32,
+        is_right_hand: bool,
+    ) {
+        let polling = game.pad().is_some_and(|pad| pad.allow_polling);
+        let pooled = loadout.arms.weapons.iter().find(|w| w.gaitem_handle == gaitem_handle);
+        let Some(wep) = pooled.filter(|_| polling).cloned() else {
+            self.last_cast_summary =
+                "Hardswap ignored (input blocked or weapon unavailable)".to_string();
+            return;
+        };
+        if self.hardswap(frame, game, loadout, &wep, is_right_hand) == HardswapOutcome::Swapped {
+            info!(
+                weapon = %wep.name,
+                hand = hand_label(is_right_hand),
+                inv_slot = wep.inventory_slot,
+                "Executed manual Diagnostics hardswap"
+            );
+        }
+    }
+
+    /// The frame's action cannot run: see `reject_action`.
+    fn rejected(&mut self, from_state_machine: bool) -> Acted {
+        Acted {
+            sm_blocked: reject_action(from_state_machine, &mut self.sm, &mut self.manual_pulse),
+            ..Acted::default()
+        }
+    }
+
+    /// Carries out the frame's action, if there is one. `action` is the intent and whether it
+    /// is the state machine's (true) or a manual test pulse's (false).
+    fn dispatch(
+        &mut self,
+        frame: &Frame<'_>,
+        game: &mut Game,
+        loadout: &mut Loadout,
+        action: Option<(CastIntent, bool)>,
+    ) -> Acted {
+        let Some((intent, from_state_machine)) = action else {
+            return Acted::default();
+        };
+        match intent.target {
+            PadActionTarget::Spell(idx) => {
+                self.cast_spell(frame, game, loadout, intent, from_state_machine, idx)
+            }
+            PadActionTarget::Consumable(idx) => {
+                self.use_item(game, loadout, intent, from_state_machine, idx)
+            }
+            PadActionTarget::Hardswap { weapon_index, is_right_hand } => {
+                let active = Some((intent.source_pad, intent.target));
+                if !intent.is_new_press {
+                    // The swap ran on the press; the pad still held keeps showing it.
+                    return Acted { active, ..Acted::default() };
+                }
+                let Some(wep) = loadout.arms.weapons.get(weapon_index).cloned() else {
+                    return self.rejected(from_state_machine);
+                };
+                if self.hardswap(frame, game, loadout, &wep, is_right_hand)
+                    != HardswapOutcome::Swapped
+                {
+                    return self.rejected(from_state_machine);
+                }
+                debug!(
+                    weapon = %wep.name,
+                    hand = hand_label(is_right_hand),
+                    inv_slot = wep.inventory_slot,
+                    "Executed trackpad weapon hardswap"
+                );
+                Acted { active, sm_succeeded: from_state_machine, ..Acted::default() }
+            }
+        }
+    }
+
+    /// Casts the attuned spell at `idx`: presses the cast button of a catalyst that can cast it
+    /// and, on the same frame, selects its slot. Rejected when no active catalyst can.
+    fn cast_spell(
+        &mut self,
+        frame: &Frame<'_>,
+        game: &mut Game,
+        loadout: &Loadout,
+        intent: CastIntent,
+        from_state_machine: bool,
+        idx: usize,
+    ) -> Acted {
+        let Some(spell) = loadout.spells.get(idx) else {
+            return Acted::default();
+        };
+        let Some(button) = resolve_cast_button(
+            frame.cfg.cast_hand,
+            intent.source_pad,
+            spell.school,
+            loadout.stance,
+            loadout.arms.right_catalyst,
+            loadout.arms.left_catalyst,
+        ) else {
+            if intent.is_new_press {
+                self.last_cast_summary = format!("No matching catalyst for {}", spell.name);
+                debug!(
+                    spell = %spell.name,
+                    school = ?spell.school,
+                    stance = loadout.stance.label(),
+                    "Skipped cast: no active catalyst can cast spell"
+                );
+            }
+            return self.rejected(from_state_machine);
+        };
+        if !game.inject(cast_button_to_user_input_key(button)) {
+            return Acted::default();
+        }
+        game.data.equipment.equip_magic_data.selected_slot = spell.raw_slot_index as i32;
+        if intent.is_new_press || intent.charge_lock_engaged {
+            let btn = button.label();
+            let suffix = if intent.is_charge_locked { " [FULL CHARGE]" } else { "" };
+            self.last_cast_summary =
+                format!("{} (slot {}, {btn}){suffix}", spell.name, spell.raw_slot_index + 1);
+            if intent.charge_lock_engaged {
+                debug!(
+                    spell = %spell.name,
+                    raw_slot = spell.raw_slot_index,
+                    button = btn,
+                    hold_ms = frame.cfg.state.full_charge_hold_ms,
+                    "Engaged Stage 2 full-charge cast lock"
+                );
+            } else {
+                debug!(
+                    spell = %spell.name,
+                    raw_slot = spell.raw_slot_index,
+                    button = btn,
+                    stance = loadout.stance.label(),
+                    "Triggered immediate spell cast"
+                );
+            }
+        }
+        Acted {
+            active: Some((intent.source_pad, intent.target)),
+            charge_locked: intent.is_charge_locked,
+            cast_injected: true,
+            // A cast the player has no FP for is still pressed, for the game to refuse.
+            sm_succeeded: from_state_machine && spell.has_enough_fp,
+            sm_blocked: from_state_machine && !spell.has_enough_fp,
+            ..Acted::default()
+        }
+    }
+
+    /// Uses the Quick Item at `idx`: presses Use Item and, on the same frame, selects its quick
+    /// slot. Rejected when the item is empty or the player has no FP for it.
+    fn use_item(
+        &mut self,
+        game: &mut Game,
+        loadout: &Loadout,
+        intent: CastIntent,
+        from_state_machine: bool,
+        idx: usize,
+    ) -> Acted {
+        let Some(item) = loadout.consumables.get(idx) else {
+            return Acted::default();
+        };
+        if !item.can_use {
+            if intent.is_new_press {
+                self.last_cast_summary = if item.is_consumable && item.quantity == 0 {
+                    format!("Empty: {}", item.name)
+                } else {
+                    format!("Not enough FP: {}", item.name)
+                };
+                debug!(
+                    item = %item.name,
+                    raw_slot = item.raw_slot_index,
+                    quantity = item.quantity,
+                    fp_cost = item.fp_cost,
+                    "Skipped consumable use: item empty or insufficient FP"
+                );
+            }
+            return self.rejected(from_state_machine);
+        }
+        if !game.inject(UserInputKey::UseItem) {
+            return Acted::default();
+        }
+        game.data.equipment.equip_item_data.selected_quick_slot = item.raw_slot_index as i32;
+        if intent.is_new_press {
+            self.last_cast_summary =
+                format!("{} (quick slot {}, X)", item.name, item.raw_slot_index + 1);
+            debug!(
+                item = %item.name,
+                raw_slot = item.raw_slot_index,
+                quantity = item.quantity,
+                "Triggered immediate Quick Item use"
+            );
+        }
+        Acted {
+            active: Some((intent.source_pad, intent.target)),
+            item_injected: true,
+            sm_succeeded: from_state_machine,
+            ..Acted::default()
+        }
+    }
+
+    /// The R2 -> Slot 2 intercept: while R2 is held with a catalyst that can cast Slot 2
+    /// (`button`), swallows the heavy attack, presses that cast button with Slot 2 selected,
+    /// and afterwards restores the slot selected before. `touchpad_cast_active` makes it stand
+    /// down for a trackpad cast of this frame. Returns whether it pressed the cast button.
+    fn step_heavy_slot2(
+        &mut self,
+        frame: &Frame<'_>,
+        game: &mut Game,
+        loadout: &Loadout,
+        pad: &PadReadout,
+        button: Option<CastButton>,
+        touchpad_cast_active: bool,
+    ) -> bool {
+        let cfg = &frame.cfg.state;
+        let spells_assigned = cfg.has_category(PadCategory::Spells);
+        let slot2 = loadout.spells.get(1);
+        let action = self.heavy_slot2.step(HeavySlot2Input {
+            enabled: cfg.catalyst_heavy_casts_slot2 && spells_assigned,
+            allow_update: pad.slot_control,
+            attuned_spell_count: loadout.spells.len(),
+            eligible: button.is_some(),
+            physical_strong_attack: pad.strong_attack,
+            physical_cast_held: pad.cast_held,
+            touchpad_cast_active,
+            external_slot_override: self.sm.hover_select_spell().is_some(),
+            lock_slot1_enabled: cfg.lock_slot1_default_spell && spells_assigned,
+            current_raw_slot: game.data.equipment.equip_magic_data.selected_slot,
+            slot2_raw_slot: slot2.map_or(-1, |s| s.raw_slot_index as i32),
+            min_pulse_frames: cfg.min_cast_pulse_frames,
+            dt_ms: frame.dt_ms,
+        });
+
+        if action.suppress_strong_attack {
+            game.clear(UserInputKey::StrongAttack);
+        }
+        if action.cast_slot2
+            && let Some(slot2) = slot2
+            && let Some(button) = button
+            && game.inject(cast_button_to_user_input_key(button))
+        {
+            game.data.equipment.equip_magic_data.selected_slot = slot2.raw_slot_index as i32;
+            if action.cast_started {
+                let btn = button.label();
+                self.last_cast_summary =
+                    format!("{} (slot {}, R2 -> {btn})", slot2.name, slot2.raw_slot_index + 1);
+                debug!(
+                    spell = %slot2.name,
+                    raw_slot = slot2.raw_slot_index,
+                    button = btn,
+                    stance = loadout.stance.label(),
+                    "Intercepted catalyst R2 heavy attack to cast Slot 2"
+                );
+            }
+            return true;
+        }
+
+        let selected = &mut game.data.equipment.equip_magic_data.selected_slot;
+        if let Some(restore_raw) = action.restore_raw_slot
+            && *selected != restore_raw
+            && loadout.spells.iter().any(|s| s.raw_slot_index as i32 == restore_raw)
+        {
+            debug!(
+                prev_raw_slot = *selected,
+                raw_slot = restore_raw,
+                "Restored previous spell slot after catalyst R2 Slot 2 cast"
+            );
+            *selected = restore_raw;
+        }
+        false
+    }
+
+    /// The Slot 1 locks of the spell and Quick Item wheels. `cast_active` / `item_active` tell
+    /// each that a controller before it pressed its button this frame, so it leaves the slot
+    /// that press was written with alone.
+    fn step_slot_locks(
+        &mut self,
+        frame: &Frame<'_>,
+        game: &mut Game,
+        loadout: &Loadout,
+        pad: &PadReadout,
+        cast_active: bool,
+        item_active: bool,
+    ) {
+        let cfg = &frame.cfg.state;
+        let equipment = &mut game.data.equipment;
+        apply_slot_lock(
+            &mut self.slot1_lock,
+            Slot1LockInput {
+                lock_enabled: cfg.lock_slot1_default_spell && cfg.has_category(PadCategory::Spells),
+                trigger_mode: cfg.trigger_mode,
+                slot_count: loadout.spells.len(),
+                allow_update: pad.slot_control,
+                cast_active,
+                hovered_slot: self.sm.active_hover_spell(),
+                hover_edge_slot: self.sm.hover_select_spell(),
+                physical_button_held: pad.cast_held,
+                dt_ms: frame.dt_ms,
+            },
+            loadout.spells.iter().map(|s| (s.raw_slot_index, s.name.as_str())),
+            &mut equipment.equip_magic_data.selected_slot,
+            "spell",
+        );
+        apply_slot_lock(
+            &mut self.quick_slot1_lock,
+            Slot1LockInput {
+                lock_enabled: cfg.lock_slot1_default_consumable
+                    && cfg.has_category(PadCategory::Consumables),
+                trigger_mode: cfg.trigger_mode,
+                slot_count: loadout.consumables.len(),
+                allow_update: pad.slot_control,
+                cast_active: item_active,
+                hovered_slot: self.sm.active_hover_consumable(),
+                hover_edge_slot: self.sm.hover_select_consumable(),
+                physical_button_held: pad.use_item_held,
+                dt_ms: frame.dt_ms,
+            },
+            loadout.consumables.iter().map(|i| (i.raw_slot_index, i.name.as_str())),
+            &mut equipment.equip_item_data.selected_quick_slot,
+            "Quick Item",
+        );
+    }
+
+    /// Split Sprint / Dodge: steps the sprint controller, hands its dash and roll-suppression
+    /// flags to the `ChrIns_PreBehaviorSafe` task, and presses or releases Backstep on the pad.
+    /// Returns the sprint state for Diagnostics.
+    fn step_sprint(&mut self, frame: &Frame<'_>, game: &mut Game, pad: &PadReadout) -> SprintState {
+        let (cfg, input) = (&frame.cfg, &frame.input);
+        let action = if cfg.split_sprint_dodge {
+            let menu_popup_open = unsafe { CSMenuManImp::instance() }
+                .ok()
+                .is_some_and(|m| m.popup_menu.is_some());
+            let modules = &*game.player.chr_ins.modules;
+            self.sprint_dodge.step(SprintDodgeInput {
+                enabled: input.connected,
+                toggle_sprint: cfg.toggle_sprint,
+                allow_gameplay: pad.actions_enabled && !menu_popup_open,
+                physical_face_dodge_held: pad.face_dodge_held,
+                crouch_pressed: pad.crouch_pressed,
+                sprint_paddle_held: input.connected
+                    && cfg.sprint_back_paddle.is_pressed(input.back_paddles),
+                is_moving: pad.moving || modules.action_request.movement_request_flags.raw_input(),
+                is_mounted: modules.ride.is_mounted
+                    || modules.ride.ride_node.ride_state == RIDE_STATE_RIDING,
+                on_ladder: modules.ladder.state != LadderState::None,
+                dt_ms: frame.dt_ms,
+            })
+        } else {
+            self.sprint_dodge.reset();
+            SprintDodgeAction::default()
+        };
+        let shared = frame.shared;
+        shared.sprint_dash_active.store(action.set_on_foot_dash, Ordering::Release);
+        shared.sprint_suppress_sp_move.store(action.suppress_sp_move, Ordering::Release);
+        if action.inject_backstep_for_mount_or_ladder {
+            let _ = game.inject(UserInputKey::Backstep);
+        } else if action.suppress_face_backstep_hold {
+            game.clear(UserInputKey::Backstep);
+        }
+        action.sprint_state
+    }
+
     /// Publishes this frame's HUD snapshot; `player` is `None` with no player loaded.
     fn publish_hud(
         &self,
-        shared: &SharedState,
-        input: TouchpadState,
-        hid: HidDiag,
+        frame: Frame<'_>,
         wheels: PerPad<Option<PadWheel>>,
-        wheel_config: StateConfig,
         player: Option<PlayerHud>,
     ) {
+        let shared = frame.shared;
         let tick = TickHud {
-            input,
-            hid,
+            input: frame.input,
+            hid: frame.hid,
             wheels,
-            wheel_config,
+            wheel_config: frame.cfg.state,
             peak_pressure: self.peak_pressure,
             goods_names_loaded: shared.goods_names().len(),
             weapon_names_loaded: shared.weapon_names().len(),
@@ -126,6 +692,26 @@ impl GameTickState {
         if let Ok(mut hud) = shared.hud.lock() {
             std::mem::swap(&mut *hud, &mut snapshot);
         }
+    }
+}
+
+/// Steps one Slot 1 lock and, when it asks for another entry than the selected one, writes that
+/// entry's raw slot to `selected`. `entries` yields each compacted entry's raw slot and name.
+fn apply_slot_lock<'a>(
+    lock: &mut Slot1LockController,
+    input: Slot1LockInput,
+    mut entries: impl Iterator<Item = (usize, &'a str)>,
+    selected: &mut i32,
+    kind: &str,
+) {
+    let lock_slot1 = input.lock_enabled;
+    let Some((raw_slot, name)) = lock.step(input).and_then(|idx| entries.nth(idx)) else {
+        return;
+    };
+    let raw_slot = raw_slot as i32;
+    if *selected != raw_slot {
+        debug!(name, prev_raw_slot = *selected, raw_slot, lock_slot1, "Updated active {kind} slot");
+        *selected = raw_slot;
     }
 }
 
@@ -171,191 +757,217 @@ pub fn register_game_task(cs_task: &CSTaskImp, shared: Arc<SharedState>) {
     );
 }
 
+/// One `GameFlowStep` frame, as its sequence of steps. Their order is what makes the frame
+/// correct:
+///
+/// - Reads come before the mod's writes. The loadout is read, then every pad poll happens in
+///   `read_pad`, then the state machine decides; no button is pressed or released and no slot
+///   is selected before that. Two things write earlier: the settings panel's mouse block
+///   (`sync_settings_cursor_and_mouse_block`), and the Diagnostics test hardswap, whose changes
+///   to the armaments are read again before the pad is polled.
+/// - An action's button press and its slot write land on the same frame (`cast_spell`,
+///   `use_item`, `step_heavy_slot2`), so the game acts on the slot the press was meant for.
+/// - Each later controller is told what the earlier ones did on this frame and stands down:
+///   the R2 -> Slot 2 intercept for a trackpad cast, the slot locks for either cast or an item
+///   use.
 fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
-    let cfg: ModConfig = shared
-        .config
-        .lock()
-        .map(|g| g.clone())
-        .unwrap_or_default();
-
-    let now = Instant::now();
-    // A frame after an ownership change reads as disconnected, so the disconnect handling
-    // below resets every controller before the new owner's samples are stepped.
-    let (input, hid) = match shared.hid.lock() {
-        Ok(h) => (h.frame_input(now, &mut local.hid_generation), h.diag.clone()),
-        Err(_) => (
-            TouchpadState::default(),
-            HidDiag {
-                backend: "Lock error".into(),
-                haptics_status: "Lock error",
-                ..HidDiag::default()
-            },
-        ),
+    let frame = local.begin_frame(shared);
+    sync_settings_cursor_and_mouse_block(frame.settings_open, local);
+    let Some(mut game) = Game::acquire() else {
+        return local.idle_frame(frame);
     };
+    let cfg = &frame.cfg;
 
-    let dt_ms = local
-        .last_frame_at
-        .map_or(1000.0 / 60.0, |t| now.duration_since(t).as_secs_f32() * 1000.0);
-    local.last_frame_at = Some(now);
-
-    if shared.reset_peak_pressure.swap(false, Ordering::AcqRel) {
-        local.peak_pressure = PerPad::default();
-    }
-
-    for side in PadSide::BOTH {
-        let sample = input.pads[side];
-        if input.connected && sample.touched {
-            local.last_touch[side] = Some(now);
-            local.peak_pressure[side] = local.peak_pressure[side].max(sample.pressure);
-        }
-    }
-
-    let settings_open = shared.settings_open.load(Ordering::Acquire);
-    sync_settings_cursor_and_mouse_block(settings_open, local);
-
-    let main_player = unsafe { WorldChrMan::instance() }
-        .ok()
-        .and_then(|w| w.main_player.as_deref());
-
-    // No player, or no `GameDataMan` yet: both take the same idle reset so the sprint flags read
-    // by the `ChrIns_PreBehaviorSafe` task and the HUD snapshot never keep stale in-game values.
-    let game_data_man = unsafe { GameDataMan::instance_mut() }.ok();
-    let (Some(player_ins), Some(game_data_man)) = (main_player, game_data_man) else {
-        // Nothing to put on the wheels, but each assigned pad still has one for the settings
-        // preview to draw.
-        let wheels = plan_wheels(&cfg.state, WheelCounts::default(), false);
-        let frame = StepInput {
-            touchpad: &input,
-            cfg: &cfg.state,
-            wheels: &wheels,
-            actions_enabled: false,
-            dt_ms,
-        };
-        let _ = local.sm.step(frame, |_| false);
-        local.slot1_lock.reset();
-        local.quick_slot1_lock.reset();
-        local.heavy_slot2.reset();
-        local.sprint_dodge.reset();
-        shared.sprint_dash_active.store(false, Ordering::Release);
-        shared
-            .sprint_suppress_sp_move
-            .store(false, Ordering::Release);
-        local.last_touch = PerPad::default();
-        local.manual_pulse = None;
-        local.last_cast_summary = "None yet".to_string();
-        if let Ok(mut manual) = shared.manual_test.lock() {
-            *manual = None;
-        }
-        local.publish_hud(shared, input, hid, wheels, cfg.state, None);
-        return;
-    };
-    let player_data = &mut *game_data_man.main_player_game_data;
-    let current_fp = player_data.current_fp;
-    let max_fp = player_data.current_max_fp;
-    let unlocked_slots = player_data.effective_unlocked_magic_slots;
-
-    let solo_param = unsafe { SoloParamRepository::instance() }.ok();
-
-    let chr_asm = &player_data.equipment.chr_asm;
-    let stance = match chr_asm.equipment.arm_style {
-        ChrAsmArmStyle::RightBothHands => WeaponStance::TwoHandRight,
-        ChrAsmArmStyle::LeftBothHands => WeaponStance::TwoHandLeft,
-        ChrAsmArmStyle::OneHanded | ChrAsmArmStyle::EmptyHanded => WeaponStance::OneHanded,
-    };
-    let right_slot = chr_asm.equipment.active_right_weapon_slot();
-    let left_slot = chr_asm.equipment.active_left_weapon_slot();
-    let mut right_weapon_id = chr_asm.equipment_param_ids[right_slot as usize];
-    let mut left_weapon_id = chr_asm.equipment_param_ids[left_slot as usize];
-
-    let mut right_catalyst = inspect_catalyst(solo_param, right_weapon_id);
-    let mut left_catalyst = inspect_catalyst(solo_param, left_weapon_id);
-
-    let goods_names = shared.goods_names();
-    let weapon_names = shared.weapon_names();
-    let equipped_consumables = extract_equipped_consumables(
-        &player_data.equipment,
-        solo_param,
-        current_fp,
-        goods_names,
-        &cfg.custom_item_names,
-    );
-
+    // The loadout, and the Diagnostics panel's queued test action on top of it.
     let manual_test = shared.manual_test.lock().ok().and_then(|mut m| m.take());
-    let pending_manual_hs = match manual_test {
-        Some(ManualTest::Hardswap { gaitem_handle, is_right_hand }) => {
-            Some((gaitem_handle, is_right_hand))
-        }
-        _ => None,
-    };
-
     let hardswaps_assigned = cfg.state.has_category(PadCategory::Hardswaps);
-    let mut recent_weapons =
-        if settings_open || hardswaps_assigned || pending_manual_hs.is_some() {
+    let want_weapons = frame.settings_open
+        || hardswaps_assigned
+        || matches!(manual_test, Some(ManualTest::Hardswap { .. }));
+    let mut loadout = read_loadout(&frame, &game, want_weapons);
+    let pulse = |target| Some(ManualPulse::new(target, cfg.state.min_cast_pulse_frames));
+    match manual_test {
+        Some(ManualTest::Hardswap { gaitem_handle, is_right_hand }) => {
+            local.manual_hardswap(&frame, &mut game, &mut loadout, gaitem_handle, is_right_hand);
+        }
+        Some(ManualTest::Cast(idx)) => local.manual_pulse = pulse(PadActionTarget::Spell(idx)),
+        Some(ManualTest::UseItem(idx)) => {
+            local.manual_pulse = pulse(PadActionTarget::Consumable(idx));
+        }
+        None => {}
+    }
+
+    // Every pad poll of the frame.
+    let arms = &loadout.arms;
+    let cast_buttons = active_cast_buttons(loadout.stance, arms.right_catalyst, arms.left_catalyst);
+    let resolve_vidx = frame.settings_open || !local.logged_vidx;
+    let pad = read_pad(&frame, game.pad(), cast_buttons, resolve_vidx);
+    local.log_vidx_once(pad.vidx);
+
+    // The decision: this frame's wheels, and the state machine's action on them.
+    let heavy_button = loadout.spells.get(1).and_then(|slot2| {
+        let (right, left) = (arms.right_catalyst, arms.left_catalyst);
+        resolve_heavy_slot2_cast_button(loadout.stance, right, left, slot2.school)
+    });
+    // Reserve Slot 2 off the trackpad wheel only while R2 can actually cast it with the
+    // currently active pure catalyst; otherwise keep Slot 2 reachable on the wheel.
+    let slot2_reserved = cfg.state.catalyst_heavy_casts_slot2 && heavy_button.is_some();
+    // The one wheel plan of this tick: the state machine resolves the pads against it and the
+    // overlay draws it from the HUD snapshot.
+    let counts = WheelCounts {
+        spells: loadout.spells.len(),
+        consumables: loadout.consumables.len(),
+        weapons: arms.weapons.len(),
+    };
+    let wheels = plan_wheels(&cfg.state, counts, slot2_reserved);
+    let step = StepInput {
+        touchpad: &frame.input,
+        cfg: &cfg.state,
+        wheels: &wheels,
+        actions_enabled: pad.actions_enabled,
+        dt_ms: frame.dt_ms,
+    };
+    let sm_intent = local.sm.step(step, |idx| {
+        loadout.spells.get(idx).is_some_and(|s| s.chargeable && s.has_enough_fp)
+    });
+    // The state machine's action, else a running manual test pulse; the flag tells which.
+    let action = sm_intent.map(|intent| (intent, true)).or_else(|| {
+        ManualPulse::next_frame(&mut local.manual_pulse, pad.allow_polling)
+            .map(|intent| (intent, false))
+    });
+
+    // The writes: the action first, then each controller knowing what ran before it.
+    let acted = local.dispatch(&frame, &mut game, &mut loadout, action);
+    let heavy_cast =
+        local.step_heavy_slot2(&frame, &mut game, &loadout, &pad, heavy_button, acted.cast_injected);
+    let cast_active = acted.cast_injected || heavy_cast;
+    local.step_slot_locks(&frame, &mut game, &loadout, &pad, cast_active, acted.item_injected);
+    if let Some((side, event)) = select_frame_haptic(FrameHapticInput {
+        intent: sm_intent,
+        cast_succeeded: acted.sm_succeeded,
+        cast_blocked: acted.sm_blocked,
+        primary_pad: cfg.state.priority_pad(),
+        zone_crossed: PerPad::from_fn(|side| local.sm.pads[side].zone_crossed),
+        haptics_enabled: cfg.haptics_enabled,
+        hover_ticks_enabled: cfg.haptic_hover_ticks,
+    }) {
+        shared.send_haptic(side, event, cfg.haptic_strength, Some(local.hid_generation));
+    }
+    let sprint_state = local.step_sprint(&frame, &mut game, &pad);
+
+    // The HUD: the slots as the writes above left them.
+    let equipment = &game.data.equipment;
+    let player = PlayerHud {
+        current_fp: loadout.current_fp,
+        max_fp: loadout.max_fp,
+        unlocked_magic_slots: loadout.unlocked_magic_slots,
+        active_raw_slot: equipment.equip_magic_data.selected_slot,
+        active_quick_raw_slot: equipment.equip_item_data.selected_quick_slot,
+        attuned_spells: loadout.spells,
+        equipped_consumables: loadout.consumables,
+        recent_weapons: loadout.arms.weapons,
+        pad_states: local.sm.pads,
+        charge_locked_pad: local.sm.charge_locked_pad(),
+        last_touch: local.last_touch,
+        slot2_reserved,
+        active: acted.active,
+        hardswap_lockout: hardswaps_assigned
+            .then(|| hardswap_lockout_reason(game.player))
+            .flatten(),
+        active_cast_charge_locked: acted.charge_locked,
+        charge_progress: local.sm.active_charge_progress(),
+        allow_polling: pad.allow_polling,
+        stance: loadout.stance,
+        right_weapon_id: loadout.arms.right_weapon_id,
+        left_weapon_id: loadout.arms.left_weapon_id,
+        right_catalyst: loadout.arms.right_catalyst,
+        left_catalyst: loadout.arms.left_catalyst,
+        vidx: pad.vidx,
+        sprint_state,
+        last_cast_summary: local.last_cast_summary.clone(),
+    };
+    local.publish_hud(frame, wheels, Some(player));
+}
+
+/// Reads the player's FP and loadout: stance and armaments, Quick Items and attuned spells. The
+/// Hardswaps pool is only read when `want_weapons`.
+fn read_loadout(frame: &Frame<'_>, game: &Game, want_weapons: bool) -> Loadout {
+    let data = &*game.data;
+    let hands = &data.equipment.chr_asm.equipment;
+    let right_slot = hands.active_right_weapon_slot();
+    let left_slot = hands.active_left_weapon_slot();
+    let goods_names = frame.shared.goods_names();
+    Loadout {
+        current_fp: data.current_fp,
+        max_fp: data.current_max_fp,
+        unlocked_magic_slots: data.effective_unlocked_magic_slots,
+        stance: match hands.arm_style {
+            ChrAsmArmStyle::RightBothHands => WeaponStance::TwoHandRight,
+            ChrAsmArmStyle::LeftBothHands => WeaponStance::TwoHandLeft,
+            ChrAsmArmStyle::OneHanded | ChrAsmArmStyle::EmptyHanded => WeaponStance::OneHanded,
+        },
+        right_slot,
+        left_slot,
+        arms: read_armaments(frame, game, right_slot, left_slot, want_weapons),
+        consumables: extract_equipped_consumables(
+            &data.equipment,
+            game.params,
+            data.current_fp,
+            goods_names,
+            &frame.cfg.custom_item_names,
+        ),
+        spells: extract_attuned_spells(
+            &data.equipment,
+            game.params,
+            data.current_fp,
+            goods_names,
+            &frame.cfg.custom_spell_names,
+        ),
+    }
+}
+
+/// Reads the weapon in each hand's active slot, what it can cast and, when `want_weapons`, the
+/// Hardswaps pool.
+fn read_armaments(
+    frame: &Frame<'_>,
+    game: &Game,
+    right_slot: ChrAsmSlot,
+    left_slot: ChrAsmSlot,
+    want_weapons: bool,
+) -> Armaments {
+    let equipment = &game.data.equipment;
+    let right_weapon_id = equipment.chr_asm.equipment_param_ids[right_slot as usize];
+    let left_weapon_id = equipment.chr_asm.equipment_param_ids[left_slot as usize];
+    Armaments {
+        right_weapon_id,
+        left_weapon_id,
+        right_catalyst: inspect_catalyst(game.params, right_weapon_id),
+        left_catalyst: inspect_catalyst(game.params, left_weapon_id),
+        weapons: if want_weapons {
             extract_recent_weapons(
-                &player_data.equipment,
-                solo_param,
+                equipment,
+                game.params,
                 right_slot,
                 left_slot,
-                weapon_names,
-                &cfg.custom_weapon_names,
+                frame.shared.weapon_names(),
+                &frame.cfg.custom_weapon_names,
             )
         } else {
             Vec::new()
-        };
-
-    if let Some((target_handle, is_right_hand)) = pending_manual_hs {
-        let pad_polling = unsafe { FD4PadManager::instance() }
-            .ok()
-            .and_then(in_game_pad)
-            .is_some_and(|pad| pad.allow_polling);
-        if pad_polling
-            && let Some(wep) = recent_weapons
-                .iter()
-                .find(|w| w.gaitem_handle == target_handle)
-                .cloned()
-        {
-            let target_slot = if is_right_hand { right_slot } else { left_slot };
-            let hand_label = if is_right_hand { "RH" } else { "LH" };
-            let outcome = execute_hardswap(
-                local.equip_gear_fn,
-                player_ins,
-                &mut player_data.equipment,
-                target_slot,
-                wep.inventory_slot,
-                GaitemHandle(wep.gaitem_handle),
-            );
-            local.last_cast_summary = outcome.summary(hand_label, &wep.name);
-            if outcome == HardswapOutcome::Swapped {
-                info!(
-                    weapon = %wep.name,
-                    hand = hand_label,
-                    inv_slot = wep.inventory_slot,
-                    "Executed manual Diagnostics hardswap"
-                );
-                let refreshed_asm = &player_data.equipment.chr_asm;
-                right_weapon_id = refreshed_asm.equipment_param_ids[right_slot as usize];
-                left_weapon_id = refreshed_asm.equipment_param_ids[left_slot as usize];
-                right_catalyst = inspect_catalyst(solo_param, right_weapon_id);
-                left_catalyst = inspect_catalyst(solo_param, left_weapon_id);
-                recent_weapons = extract_recent_weapons(
-                    &player_data.equipment,
-                    solo_param,
-                    right_slot,
-                    left_slot,
-                    weapon_names,
-                    &cfg.custom_weapon_names,
-                );
-            }
-        } else {
-            local.last_cast_summary =
-                "Hardswap ignored (input blocked or weapon unavailable)".to_string();
-        }
+        },
     }
+}
 
-    let raw_ids: [i32; 14] =
-        std::array::from_fn(|i| player_data.equipment.equip_magic_data.entries[i].param_id);
+fn extract_attuned_spells(
+    equipment: &EquipGameData,
+    solo_param: Option<&SoloParamRepository>,
+    current_fp: u32,
+    fmg_names: &BTreeMap<i32, String>,
+    custom_names: &BTreeMap<i32, String>,
+) -> Vec<AttunedSpellInfo> {
+    let raw_ids: [i32; 14] = std::array::from_fn(|i| equipment.equip_magic_data.entries[i].param_id);
     // Skip `-1` empty and multi-slot continuation holes so every zone maps to a real spell.
-    let attuned_spells: Vec<AttunedSpellInfo> = raw_ids
+    raw_ids
         .into_iter()
         .enumerate()
         .filter(|&(_, param_id)| param_id > 0)
@@ -379,7 +991,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
             let school = param
                 .map(|p| SpellSchool::from_ez_state_behavior_type(p.ez_state_behavior_type()))
                 .unwrap_or(SpellSchool::Other);
-            let name = lookup_spell_name(param_id, goods_names, &cfg.custom_spell_names);
+            let name = lookup_spell_name(param_id, fmg_names, custom_names);
 
             AttunedSpellInfo {
                 compact_index,
@@ -392,499 +1004,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
                 has_enough_fp: has_enough_fp(fp_cost, current_fp),
             }
         })
-        .collect();
-
-    let cast_buttons = active_cast_buttons(stance, right_catalyst, left_catalyst);
-    let mut pad_man = unsafe { FD4PadManager::instance_mut() }.ok();
-    let pad = read_pad(
-        pad_man.as_deref().and_then(in_game_pad),
-        &cfg,
-        cast_buttons,
-        settings_open || !local.logged_vidx,
-    );
-
-    if !local.logged_vidx && pad.vidx != InputIndices::default() {
-        info!(
-            attack_vidx = ?pad.vidx.attack,
-            strong_attack_vidx = ?pad.vidx.strong_attack,
-            guard_vidx = ?pad.vidx.guard,
-            skill_vidx = ?pad.vidx.skill,
-            use_item_vidx = ?pad.vidx.use_item,
-            backstep_vidx = ?pad.vidx.backstep,
-            "Resolved CSInGamePad virtual digital input indices"
-        );
-        local.logged_vidx = true;
-    }
-
-    let manual_target = match manual_test {
-        Some(ManualTest::Cast(idx)) => Some(PadActionTarget::Spell(idx)),
-        Some(ManualTest::UseItem(idx)) => Some(PadActionTarget::Consumable(idx)),
-        _ => None,
-    };
-    if let Some(target) = manual_target {
-        local.manual_pulse = Some(ManualPulse::new(target, cfg.state.min_cast_pulse_frames));
-    }
-
-    let heavy_slot2_button = attuned_spells.get(1).and_then(|slot2| {
-        resolve_heavy_slot2_cast_button(stance, right_catalyst, left_catalyst, slot2.school)
-    });
-    // Reserve Slot 2 off the trackpad wheel only while R2 can actually cast it with the
-    // currently active pure catalyst; otherwise keep Slot 2 reachable on the wheel.
-    let slot2_reserved = cfg.state.catalyst_heavy_casts_slot2 && heavy_slot2_button.is_some();
-    // The one wheel plan of this tick: the state machine resolves the pads against it and the
-    // overlay draws it from the HUD snapshot.
-    let wheels = plan_wheels(
-        &cfg.state,
-        WheelCounts {
-            spells: attuned_spells.len(),
-            consumables: equipped_consumables.len(),
-            weapons: recent_weapons.len(),
-        },
-        slot2_reserved,
-    );
-    let frame = StepInput {
-        touchpad: &input,
-        cfg: &cfg.state,
-        wheels: &wheels,
-        actions_enabled: pad.allow_polling && !settings_open,
-        dt_ms,
-    };
-    let sm_intent = local.sm.step(frame, |idx| {
-        attuned_spells
-            .get(idx)
-            .is_some_and(|s| s.chargeable && s.has_enough_fp)
-    });
-
-    // The state machine's action, else a running manual test pulse; the flag tells which.
-    let effective_action = sm_intent.map(|intent| (intent, true)).or_else(|| {
-        ManualPulse::next_frame(&mut local.manual_pulse, pad.allow_polling)
-            .map(|intent| (intent, false))
-    });
-
-    let mut active_for_hud = None;
-    let mut active_cast_charge_locked = false;
-    let mut cast_injected = false;
-    let mut item_injected = false;
-    let mut sm_action_succeeded = false;
-    let mut sm_action_blocked = false;
-
-    if let Some((action, from_state_machine)) = effective_action {
-        match action.target {
-            PadActionTarget::Spell(compact_idx) => {
-                if let Some(spell) = attuned_spells.get(compact_idx) {
-                    match resolve_cast_button(
-                        cfg.cast_hand,
-                        action.source_pad,
-                        spell.school,
-                        stance,
-                        right_catalyst,
-                        left_catalyst,
-                    ) {
-                        Some(button) => {
-                            let input_key = cast_button_to_user_input_key(button);
-                            if let Some(pm) = pad_man.as_deref_mut()
-                                && let Some(in_game_pad) = pm.get_in_game_pad_mut()
-                                && inject_digital_key(in_game_pad, input_key)
-                            {
-                                cast_injected = true;
-                                player_data.equipment.equip_magic_data.selected_slot =
-                                    spell.raw_slot_index as i32;
-                                active_for_hud = Some((action.source_pad, action.target));
-                                active_cast_charge_locked = action.is_charge_locked;
-                                if from_state_machine {
-                                    if spell.has_enough_fp {
-                                        sm_action_succeeded = true;
-                                    } else {
-                                        sm_action_blocked = true;
-                                    }
-                                }
-                                if action.is_new_press || action.charge_lock_engaged {
-                                    let btn = button.label();
-                                    let suffix = if action.is_charge_locked {
-                                        " [FULL CHARGE]"
-                                    } else {
-                                        ""
-                                    };
-                                    local.last_cast_summary = format!(
-                                        "{} (slot {}, {}){}",
-                                        spell.name,
-                                        spell.raw_slot_index + 1,
-                                        btn,
-                                        suffix
-                                    );
-                                    if action.charge_lock_engaged {
-                                        debug!(
-                                            spell = %spell.name,
-                                            raw_slot = spell.raw_slot_index,
-                                            button = btn,
-                                            hold_ms = cfg.state.full_charge_hold_ms,
-                                            "Engaged Stage 2 full-charge cast lock"
-                                        );
-                                    } else {
-                                        debug!(
-                                            spell = %spell.name,
-                                            raw_slot = spell.raw_slot_index,
-                                            button = btn,
-                                            stance = stance.label(),
-                                            "Triggered immediate spell cast"
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                        None => {
-                            sm_action_blocked |= reject_action(
-                                from_state_machine,
-                                &mut local.sm,
-                                &mut local.manual_pulse,
-                            );
-                            if action.is_new_press {
-                                local.last_cast_summary =
-                                    format!("No matching catalyst for {}", spell.name);
-                                debug!(
-                                    spell = %spell.name,
-                                    school = ?spell.school,
-                                    stance = stance.label(),
-                                    "Skipped cast: no active catalyst can cast spell"
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-            PadActionTarget::Consumable(compact_idx) => {
-                if let Some(item) = equipped_consumables.get(compact_idx) {
-                    if !item.can_use {
-                        sm_action_blocked |= reject_action(
-                            from_state_machine,
-                            &mut local.sm,
-                            &mut local.manual_pulse,
-                        );
-                        if action.is_new_press {
-                            local.last_cast_summary = if item.is_consumable && item.quantity == 0 {
-                                format!("Empty: {}", item.name)
-                            } else {
-                                format!("Not enough FP: {}", item.name)
-                            };
-                            debug!(
-                                item = %item.name,
-                                raw_slot = item.raw_slot_index,
-                                quantity = item.quantity,
-                                fp_cost = item.fp_cost,
-                                "Skipped consumable use: item empty or insufficient FP"
-                            );
-                        }
-                    } else if let Some(pm) = pad_man.as_deref_mut()
-                        && let Some(in_game_pad) = pm.get_in_game_pad_mut()
-                        && inject_digital_key(in_game_pad, UserInputKey::UseItem)
-                    {
-                        item_injected = true;
-                        player_data.equipment.equip_item_data.selected_quick_slot =
-                            item.raw_slot_index as i32;
-                        active_for_hud = Some((action.source_pad, action.target));
-                        if from_state_machine {
-                            sm_action_succeeded = true;
-                        }
-                        if action.is_new_press {
-                            local.last_cast_summary = format!(
-                                "{} (quick slot {}, X)",
-                                item.name,
-                                item.raw_slot_index + 1
-                            );
-                            debug!(
-                                item = %item.name,
-                                raw_slot = item.raw_slot_index,
-                                quantity = item.quantity,
-                                "Triggered immediate Quick Item use"
-                            );
-                        }
-                    }
-                }
-            }
-            PadActionTarget::Hardswap {
-                weapon_index,
-                is_right_hand,
-            } => {
-                if action.is_new_press {
-                    if let Some(wep) = recent_weapons.get(weapon_index).cloned() {
-                        let target_slot = if is_right_hand { right_slot } else { left_slot };
-                        let hand_label = if is_right_hand { "RH" } else { "LH" };
-                        let outcome = execute_hardswap(
-                            local.equip_gear_fn,
-                            player_ins,
-                            &mut player_data.equipment,
-                            target_slot,
-                            wep.inventory_slot,
-                            GaitemHandle(wep.gaitem_handle),
-                        );
-                        local.last_cast_summary = outcome.summary(hand_label, &wep.name);
-                        if outcome == HardswapOutcome::Swapped {
-                            active_for_hud = Some((action.source_pad, action.target));
-                            if from_state_machine {
-                                sm_action_succeeded = true;
-                            }
-                            debug!(
-                                weapon = %wep.name,
-                                hand = hand_label,
-                                inv_slot = wep.inventory_slot,
-                                "Executed trackpad weapon hardswap"
-                            );
-                            let refreshed_asm = &player_data.equipment.chr_asm;
-                            right_weapon_id =
-                                refreshed_asm.equipment_param_ids[right_slot as usize];
-                            left_weapon_id = refreshed_asm.equipment_param_ids[left_slot as usize];
-                            right_catalyst = inspect_catalyst(solo_param, right_weapon_id);
-                            left_catalyst = inspect_catalyst(solo_param, left_weapon_id);
-                            recent_weapons = extract_recent_weapons(
-                                &player_data.equipment,
-                                solo_param,
-                                right_slot,
-                                left_slot,
-                                weapon_names,
-                                &cfg.custom_weapon_names,
-                            );
-                        } else {
-                            sm_action_blocked |= reject_action(
-                                from_state_machine,
-                                &mut local.sm,
-                                &mut local.manual_pulse,
-                            );
-                        }
-                    } else {
-                        sm_action_blocked |= reject_action(
-                            from_state_machine,
-                            &mut local.sm,
-                            &mut local.manual_pulse,
-                        );
-                    }
-                } else {
-                    active_for_hud = Some((action.source_pad, action.target));
-                }
-            }
-        }
-    }
-
-    let spells_assigned = cfg.state.has_category(PadCategory::Spells);
-    // With no Steam Controller connected the mod is inert: the slot locks and the R2 -> Slot 2
-    // intercept reset and leave `selected_slot`, `selected_quick_slot` and `R2` to the game
-    // (same passthrough rule as sprint). Injection is per frame, so nothing stays held.
-    let slot_control_allowed = input.connected && pad.allow_polling && !settings_open;
-    let slot2_raw_slot = attuned_spells
-        .get(1)
-        .map(|s| s.raw_slot_index as i32)
-        .unwrap_or(-1);
-    let heavy_action = local.heavy_slot2.step(HeavySlot2Input {
-        enabled: cfg.state.catalyst_heavy_casts_slot2 && spells_assigned,
-        allow_update: slot_control_allowed,
-        attuned_spell_count: attuned_spells.len(),
-        eligible: heavy_slot2_button.is_some(),
-        physical_strong_attack: pad.strong_attack,
-        physical_cast_held: pad.cast_held,
-        touchpad_cast_active: cast_injected,
-        external_slot_override: local.sm.hover_select_spell().is_some(),
-        lock_slot1_enabled: cfg.state.lock_slot1_default_spell && spells_assigned,
-        current_raw_slot: player_data.equipment.equip_magic_data.selected_slot,
-        slot2_raw_slot,
-        min_pulse_frames: cfg.state.min_cast_pulse_frames,
-        dt_ms,
-    });
-
-    let mut heavy_cast_injected = false;
-    if (heavy_action.suppress_strong_attack || heavy_action.cast_slot2)
-        && let Some(pm) = pad_man.as_deref_mut()
-        && let Some(in_game_pad) = pm.get_in_game_pad_mut()
-    {
-        if heavy_action.suppress_strong_attack {
-            clear_digital_key(in_game_pad, UserInputKey::StrongAttack);
-        }
-        if heavy_action.cast_slot2
-            && let Some(slot2) = attuned_spells.get(1)
-            && let Some(button) = heavy_slot2_button
-            && inject_digital_key(in_game_pad, cast_button_to_user_input_key(button))
-        {
-            heavy_cast_injected = true;
-            player_data.equipment.equip_magic_data.selected_slot = slot2.raw_slot_index as i32;
-            if heavy_action.cast_started {
-                let btn = button.label();
-                local.last_cast_summary = format!(
-                    "{} (slot {}, R2 -> {})",
-                    slot2.name,
-                    slot2.raw_slot_index + 1,
-                    btn
-                );
-                debug!(
-                    spell = %slot2.name,
-                    raw_slot = slot2.raw_slot_index,
-                    button = btn,
-                    stance = stance.label(),
-                    "Intercepted catalyst R2 heavy attack to cast Slot 2"
-                );
-            }
-        }
-    }
-    if !heavy_cast_injected
-        && let Some(restore_raw) = heavy_action.restore_raw_slot
-        && attuned_spells
-            .iter()
-            .any(|s| s.raw_slot_index as i32 == restore_raw)
-        && player_data.equipment.equip_magic_data.selected_slot != restore_raw
-    {
-        let prev_raw_slot = player_data.equipment.equip_magic_data.selected_slot;
-        player_data.equipment.equip_magic_data.selected_slot = restore_raw;
-        debug!(
-            prev_raw_slot,
-            raw_slot = restore_raw,
-            "Restored previous spell slot after catalyst R2 Slot 2 cast"
-        );
-    }
-
-    if let Some(compact_idx) = local.slot1_lock.step(Slot1LockInput {
-        lock_enabled: cfg.state.lock_slot1_default_spell && spells_assigned,
-        trigger_mode: cfg.state.trigger_mode,
-        slot_count: attuned_spells.len(),
-        allow_update: slot_control_allowed,
-        cast_active: cast_injected || heavy_cast_injected,
-        hovered_slot: local.sm.active_hover_spell(),
-        hover_edge_slot: local.sm.hover_select_spell(),
-        physical_button_held: pad.cast_held,
-        dt_ms,
-    }) && let Some(spell) = attuned_spells.get(compact_idx)
-    {
-        let raw_slot = spell.raw_slot_index as i32;
-        let prev_raw_slot = player_data.equipment.equip_magic_data.selected_slot;
-        if prev_raw_slot != raw_slot {
-            player_data.equipment.equip_magic_data.selected_slot = raw_slot;
-            debug!(
-                spell = %spell.name,
-                prev_raw_slot,
-                raw_slot = spell.raw_slot_index,
-                lock_slot1 = cfg.state.lock_slot1_default_spell,
-                "Updated active spell slot"
-            );
-        }
-    }
-
-    let consumables_assigned = cfg.state.has_category(PadCategory::Consumables);
-    if let Some(compact_idx) = local.quick_slot1_lock.step(Slot1LockInput {
-        lock_enabled: cfg.state.lock_slot1_default_consumable && consumables_assigned,
-        trigger_mode: cfg.state.trigger_mode,
-        slot_count: equipped_consumables.len(),
-        allow_update: slot_control_allowed,
-        cast_active: item_injected,
-        hovered_slot: local.sm.active_hover_consumable(),
-        hover_edge_slot: local.sm.hover_select_consumable(),
-        physical_button_held: pad.use_item_held,
-        dt_ms,
-    }) && let Some(item) = equipped_consumables.get(compact_idx)
-    {
-        let raw_slot = item.raw_slot_index as i32;
-        let prev_raw_slot = player_data.equipment.equip_item_data.selected_quick_slot;
-        if prev_raw_slot != raw_slot {
-            player_data.equipment.equip_item_data.selected_quick_slot = raw_slot;
-            debug!(
-                item = %item.name,
-                prev_raw_slot,
-                raw_slot = item.raw_slot_index,
-                lock_slot1 = cfg.state.lock_slot1_default_consumable,
-                "Updated active Quick Item slot"
-            );
-        }
-    }
-
-    if let Some((side, event)) = select_frame_haptic(FrameHapticInput {
-        intent: sm_intent,
-        cast_succeeded: sm_action_succeeded,
-        cast_blocked: sm_action_blocked,
-        primary_pad: cfg.state.priority_pad(),
-        zone_crossed: PerPad::from_fn(|side| local.sm.pads[side].zone_crossed),
-        haptics_enabled: cfg.haptics_enabled,
-        hover_ticks_enabled: cfg.haptic_hover_ticks,
-    }) {
-        shared.send_haptic(side, event, cfg.haptic_strength, Some(local.hid_generation));
-    }
-
-    let sprint_action = if cfg.split_sprint_dodge {
-        let menu_popup_open = unsafe { CSMenuManImp::instance() }
-            .ok()
-            .is_some_and(|m| m.popup_menu.is_some());
-        let player_modules = &*player_ins.chr_ins.modules;
-        let is_moving = pad.moving
-            || player_modules
-                .action_request
-                .movement_request_flags
-                .raw_input();
-        let is_mounted = player_modules.ride.is_mounted
-            || player_modules.ride.ride_node.ride_state == RIDE_STATE_RIDING;
-        let on_ladder = player_modules.ladder.state != LadderState::None;
-        let sprint_paddle_held =
-            input.connected && cfg.sprint_back_paddle.is_pressed(input.back_paddles);
-        local.sprint_dodge.step(SprintDodgeInput {
-            enabled: input.connected,
-            toggle_sprint: cfg.toggle_sprint,
-            allow_gameplay: pad.allow_polling && !settings_open && !menu_popup_open,
-            physical_face_dodge_held: pad.face_dodge_held,
-            crouch_pressed: pad.crouch_pressed,
-            sprint_paddle_held,
-            is_moving,
-            is_mounted,
-            on_ladder,
-            dt_ms,
-        })
-    } else {
-        local.sprint_dodge.reset();
-        SprintDodgeAction::default()
-    };
-    shared
-        .sprint_dash_active
-        .store(sprint_action.set_on_foot_dash, Ordering::Release);
-    shared
-        .sprint_suppress_sp_move
-        .store(sprint_action.suppress_sp_move, Ordering::Release);
-    if (sprint_action.suppress_face_backstep_hold
-        || sprint_action.inject_backstep_for_mount_or_ladder)
-        && let Some(pm) = pad_man
-        && let Some(in_game_pad) = pm.get_in_game_pad_mut()
-    {
-        if sprint_action.inject_backstep_for_mount_or_ladder {
-            let _ = inject_digital_key(in_game_pad, UserInputKey::Backstep);
-        } else if sprint_action.suppress_face_backstep_hold {
-            clear_digital_key(in_game_pad, UserInputKey::Backstep);
-        }
-    }
-
-    let active_raw_slot = player_data.equipment.equip_magic_data.selected_slot;
-    let active_quick_raw_slot = player_data.equipment.equip_item_data.selected_quick_slot;
-    let hardswap_lockout = hardswaps_assigned
-        .then(|| hardswap_lockout_reason(player_ins))
-        .flatten();
-    let player = PlayerHud {
-        current_fp,
-        max_fp,
-        unlocked_magic_slots: unlocked_slots,
-        active_raw_slot,
-        active_quick_raw_slot,
-        attuned_spells,
-        equipped_consumables,
-        recent_weapons,
-        pad_states: local.sm.pads,
-        charge_locked_pad: local.sm.charge_locked_pad(),
-        last_touch: local.last_touch,
-        slot2_reserved,
-        active: active_for_hud,
-        hardswap_lockout,
-        active_cast_charge_locked,
-        charge_progress: local.sm.active_charge_progress(),
-        allow_polling: pad.allow_polling,
-        stance,
-        right_weapon_id,
-        left_weapon_id,
-        right_catalyst,
-        left_catalyst,
-        vidx: pad.vidx,
-        sprint_state: sprint_action.sprint_state,
-        last_cast_summary: local.last_cast_summary.clone(),
-    };
-    local.publish_hud(shared, input, hid, wheels, cfg.state, Some(player));
+        .collect()
 }
 
 fn extract_equipped_consumables(
@@ -1088,6 +1208,13 @@ fn cast_button_to_user_input_key(button: CastButton) -> UserInputKey {
 struct PadReadout {
     /// The game is polling the pad (false in menus, cutscenes and loading screens).
     allow_polling: bool,
+    /// `allow_polling` with the settings panel closed: the state machine and sprint may act.
+    actions_enabled: bool,
+    /// `actions_enabled` with a Steam Controller connected: the slot locks and the R2 -> Slot 2
+    /// intercept may act. Without one the mod is inert: they reset and leave `selected_slot`,
+    /// `selected_quick_slot` and `R2` to the game (the same passthrough rule as sprint).
+    /// Injection is per frame, so nothing stays held.
+    slot_control: bool,
     /// A button that casts with a currently active catalyst is held.
     cast_held: bool,
     strong_attack: bool,
@@ -1101,29 +1228,25 @@ struct PadReadout {
     vidx: InputIndices,
 }
 
-/// The in-game pad, unless the game window is in the background.
-fn in_game_pad(pad_man: &FD4PadManager) -> Option<&CSInGamePad> {
-    if pad_man.is_back_ground_window {
-        return None;
-    }
-    pad_man.get_in_game_pad()
-}
-
 /// Polls everything the frame needs from the in-game pad. `cast_buttons` are the buttons that
 /// cast with the active catalysts; `resolve_vidx` asks for the Diagnostics indices.
 fn read_pad(
+    frame: &Frame<'_>,
     pad: Option<&CSInGamePad>,
-    cfg: &ModConfig,
     cast_buttons: [Option<CastButton>; 2],
     resolve_vidx: bool,
 ) -> PadReadout {
     let Some(pad) = pad else {
         return PadReadout::default();
     };
+    let cfg = &frame.cfg;
     let held = |key| pad.poll_digital_input(key);
     let vidx = |key| resolve_vidx.then(|| resolve_digital_vidx(pad, key)).flatten();
+    let actions_enabled = pad.allow_polling && !frame.settings_open;
     PadReadout {
         allow_polling: pad.allow_polling,
+        actions_enabled,
+        slot_control: frame.input.connected && actions_enabled,
         cast_held: cast_buttons
             .into_iter()
             .flatten()
