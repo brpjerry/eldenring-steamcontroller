@@ -493,9 +493,12 @@ pub fn plan_wheels(
         let pool = || (0..count).filter(|&idx| !reserved.get(idx).copied().unwrap_or(false));
         let (start, len) =
             pad_category_slot_slice(pad, assignments, category, pool().count(), primary_max);
+        // `len` is exact, which a filtered iterator cannot tell `collect`.
+        let mut slots = Vec::with_capacity(len);
+        slots.extend(pool().skip(start).take(len));
         Some(PadWheel {
             category,
-            slots: pool().skip(start).take(len).collect(),
+            slots,
             rotate_half_step,
         })
     })
@@ -1510,7 +1513,7 @@ mod tests {
             left_pad_assignment: PadAssignment::Disabled,
             right_pad_assignment: PadAssignment::HardswapOverflow,
             rotate_hardswap_zones_half_step: true,
-            ..cfg
+            ..StateConfig::default()
         };
         assert_eq!(
             plan_wheels(&cfg, WheelCounts::default(), false),

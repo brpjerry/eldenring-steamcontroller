@@ -262,6 +262,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         if let Ok(mut hud) = shared.hud.lock() {
             *hud = Default::default();
             hud.wheels = wheels;
+            hud.wheel_config = cfg.state;
             hud.hid_attached = hid_attached;
             hud.controller_connected = input.connected;
             for side in PadSide::BOTH {
@@ -1073,6 +1074,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
             last_touch: local.last_touch[side],
         });
         hud.wheels = wheels;
+        hud.wheel_config = cfg.state;
         hud.slot2_reserved = slot2_reserved;
         hud.active = active_for_hud;
         hud.hardswap_lockout = hardswap_lockout;

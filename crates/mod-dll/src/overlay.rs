@@ -286,7 +286,11 @@ impl ImguiRenderLoop for SpellWheelOverlay {
         let mut settings_open = self.shared.settings_open.load(Ordering::Acquire);
 
         if cfg.overlay.enabled && (snap.in_game || settings_open) {
+            // Draw the wheels with the pad settings they were planned with, so a settings edit
+            // never labels last tick's wheel with this frame's roles.
+            let live_state = std::mem::replace(&mut cfg.state, snap.wheel_config);
             self.render_pad_wheels(ui, &cfg, &snap, settings_open);
+            cfg.state = live_state;
         }
 
         let mut force_save_now = false;
@@ -354,7 +358,7 @@ impl SpellWheelOverlay {
             .and_then(|idx| ui.fonts().fonts().get(idx).copied());
 
         // The wheels come from the snapshot: the game task planned them for the pad states
-        // published with them.
+        // published with them, and `cfg.state` here is the config it planned them with.
         let assignments = cfg.state.assignments();
         if cfg.overlay.always_show {
             for side in PadSide::BOTH {
