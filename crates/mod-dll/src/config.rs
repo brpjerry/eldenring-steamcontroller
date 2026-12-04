@@ -774,5 +774,12 @@ mod tests {
         .expect("split_sprint_dodge TOML should parse cleanly");
         assert!(parsed.split_sprint_dodge);
         assert_eq!(parsed.sprint_back_paddle, BackPaddle::L4);
+
+        let serialized = toml::to_string_pretty(&parsed).expect("serialize ModConfig");
+        assert!(serialized.contains("split_sprint_dodge = true"));
+        assert!(serialized.contains("sprint_back_paddle = \"L4\""));
+        let reparsed = ModConfig::from_toml_str(&serialized).expect("reparse serialized TOML");
+        assert!(reparsed.split_sprint_dodge);
+        assert_eq!(reparsed.sprint_back_paddle, BackPaddle::L4);
     }
 }

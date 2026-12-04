@@ -192,9 +192,10 @@ pub struct SharedState {
     /// Set by `GameFlowStep` and consumed by `ChrIns_PreBehaviorSafe` to drive native sprinting
     /// (`movement_request_flags.dash`) without holding `UserInputKey::Backstep` on foot.
     pub sprint_dash_active: AtomicBool,
-    /// Set by `GameFlowStep` and consumed by `ChrIns_PreBehaviorSafe` while sprinting on a ladder
-    /// so tapping the back paddle never triggers an accidental ladder drop-off.
-    pub sprint_suppress_ladder_sp_move: AtomicBool,
+    /// Set by `GameFlowStep` and consumed by `ChrIns_PreBehaviorSafe` while injecting `Backstep`
+    /// for Torrent/ladders (and on the transition frame it ends) so releasing the back paddle,
+    /// dismounting, or leaving a ladder never triggers an accidental drop-off or dodge roll.
+    pub sprint_suppress_sp_move: AtomicBool,
     haptic_tx: SyncSender<HapticMessage>,
     haptic_rx: Mutex<Option<Receiver<HapticMessage>>>,
 }
@@ -215,7 +216,7 @@ impl SharedState {
             manual_test_hardswap: Mutex::new(None),
             reset_peak_pressure: AtomicBool::new(false),
             sprint_dash_active: AtomicBool::new(false),
-            sprint_suppress_ladder_sp_move: AtomicBool::new(false),
+            sprint_suppress_sp_move: AtomicBool::new(false),
             haptic_tx,
             haptic_rx: Mutex::new(Some(haptic_rx)),
         })

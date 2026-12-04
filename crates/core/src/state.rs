@@ -90,7 +90,8 @@ pub struct TouchpadState {
     pub left_grip_touched: bool,
     pub right_grip_touched: bool,
     pub back_paddles: BackPaddles,
-    /// Raw 32-bit button bitmask from the last HID state packet (for Live Diagnostics).
+    /// Raw 32-bit button bitmask from the last HID state packet (for Live Diagnostics; low word
+    /// `buttons_lo` on legacy Steam Deck reports where L4/R4 live in `buttons_hi`).
     pub raw_buttons: u32,
     pub left: PadSample,
     pub right: PadSample,
@@ -1429,7 +1430,7 @@ impl CastStateMachine {
     }
 }
 
-/// Live sprint mode readout for Diagnostics (extended with `Toggled` in Ticket 27).
+/// Live sprint mode readout for Diagnostics.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum SprintState {
     #[default]
@@ -1463,7 +1464,6 @@ pub struct SprintDodgeInput {
     pub is_mounted: bool,
     /// True when currently on a ladder.
     pub on_ladder: bool,
-    pub dt_ms: f32,
 }
 
 /// Per-frame outputs emitted by [`SprintDodgeController::step`].
@@ -1475,16 +1475,18 @@ pub struct SprintDodgeAction {
     /// True on the single rising-edge frame of `B`/Circle during gameplay (leaves `Backstep` high
     /// for 1 frame so Frame 1's clear fires an immediate dodge/backstep without release lag).
     pub trigger_instant_dodge: bool,
-    /// True while dedicated back-paddle sprint is active (sets `movement_request_flags.dash = true`
-    /// on `ChrIns_PreBehaviorSafe` with zero accidental dodge roll on early release).
+    /// True while dedicated back-paddle sprint is active on foot, Torrent, or a ladder.
     pub sprint_active: bool,
+    /// True while on-foot back-paddle sprint is active (`movement_request_flags.dash = true` on
+    /// `ChrIns_PreBehaviorSafe` with zero accidental dodge roll on early release).
+    pub set_on_foot_dash: bool,
     /// True while sprinting on Torrent or a ladder where native `UserInputKey::Backstep` hold
-    /// drives Torrent gallop / fast ladder climb.
+    /// drives Torrent boost/gallop or fast ladder climb/slide.
     pub inject_backstep_for_mount_or_ladder: bool,
-    /// True while on a ladder with back-paddle sprint active to guard against accidental ladder drop-off.
-    pub suppress_ladder_sp_move: bool,
-    /// True on the rising edge of back-paddle sprint while mounted on Torrent.
-    pub torrent_boost_pulse: bool,
+    /// True while back-paddle `Backstep` injection is active (or on the frame it ends due to
+    /// paddle release, dismounting, or leaving a ladder) to clear `sp_move`/`backstep`/`rolling`
+    /// presses and guard against accidental ladder drop-off or post-dismount rolls.
+    pub suppress_sp_move: bool,
     pub sprint_state: SprintState,
 }
 
@@ -1495,15 +1497,17 @@ pub struct SprintDodgeAction {
 ///   suppression so dodges fire immediately on press without waiting for release and holding `B`
 ///   never triggers sprinting.
 /// - Holding the configured back paddle drives native sprinting (`movement_request_flags.dash` on
-///   foot; `Backstep` hold on Torrent/ladders) with zero accidental roll when released early.
+///   foot while moving; `Backstep` hold on Torrent/ladders) with zero accidental roll when released
+///   early.
 /// - Whenever `allow_gameplay` is false (menus, dialogs, settings), all inputs pass through
-///   untouched and any `B` press started to close a menu is suppressed on the first resumed
-///   gameplay frame so closing a menu never triggers an accidental roll.
+///   untouched and any `B` press still held on the first resumed gameplay frame is suppressed until
+///   release so closing a menu never triggers an accidental roll.
 #[derive(Debug, Default)]
 pub struct SprintDodgeController {
     prev_face_dodge_held: bool,
     face_hold_active: bool,
-    prev_sprint_active: bool,
+    was_gameplay_allowed: bool,
+    prev_injected_backstep: bool,
 }
 
 impl SprintDodgeController {
@@ -1514,14 +1518,16 @@ impl SprintDodgeController {
     pub fn reset(&mut self) {
         self.prev_face_dodge_held = false;
         self.face_hold_active = false;
-        self.prev_sprint_active = false;
+        self.was_gameplay_allowed = false;
+        self.prev_injected_backstep = false;
     }
 
     pub fn step(&mut self, input: SprintDodgeInput) -> SprintDodgeAction {
         if !input.enabled {
             self.prev_face_dodge_held = input.physical_face_dodge_held;
             self.face_hold_active = false;
-            self.prev_sprint_active = false;
+            self.was_gameplay_allowed = input.allow_gameplay;
+            self.prev_injected_backstep = false;
             return SprintDodgeAction::default();
         }
 
@@ -1530,14 +1536,24 @@ impl SprintDodgeController {
             // frame never treats that residual hold as a fresh dodge rising edge or sprint hold.
             self.prev_face_dodge_held = input.physical_face_dodge_held;
             self.face_hold_active = input.physical_face_dodge_held;
-            self.prev_sprint_active = false;
+            self.was_gameplay_allowed = false;
+            self.prev_injected_backstep = false;
             return SprintDodgeAction::default();
         }
 
-        let face_rising = input.physical_face_dodge_held && !self.prev_face_dodge_held;
+        // Guard both when `B` was observed held during `!allow_gameplay` and when `allow_gameplay`
+        // just resumed (`!was_gameplay_allowed`) with `B` already down on the first gameplay frame.
+        let resumed_with_face_held = !self.was_gameplay_allowed && input.physical_face_dodge_held;
+        self.was_gameplay_allowed = true;
+
+        let face_rising =
+            input.physical_face_dodge_held && !self.prev_face_dodge_held && !resumed_with_face_held;
         self.prev_face_dodge_held = input.physical_face_dodge_held;
 
-        let (trigger_instant_dodge, suppress_face_backstep_hold) = if face_rising {
+        let (trigger_instant_dodge, suppress_face_backstep_hold) = if resumed_with_face_held {
+            self.face_hold_active = true;
+            (false, true)
+        } else if face_rising {
             self.face_hold_active = true;
             (true, false)
         } else if input.physical_face_dodge_held && self.face_hold_active {
@@ -1547,26 +1563,28 @@ impl SprintDodgeController {
             (false, false)
         };
 
-        let sprint_active = input.sprint_paddle_held;
-        let torrent_boost_pulse = sprint_active && !self.prev_sprint_active && input.is_mounted;
-        let inject_backstep_for_mount_or_ladder =
-            sprint_active && (input.is_mounted || input.on_ladder);
-        // Suppress ladder drop-off (`sp_move`) both while holding the sprint paddle and on the
-        // frame it is released (guarding against short R5 taps), while still letting an explicit
-        // B/Circle tap (`trigger_instant_dodge` on Frame 0 and its release edge on Frame 1) drop.
-        let suppress_ladder_sp_move = (sprint_active || self.prev_sprint_active)
-            && input.on_ladder
+        // On foot, engage sprint only when moving (avoiding idle dash/readout while stationary);
+        // on Torrent (stationary forward boost) and ladders (stationary fast slide), allow without stick.
+        let on_mount_or_ladder = input.is_mounted || input.on_ladder;
+        let sprint_active = input.sprint_paddle_held && (input.is_moving || on_mount_or_ladder);
+        let set_on_foot_dash = sprint_active && !on_mount_or_ladder;
+        let inject_backstep_for_mount_or_ladder = sprint_active && on_mount_or_ladder;
+        // Suppress accidental `sp_move` (ladder drop-off or post-dismount/ladder-exit roll) while
+        // injecting `Backstep` for mount/ladder AND on the transition frame when that injection ends.
+        // Note: while `inject_backstep_for_mount_or_ladder` is true, `Backstep` injection takes
+        // precedence in `game.rs`, so dropping off a ladder with B requires releasing the paddle first.
+        let suppress_sp_move = (inject_backstep_for_mount_or_ladder || self.prev_injected_backstep)
             && !trigger_instant_dodge
             && !suppress_face_backstep_hold;
-        self.prev_sprint_active = sprint_active;
+        self.prev_injected_backstep = inject_backstep_for_mount_or_ladder;
 
         SprintDodgeAction {
             suppress_face_backstep_hold,
             trigger_instant_dodge,
             sprint_active,
+            set_on_foot_dash,
             inject_backstep_for_mount_or_ladder,
-            suppress_ladder_sp_move,
-            torrent_boost_pulse,
+            suppress_sp_move,
             sprint_state: if sprint_active {
                 SprintState::HoldSprint
             } else {
@@ -4215,10 +4233,9 @@ mod tests {
             is_moving: true,
             is_mounted: false,
             on_ladder: false,
-            dt_ms: 16.0,
         };
 
-        // Disabled passes everything through untouched.
+        // Disabled (e.g. Steam Controller disconnected) passes everything through untouched.
         assert_eq!(
             ctrl.step(SprintDodgeInput {
                 enabled: false,
@@ -4228,7 +4245,17 @@ mod tests {
             }),
             SprintDodgeAction::default()
         );
-        // Release face button before enabling cleanly.
+        // Reconnecting while B/Circle is still physically held must pass through cleanly without
+        // firing a spurious dodge or suppressing the ongoing hold.
+        assert_eq!(
+            ctrl.step(SprintDodgeInput {
+                enabled: true,
+                physical_face_dodge_held: true,
+                ..base
+            }),
+            SprintDodgeAction::default()
+        );
+        // Release face button before fresh press.
         assert_eq!(ctrl.step(base), SprintDodgeAction::default());
 
         // Frame 0 of pressing B/Circle: instant dodge rising edge (leave Backstep high for 1 frame).
@@ -4255,15 +4282,27 @@ mod tests {
         // Releasing B/Circle clears suppression cleanly.
         assert_eq!(ctrl.step(base), SprintDodgeAction::default());
 
-        // Holding back paddle (R5) sprints immediately on foot via movement dash WITHOUT touching Backstep,
-        // so releasing early never causes an accidental dodge roll.
+        // Standing still on foot with R5 held does not force on-foot dash or report Sprinting.
+        let idle_r5 = ctrl.step(SprintDodgeInput {
+            sprint_paddle_held: true,
+            is_moving: false,
+            ..base
+        });
+        assert!(!idle_r5.sprint_active);
+        assert!(!idle_r5.set_on_foot_dash);
+        assert_eq!(idle_r5.sprint_state, SprintState::Idle);
+
+        // Holding back paddle (R5) while moving sprints immediately on foot via movement dash
+        // WITHOUT touching Backstep, so releasing early never causes an accidental dodge roll.
         let s1 = ctrl.step(SprintDodgeInput {
             sprint_paddle_held: true,
             ..base
         });
         assert!(s1.sprint_active);
+        assert!(s1.set_on_foot_dash);
         assert!(!s1.inject_backstep_for_mount_or_ladder);
         assert!(!s1.suppress_face_backstep_hold);
+        assert!(!s1.suppress_sp_move);
         assert_eq!(s1.sprint_state, SprintState::HoldSprint);
 
         // Rolling out of sprint: pressing B while holding R5 fires instant dodge cleanly!
@@ -4275,18 +4314,20 @@ mod tests {
         assert!(roll_out.trigger_instant_dodge);
         assert!(!roll_out.suppress_face_backstep_hold);
         assert!(roll_out.sprint_active);
+        assert!(roll_out.set_on_foot_dash);
 
         // Releasing R5 cleanly returns to Idle with zero dodge trigger.
         let rel = ctrl.step(base);
         assert!(!rel.sprint_active);
+        assert!(!rel.set_on_foot_dash);
         assert!(!rel.trigger_instant_dodge);
         assert_eq!(rel.sprint_state, SprintState::Idle);
 
-        // Menu-open passthrough: pressing B in a menu passes straight through, and keeping B held
-        // across the menu-close boundary NEVER triggers an accidental dodge on the first gameplay frame!
+        // Menu-open passthrough: even when physical B is reported false during `!allow_gameplay`,
+        // resuming gameplay with B already held MUST suppress the residual hold rather than dodge.
         let in_menu = ctrl.step(SprintDodgeInput {
             allow_gameplay: false,
-            physical_face_dodge_held: true,
+            physical_face_dodge_held: false,
             sprint_paddle_held: true,
             ..base
         });
@@ -4299,34 +4340,44 @@ mod tests {
         assert!(!first_after_menu.trigger_instant_dodge);
         assert!(first_after_menu.suppress_face_backstep_hold);
 
-        // Release B, then test Torrent boost + gallop and Ladder fast climb!
+        // Release B, then test stationary Torrent boost + dismount guard and Ladder fast climb/slide!
         let _ = ctrl.step(base);
         let mount0 = ctrl.step(SprintDodgeInput {
             sprint_paddle_held: true,
+            is_moving: false,
             is_mounted: true,
             ..base
         });
         assert!(mount0.sprint_active);
-        assert!(mount0.torrent_boost_pulse);
+        assert!(!mount0.set_on_foot_dash);
         assert!(mount0.inject_backstep_for_mount_or_ladder);
-        assert!(!mount0.suppress_ladder_sp_move);
-        let mount1 = ctrl.step(SprintDodgeInput {
+        assert!(mount0.suppress_sp_move);
+
+        // Dismounting while R5 is still held ends Backstep injection and suppresses sp_move on
+        // the transition frame so it cannot cause an accidental roll on landing.
+        let dismount = ctrl.step(SprintDodgeInput {
             sprint_paddle_held: true,
-            is_mounted: true,
+            is_moving: true,
+            is_mounted: false,
             ..base
         });
-        assert!(mount1.sprint_active);
-        assert!(!mount1.torrent_boost_pulse);
-        assert!(mount1.inject_backstep_for_mount_or_ladder);
+        assert!(dismount.sprint_active);
+        assert!(dismount.set_on_foot_dash);
+        assert!(!dismount.inject_backstep_for_mount_or_ladder);
+        assert!(dismount.suppress_sp_move);
 
+        // Ladder stationary slide / fast climb:
+        let _ = ctrl.step(base);
         let ladder = ctrl.step(SprintDodgeInput {
             sprint_paddle_held: true,
+            is_moving: false,
             on_ladder: true,
             ..base
         });
         assert!(ladder.sprint_active);
+        assert!(!ladder.set_on_foot_dash);
         assert!(ladder.inject_backstep_for_mount_or_ladder);
-        assert!(ladder.suppress_ladder_sp_move);
+        assert!(ladder.suppress_sp_move);
 
         // Releasing a short R5 press on a ladder still suppresses sp_move on the release frame
         // so it cannot cause an accidental ladder drop-off.
@@ -4337,6 +4388,15 @@ mod tests {
         });
         assert!(!ladder_release.sprint_active);
         assert!(!ladder_release.inject_backstep_for_mount_or_ladder);
-        assert!(ladder_release.suppress_ladder_sp_move);
+        assert!(ladder_release.suppress_sp_move);
+
+        // Next frame after release clears suppression so an explicit B tap can drop off cleanly.
+        let ladder_drop = ctrl.step(SprintDodgeInput {
+            physical_face_dodge_held: true,
+            on_ladder: true,
+            ..base
+        });
+        assert!(ladder_drop.trigger_instant_dodge);
+        assert!(!ladder_drop.suppress_sp_move);
     }
 }

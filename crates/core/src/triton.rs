@@ -215,7 +215,8 @@ pub enum ParsedReport {
         left_grip_touched: bool,
         right_grip_touched: bool,
         back_paddles: BackPaddles,
-        /// Raw 32-bit button bitmask from the HID packet (for Live Diagnostics).
+        /// Raw 32-bit button bitmask from the HID packet (for Live Diagnostics; low word
+        /// `buttons_lo` on legacy Steam Deck reports where L4/R4 live in `buttons_hi`).
         raw_buttons: u32,
     },
     /// Wireless dongle link notification.
