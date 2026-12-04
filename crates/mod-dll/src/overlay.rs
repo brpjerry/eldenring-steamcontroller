@@ -1631,12 +1631,8 @@ fn draw_pad_overlay(
     }
 
     // Layer 6: Native slot icons, active-slot diamond pip, and crisp compact captions.
-    let mut content_min_y = pad_min[1];
-    let mut content_max_y = pad_max[1];
-    let half_base_icon = icon_layout.base_side * 0.5;
+    let ([_, content_min_y], [_, content_max_y]) = icon_layout.content_bounds(center, half);
     for z in &prepared {
-        content_min_y = content_min_y.min(z.anchor[1] - half_base_icon);
-        content_max_y = content_max_y.max(z.anchor[1] + half_base_icon);
         draw_slot_content(
             draw,
             ui,
