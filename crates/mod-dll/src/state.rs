@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, Receiver, SyncSender};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use er_sc_core::{
@@ -37,6 +37,9 @@ pub const HAPTIC_DOUBLE_PULSE_GAP: Duration = Duration::from_millis(45);
 pub const HAPTIC_WRITE_RETRY_BACKOFF: Duration = Duration::from_secs(5);
 
 const HAPTICS_IDLE: &str = "Idle (waiting for controller)";
+
+/// What a name table reads as before the FMG loader has published it.
+static NO_NAMES: BTreeMap<i32, String> = BTreeMap::new();
 
 /// How a controller HID interface was discovered and is read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -514,10 +517,12 @@ pub struct SharedState {
     pub config: Mutex<ModConfig>,
     pub hid: Mutex<LiveHidState>,
     pub hud: Mutex<HudSnapshot>,
-    /// Native localized `GoodsName` FMG entries loaded asynchronously on startup.
-    pub goods_names: RwLock<BTreeMap<i32, String>>,
-    /// Native localized `WeaponName` FMG entries loaded asynchronously on startup.
-    pub weapon_names: RwLock<BTreeMap<i32, String>>,
+    /// Native localized `GoodsName` FMG entries, set once by the startup loader thread. Read
+    /// them through [`SharedState::goods_names`].
+    pub goods_names: OnceLock<BTreeMap<i32, String>>,
+    /// Native localized `WeaponName` FMG entries, set once by the startup loader thread. Read
+    /// them through [`SharedState::weapon_names`].
+    pub weapon_names: OnceLock<BTreeMap<i32, String>>,
     /// True while the user has the interactive Page Up settings window open.
     pub settings_open: AtomicBool,
     /// Optional manual test-cast triggered from the Page Up diagnostics panel (`compacted_spell_idx`).
@@ -547,8 +552,8 @@ impl SharedState {
             config: Mutex::new(config),
             hid: Mutex::new(LiveHidState::default()),
             hud: Mutex::new(HudSnapshot::default()),
-            goods_names: RwLock::new(BTreeMap::new()),
-            weapon_names: RwLock::new(BTreeMap::new()),
+            goods_names: OnceLock::new(),
+            weapon_names: OnceLock::new(),
             settings_open: AtomicBool::new(false),
             manual_test_cast: Mutex::new(None),
             manual_test_item: Mutex::new(None),
@@ -559,6 +564,16 @@ impl SharedState {
             haptic_tx,
             haptic_rx: Mutex::new(Some(haptic_rx)),
         })
+    }
+
+    /// The native `GoodsName` table (items and spells); empty until the loader has published it.
+    pub fn goods_names(&self) -> &BTreeMap<i32, String> {
+        self.goods_names.get().unwrap_or(&NO_NAMES)
+    }
+
+    /// The native `WeaponName` table; empty until the loader has published it.
+    pub fn weapon_names(&self) -> &BTreeMap<i32, String> {
+        self.weapon_names.get().unwrap_or(&NO_NAMES)
     }
 
     /// Takes the receiving end of the non-blocking haptic queue (called once by the HID module).

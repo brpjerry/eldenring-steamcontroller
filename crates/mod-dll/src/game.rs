@@ -276,16 +276,8 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
             hud.diag.hid_last_error = hid_last_error;
             hud.diag.hid_haptics_ok = hid_haptics_ok;
             hud.diag.hid_haptics_status = hid_haptics_status;
-            hud.diag.goods_names_loaded = shared
-                .goods_names
-                .try_read()
-                .map(|g| g.len())
-                .unwrap_or(0);
-            hud.diag.weapon_names_loaded = shared
-                .weapon_names
-                .try_read()
-                .map(|w| w.len())
-                .unwrap_or(0);
+            hud.diag.goods_names_loaded = shared.goods_names().len();
+            hud.diag.weapon_names_loaded = shared.weapon_names().len();
             hud.diag.hardswap_ready = local.equip_gear_fn.is_some();
             hud.diag.hardswap_status = local.hardswap_status.clone();
             hud.diag.back_paddles = input.back_paddles;
@@ -315,19 +307,15 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
     let mut right_catalyst = inspect_catalyst(solo_param, right_weapon_id);
     let mut left_catalyst = inspect_catalyst(solo_param, left_weapon_id);
 
-    let (equipped_consumables, goods_names_loaded) = {
-        let goods_guard = shared.goods_names.try_read().ok();
-        let empty_names = BTreeMap::new();
-        let goods_names = goods_guard.as_deref().unwrap_or(&empty_names);
-        let items = extract_equipped_consumables(
-            &player_data.equipment,
-            solo_param,
-            current_fp,
-            goods_names,
-            &cfg.custom_item_names,
-        );
-        (items, goods_names.len())
-    };
+    let goods_names = shared.goods_names();
+    let weapon_names = shared.weapon_names();
+    let equipped_consumables = extract_equipped_consumables(
+        &player_data.equipment,
+        solo_param,
+        current_fp,
+        goods_names,
+        &cfg.custom_item_names,
+    );
 
     let pending_manual_hs = shared
         .manual_test_hardswap
@@ -336,11 +324,8 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         .and_then(|mut m| m.take());
 
     let hardswaps_assigned = cfg.state.has_category(PadCategory::Hardswaps);
-    let (mut recent_weapons, weapon_names_loaded) = {
-        let weapon_guard = shared.weapon_names.try_read().ok();
-        let empty_names = BTreeMap::new();
-        let weapon_names = weapon_guard.as_deref().unwrap_or(&empty_names);
-        let weapons = if settings_open || hardswaps_assigned || pending_manual_hs.is_some() {
+    let mut recent_weapons =
+        if settings_open || hardswaps_assigned || pending_manual_hs.is_some() {
             extract_recent_weapons(
                 &player_data.equipment,
                 solo_param,
@@ -352,8 +337,6 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         } else {
             Vec::new()
         };
-        (weapons, weapon_names.len())
-    };
 
     if let Some((target_handle, is_right_hand)) = pending_manual_hs {
         let pad_polling = unsafe { FD4PadManager::instance() }
@@ -390,15 +373,12 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
                     left_weapon_id = refreshed_asm.equipment_param_ids[left_slot as usize];
                     right_catalyst = inspect_catalyst(solo_param, right_weapon_id);
                     left_catalyst = inspect_catalyst(solo_param, left_weapon_id);
-                    let w_guard = shared.weapon_names.try_read().ok();
-                    let empty_names = BTreeMap::new();
-                    let w_names = w_guard.as_deref().unwrap_or(&empty_names);
                     recent_weapons = extract_recent_weapons(
                         &player_data.equipment,
                         solo_param,
                         right_slot,
                         left_slot,
-                        w_names,
+                        weapon_names,
                         &cfg.custom_weapon_names,
                     );
                 }
@@ -424,9 +404,6 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
 
     let raw_ids: [i32; 14] =
         std::array::from_fn(|i| player_data.equipment.equip_magic_data.entries[i].param_id);
-    let goods_guard = shared.goods_names.try_read().ok();
-    let empty_names = BTreeMap::new();
-    let goods_names = goods_guard.as_deref().unwrap_or(&empty_names);
     // Skip `-1` empty and multi-slot continuation holes so every zone maps to a real spell.
     let attuned_spells: Vec<AttunedSpellInfo> = raw_ids
         .into_iter()
@@ -469,7 +446,6 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
             }
         })
         .collect();
-    drop(goods_guard);
 
     let cast_buttons = active_cast_buttons(stance, right_catalyst, left_catalyst);
     let mut pad_man = unsafe { FD4PadManager::instance_mut() }.ok();
@@ -806,15 +782,12 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
                                     refreshed_asm.equipment_param_ids[left_slot as usize];
                                 right_catalyst = inspect_catalyst(solo_param, right_weapon_id);
                                 left_catalyst = inspect_catalyst(solo_param, left_weapon_id);
-                                let w_guard = shared.weapon_names.try_read().ok();
-                                let empty_names = BTreeMap::new();
-                                let w_names = w_guard.as_deref().unwrap_or(&empty_names);
                                 recent_weapons = extract_recent_weapons(
                                     &player_data.equipment,
                                     solo_param,
                                     right_slot,
                                     left_slot,
-                                    w_names,
+                                    weapon_names,
                                     &cfg.custom_weapon_names,
                                 );
                             }
@@ -1094,8 +1067,8 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
             back_paddles: input.back_paddles,
             raw_buttons: input.raw_buttons,
             sprint_state: sprint_action.sprint_state,
-            goods_names_loaded,
-            weapon_names_loaded,
+            goods_names_loaded: goods_names.len(),
+            weapon_names_loaded: weapon_names.len(),
             hardswap_ready: local.equip_gear_fn.is_some(),
             hardswap_status: local.hardswap_status.clone(),
             last_cast_summary: local.last_cast_summary.clone(),

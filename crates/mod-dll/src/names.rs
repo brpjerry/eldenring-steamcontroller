@@ -88,7 +88,7 @@ pub fn resolve_name<'a, I: Copy + TryInto<i32>>(
 mod runtime {
     use std::collections::BTreeMap;
     use std::fs;
-    use std::sync::{Arc, RwLock};
+    use std::sync::{Arc, OnceLock};
 
     use tracing::{debug, info, warn};
 
@@ -125,16 +125,15 @@ mod runtime {
         table: &str,
         kind: &str,
         names: BTreeMap<i32, String>,
-        dest: &RwLock<BTreeMap<i32, String>>,
+        dest: &OnceLock<BTreeMap<i32, String>>,
     ) {
         if names.is_empty() {
             warn!("No native {table} FMG entries loaded; using fallback {kind} names");
             return;
         }
         let count = names.len();
-        if let Ok(mut guard) = dest.write() {
-            *guard = names;
-        }
+        // The loader runs once, so the table cannot already be set.
+        let _ = dest.set(names);
         info!(count, "Loaded native Elden Ring {table} FMG entries");
     }
 
