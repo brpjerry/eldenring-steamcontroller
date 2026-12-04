@@ -1,0 +1,58 @@
+right_pad_assignment = "Spells"
+left_pad_assignment = "SpellOverflow"
+cast_hand = "Auto"
+primary_pad_max_spells = 4
+primary_pad_max_consumables = 4
+hardswap_hand = "RightActive"
+hardswap_max_weapons = 4
+primary_pad_max_hardswaps = 4
+trigger_mode = "Click"
+lock_slot1_default_spell = true
+lock_slot1_default_consumable = true
+catalyst_heavy_casts_slot2 = true
+rotate_spell_zones_half_step = false
+rotate_consumable_zones_half_step = false
+rotate_hardswap_zones_half_step = false
+center_deadzone = 0.4000000059604645
+hysteresis_deg = 6.0
+pressure_click_threshold = 0.20000000298023224
+hard_press_charge_enabled = true
+charge_pressure_threshold = 0.4000000059604645
+full_charge_hold_ms = 1800
+min_cast_pulse_frames = 4
+haptics_enabled = true
+haptic_hover_ticks = true
+haptic_strength = 0.75
+split_sprint_dodge = false
+sprint_back_paddle = "R5"
+toggle_sprint = false
+settings_toggle_vk = 33
+
+[overlay]
+enabled = true
+always_show = false
+fade_out_ms = 260
+wheel_radius_px = 110.0
+pad_corner_ratio = 0.18000000715255737
+opacity = 0.9200000166893005
+center_opacity = 0.0
+spell_anchor_x = 0.09700000286102295
+spell_anchor_y = 0.7910000085830688
+consumable_anchor_x = 0.09700000286102295
+consumable_anchor_y = 0.8930000066757202
+right_weapon_anchor_x = 0.1459999978542328
+right_weapon_anchor_y = 0.8410000205039978
+left_weapon_anchor_x = 0.04699999839067459
+left_weapon_anchor_y = 0.8410000205039978
+right_anchor_x = 0.7799999713897705
+right_anchor_y = 0.6200000047683716
+left_anchor_x = 0.2199999988079071
+left_anchor_y = 0.6200000047683716
+show_fp_cost = true
+show_slot_badges = true
+
+[custom_spell_names]
+
+[custom_item_names]
+
+[custom_weapon_names]

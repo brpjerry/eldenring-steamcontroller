@@ -37,7 +37,7 @@ pub fn should_flush_auto_save(
     !any_item_active && since_last_edit.is_some_and(|d| d >= AUTO_SAVE_DEBOUNCE)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ModConfig {
     /// Functional role assigned to the Right Steam Controller trackpad (default: Spells).
@@ -318,7 +318,7 @@ impl ModConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OverlayConfig {
     /// Master switch for rendering the in-game spell wheel overlay.
@@ -608,6 +608,123 @@ mod tests {
         ));
         fs::create_dir(&dir).expect("should create fresh test dir");
         dir
+    }
+
+    /// `er-steamcontroller.toml` exactly as `ModConfig::save` wrote it at commit `8ed02ff`, the
+    /// last release before the shared settings moved into the flattened `StateConfig`: once for
+    /// `ModConfig::default()` and once with every setting changed and one custom name per table.
+    const RELEASED_DEFAULT_TOML: &str = include_str!("../testdata/config-default-8ed02ff.toml");
+    const RELEASED_CUSTOM_TOML: &str = include_str!("../testdata/config-custom-8ed02ff.toml");
+
+    /// The config as the keys and values `save` writes, independent of key order.
+    fn saved_table(cfg: &ModConfig) -> toml::Table {
+        toml::Table::try_from(cfg).expect("config should serialize to a TOML table")
+    }
+
+    fn parse_table(contents: &str) -> toml::Table {
+        contents.parse().expect("fixture should be valid TOML")
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn released_default_config_loads_as_defaults() {
+        let loaded = ModConfig::from_toml_str(RELEASED_DEFAULT_TOML)
+            .expect("released default config should load");
+        assert_eq!(loaded, ModConfig::default());
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn released_configs_save_back_to_the_same_keys_and_values() {
+        for released in [RELEASED_DEFAULT_TOML, RELEASED_CUSTOM_TOML] {
+            let loaded =
+                ModConfig::from_toml_str(released).expect("released config should load");
+            // Same flat key names, same tables, same values: only the key order may differ.
+            assert_eq!(saved_table(&loaded), parse_table(released));
+        }
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn each_missing_key_takes_its_default_without_disturbing_other_keys() {
+        let defaults = parse_table(RELEASED_DEFAULT_TOML);
+        let custom = parse_table(RELEASED_CUSTOM_TOML);
+        let load = |table: &toml::Table| {
+            let text = toml::to_string(table).expect("table should serialize");
+            let cfg = ModConfig::from_toml_str(&text)
+                .unwrap_or_else(|e| panic!("config should load: {e}\n{text}"));
+            saved_table(&cfg)
+        };
+
+        for key in defaults.keys() {
+            let mut file = custom.clone();
+            file.remove(key);
+            let mut expected = custom.clone();
+            expected.insert(key.clone(), defaults[key].clone());
+            assert_eq!(load(&file), expected, "top-level key `{key}` missing");
+        }
+        let default_overlay = defaults["overlay"].as_table().expect("overlay table");
+        for key in default_overlay.keys() {
+            let mut file = custom.clone();
+            let mut expected = custom.clone();
+            let overlay = |t: &mut toml::Table| t["overlay"].as_table_mut().cloned();
+            let mut file_overlay = overlay(&mut file).expect("overlay table");
+            file_overlay.remove(key);
+            file.insert("overlay".to_string(), toml::Value::Table(file_overlay));
+            let mut expected_overlay = overlay(&mut expected).expect("overlay table");
+            expected_overlay.insert(key.clone(), default_overlay[key].clone());
+            expected.insert("overlay".to_string(), toml::Value::Table(expected_overlay));
+            assert_eq!(load(&file), expected, "overlay key `{key}` missing");
+        }
+        assert_eq!(load(&toml::Table::new()), defaults, "empty file");
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn unknown_and_removed_keys_are_ignored() {
+        let custom = parse_table(RELEASED_CUSTOM_TOML);
+        let mut file = custom.clone();
+        // Keys removed in earlier releases, plus unknown scalars, arrays, dates, and tables.
+        file.insert("switch_spell_on_hover".to_string(), true.into());
+        file.insert("right_pad_layout".to_string(), "Radial8".into());
+        file.insert("left_pad_layout".to_string(), "Radial4".into());
+        file.insert("unknown_number".to_string(), 7.into());
+        file.insert("unknown_array".to_string(), vec![1, 2, 3].into());
+        file.insert(
+            "unknown_date".to_string(),
+            toml::Value::Datetime("1979-05-27T07:32:00Z".parse().expect("valid datetime")),
+        );
+        file.insert("unknown_table".to_string(), toml::Value::Table(custom.clone()));
+        file["overlay"]
+            .as_table_mut()
+            .expect("overlay table")
+            .insert("unknown_overlay_key".to_string(), 0.5.into());
+
+        let text = toml::to_string(&file).expect("table should serialize");
+        let loaded = ModConfig::from_toml_str(&text)
+            .unwrap_or_else(|e| panic!("unknown keys should be ignored: {e}\n{text}"));
+        assert_eq!(saved_table(&loaded), custom);
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn save_then_load_round_trips_every_field() {
+        let dir = fresh_temp_dir("round_trip");
+        let path = dir.join("er-steamcontroller.toml");
+        // The default config has empty custom name tables; the custom one has every setting
+        // changed and an entry in each table.
+        for released in [RELEASED_DEFAULT_TOML, RELEASED_CUSTOM_TOML] {
+            let cfg = ModConfig::from_toml_str(released).expect("released config should load");
+            let pretty = toml::to_string_pretty(&cfg).expect("config should serialize");
+            for table in ["[overlay]", "[custom_spell_names]", "[custom_item_names]", "[custom_weapon_names]"] {
+                assert!(pretty.contains(table), "missing {table} in:\n{pretty}");
+            }
+            assert_eq!(ModConfig::from_toml_str(&pretty).expect("saved text should load"), cfg);
+
+            cfg.save(&path).expect("save should succeed");
+            assert_eq!(ModConfig::load_or_create(&path).expect("saved file should load"), cfg);
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     // Bugs caught: 0, False positives: 0
