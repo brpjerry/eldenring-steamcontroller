@@ -33,7 +33,9 @@ use crate::hardswap::runtime::{
 };
 use crate::items::{EquippedConsumableInfo, classify_goods_state, has_enough_fp, lookup_item_name};
 use crate::spells::{AttunedSpellInfo, SpellSchool, lookup_spell_name};
-use crate::state::{DiagnosticsInfo, HidDiag, PadHud, SharedState};
+use crate::state::{
+    DiagnosticsInfo, HidDiag, ManualPulse, ManualTest, PadHud, SharedState, reject_action,
+};
 use crate::weapons::{
     HardswapWeaponInfo, UNARMED_WEAPON_PARAM_ID, lookup_weapon_name, unupgraded_id, weapon_row,
     weapon_upgrade_level,
@@ -54,9 +56,7 @@ struct GameTickState {
     last_frame_at: Option<Instant>,
     last_touch: PerPad<Option<Instant>>,
     peak_pressure: PerPad<f32>,
-    manual_pulse_remaining: u8,
-    manual_pulse_target: Option<PadActionTarget>,
-    manual_pulse_first: bool,
+    manual_pulse: Option<ManualPulse>,
     last_cast_summary: String,
     logged_vidx: bool,
     equip_gear_fn: Option<EquipGearFn>,
@@ -86,9 +86,7 @@ impl GameTickState {
             last_frame_at: None,
             last_touch: PerPad::default(),
             peak_pressure: PerPad::default(),
-            manual_pulse_remaining: 0,
-            manual_pulse_target: None,
-            manual_pulse_first: false,
+            manual_pulse: None,
             last_cast_summary: "None yet".to_string(),
             logged_vidx: false,
             equip_gear_fn,
@@ -212,18 +210,10 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
             .sprint_suppress_sp_move
             .store(false, Ordering::Release);
         local.last_touch = PerPad::default();
-        local.manual_pulse_remaining = 0;
-        local.manual_pulse_target = None;
-        local.manual_pulse_first = false;
+        local.manual_pulse = None;
         local.last_cast_summary = "None yet".to_string();
-        if let Ok(mut manual) = shared.manual_test_cast.lock() {
+        if let Ok(mut manual) = shared.manual_test.lock() {
             *manual = None;
-        }
-        if let Ok(mut manual_item) = shared.manual_test_item.lock() {
-            *manual_item = None;
-        }
-        if let Ok(mut manual_hs) = shared.manual_test_hardswap.lock() {
-            *manual_hs = None;
         }
         if let Ok(mut hud) = shared.hud.lock() {
             *hud = Default::default();
@@ -277,11 +267,13 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         &cfg.custom_item_names,
     );
 
-    let pending_manual_hs = shared
-        .manual_test_hardswap
-        .lock()
-        .ok()
-        .and_then(|mut m| m.take());
+    let manual_test = shared.manual_test.lock().ok().and_then(|mut m| m.take());
+    let pending_manual_hs = match manual_test {
+        Some(ManualTest::Hardswap { gaitem_handle, is_right_hand }) => {
+            Some((gaitem_handle, is_right_hand))
+        }
+        _ => None,
+    };
 
     let hardswaps_assigned = cfg.state.has_category(PadCategory::Hardswaps);
     let mut recent_weapons =
@@ -478,19 +470,13 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         local.logged_vidx = true;
     }
 
-    if let Ok(mut manual) = shared.manual_test_cast.lock()
-        && let Some(idx) = manual.take()
-    {
-        local.manual_pulse_target = Some(PadActionTarget::Spell(idx));
-        local.manual_pulse_remaining = cfg.state.min_cast_pulse_frames.max(4);
-        local.manual_pulse_first = true;
-    }
-    if let Ok(mut manual_item) = shared.manual_test_item.lock()
-        && let Some(idx) = manual_item.take()
-    {
-        local.manual_pulse_target = Some(PadActionTarget::Consumable(idx));
-        local.manual_pulse_remaining = cfg.state.min_cast_pulse_frames.max(4);
-        local.manual_pulse_first = true;
+    let manual_target = match manual_test {
+        Some(ManualTest::Cast(idx)) => Some(PadActionTarget::Spell(idx)),
+        Some(ManualTest::UseItem(idx)) => Some(PadActionTarget::Consumable(idx)),
+        _ => None,
+    };
+    if let Some(target) = manual_target {
+        local.manual_pulse = Some(ManualPulse::new(target, cfg.state.min_cast_pulse_frames));
     }
 
     let heavy_slot2_button = attuned_spells.get(1).and_then(|slot2| {
@@ -523,44 +509,11 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
             .is_some_and(|s| s.chargeable && s.has_enough_fp)
     });
 
-    struct EffectiveAction {
-        source_pad: PadSide,
-        target: PadActionTarget,
-        is_new_press: bool,
-        is_charge_locked: bool,
-        charge_lock_engaged: bool,
-        from_state_machine: bool,
-    }
-
-    let effective_action = match sm_intent {
-        Some(intent) => Some(EffectiveAction {
-            source_pad: intent.source_pad,
-            target: intent.target,
-            is_new_press: intent.is_new_press,
-            is_charge_locked: intent.is_charge_locked,
-            charge_lock_engaged: intent.charge_lock_engaged,
-            from_state_machine: true,
-        }),
-        None => {
-            if local.manual_pulse_remaining > 0 && allow_polling {
-                local.manual_pulse_remaining -= 1;
-                let is_first = local.manual_pulse_first;
-                local.manual_pulse_first = false;
-                local.manual_pulse_target.map(|target| EffectiveAction {
-                    source_pad: PadSide::Right,
-                    target,
-                    is_new_press: is_first,
-                    is_charge_locked: false,
-                    charge_lock_engaged: false,
-                    from_state_machine: false,
-                })
-            } else {
-                local.manual_pulse_target = None;
-                local.manual_pulse_first = false;
-                None
-            }
-        }
-    };
+    // The state machine's action, else a running manual test pulse; the flag tells which.
+    let effective_action = sm_intent.map(|intent| (intent, true)).or_else(|| {
+        ManualPulse::next_frame(&mut local.manual_pulse, allow_polling)
+            .map(|intent| (intent, false))
+    });
 
     let mut active_for_hud = None;
     let mut active_cast_charge_locked = false;
@@ -569,7 +522,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
     let mut sm_action_succeeded = false;
     let mut sm_action_blocked = false;
 
-    if let Some(ref action) = effective_action {
+    if let Some((action, from_state_machine)) = effective_action {
         match action.target {
             PadActionTarget::Spell(compact_idx) => {
                 if let Some(spell) = attuned_spells.get(compact_idx) {
@@ -592,7 +545,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
                                     spell.raw_slot_index as i32;
                                 active_for_hud = Some((action.source_pad, action.target));
                                 active_cast_charge_locked = action.is_charge_locked;
-                                if action.from_state_machine {
+                                if from_state_machine {
                                     if spell.has_enough_fp {
                                         sm_action_succeeded = true;
                                     } else {
@@ -634,13 +587,11 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
                             }
                         }
                         None => {
-                            if action.from_state_machine {
-                                local.sm.cancel_active_cast();
-                                sm_action_blocked = true;
-                            } else {
-                                local.manual_pulse_remaining = 0;
-                                local.manual_pulse_target = None;
-                            }
+                            sm_action_blocked |= reject_action(
+                                from_state_machine,
+                                &mut local.sm,
+                                &mut local.manual_pulse,
+                            );
                             if action.is_new_press {
                                 local.last_cast_summary =
                                     format!("No matching catalyst for {}", spell.name);
@@ -658,13 +609,11 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
             PadActionTarget::Consumable(compact_idx) => {
                 if let Some(item) = equipped_consumables.get(compact_idx) {
                     if !item.can_use {
-                        if action.from_state_machine {
-                            local.sm.cancel_active_cast();
-                            sm_action_blocked = true;
-                        } else {
-                            local.manual_pulse_remaining = 0;
-                            local.manual_pulse_target = None;
-                        }
+                        sm_action_blocked |= reject_action(
+                            from_state_machine,
+                            &mut local.sm,
+                            &mut local.manual_pulse,
+                        );
                         if action.is_new_press {
                             local.last_cast_summary = if item.is_consumable && item.quantity == 0 {
                                 format!("Empty: {}", item.name)
@@ -687,7 +636,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
                         player_data.equipment.equip_item_data.selected_quick_slot =
                             item.raw_slot_index as i32;
                         active_for_hud = Some((action.source_pad, action.target));
-                        if action.from_state_machine {
+                        if from_state_machine {
                             sm_action_succeeded = true;
                         }
                         if action.is_new_press {
@@ -724,7 +673,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
                         ) {
                             HardswapOutcome::Swapped => {
                                 active_for_hud = Some((action.source_pad, action.target));
-                                if action.from_state_machine {
+                                if from_state_machine {
                                     sm_action_succeeded = true;
                                 }
                                 local.last_cast_summary =
@@ -752,10 +701,11 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
                                 );
                             }
                             other => {
-                                if action.from_state_machine {
-                                    local.sm.cancel_active_cast();
-                                    sm_action_blocked = true;
-                                }
+                                sm_action_blocked |= reject_action(
+                                    from_state_machine,
+                                    &mut local.sm,
+                                    &mut local.manual_pulse,
+                                );
                                 local.last_cast_summary = match other {
                                     HardswapOutcome::AlreadyEquipped => {
                                         format!("Already in {hand_label}: {}", wep.name)
@@ -773,9 +723,12 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
                                 };
                             }
                         }
-                    } else if action.from_state_machine {
-                        local.sm.cancel_active_cast();
-                        sm_action_blocked = true;
+                    } else {
+                        sm_action_blocked |= reject_action(
+                            from_state_machine,
+                            &mut local.sm,
+                            &mut local.manual_pulse,
+                        );
                     }
                 } else {
                     active_for_hud = Some((action.source_pad, action.target));

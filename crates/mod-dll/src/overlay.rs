@@ -33,7 +33,7 @@ use crate::config::{ModConfig, should_flush_auto_save};
 use crate::icons::IconTextureManager;
 use crate::items::EquippedConsumableInfo;
 use crate::spells::{AttunedSpellInfo, SpellSchool};
-use crate::state::{HudSnapshot, SharedState};
+use crate::state::{HudSnapshot, ManualTest, SharedState};
 use crate::weapons::HardswapWeaponInfo;
 
 const NO_MOUSEMOVE_SENTINEL: u64 = u64::MAX;
@@ -962,7 +962,8 @@ impl SpellWheelOverlay {
                 spell.fp_cost
             ));
             let index = spell.compact_index;
-            test_button(ui, format!("Cast##{index}"), &self.shared.manual_test_cast, index);
+            let queue = &self.shared.manual_test;
+            test_button(ui, format!("Cast##{index}"), queue, ManualTest::Cast(index));
         }
 
         if !snap.equipped_consumables.is_empty() {
@@ -1008,7 +1009,8 @@ impl SpellWheelOverlay {
                     fp_tag,
                 ));
                 let index = item.compact_index;
-                test_button(ui, format!("Use##item_{index}"), &self.shared.manual_test_item, index);
+                let queue = &self.shared.manual_test;
+                test_button(ui, format!("Use##item_{index}"), queue, ManualTest::UseItem(index));
             }
         }
 
@@ -1037,10 +1039,11 @@ impl SpellWheelOverlay {
                     wep.name,
                 ));
                 if snap.diag.hardswap_ready {
-                    let (index, handle) = (wep.compact_index, wep.gaitem_handle);
-                    let queue = &self.shared.manual_test_hardswap;
-                    test_button(ui, format!("Equip RH##wep_r_{index}"), queue, (handle, true));
-                    test_button(ui, format!("Equip LH##wep_l_{index}"), queue, (handle, false));
+                    let (index, gaitem_handle) = (wep.compact_index, wep.gaitem_handle);
+                    let queue = &self.shared.manual_test;
+                    let swap = |is_right_hand| ManualTest::Hardswap { gaitem_handle, is_right_hand };
+                    test_button(ui, format!("Equip RH##wep_r_{index}"), queue, swap(true));
+                    test_button(ui, format!("Equip LH##wep_l_{index}"), queue, swap(false));
                 }
             }
         }
@@ -1251,8 +1254,8 @@ fn movement_section(p: &mut Panel<'_>, cfg: &mut ModConfig) {
     }
 }
 
-/// A small button on the current line that queues `action` as a manual test action.
-fn test_button<T>(ui: &Ui, label: String, queue: &Mutex<Option<T>>, action: T) {
+/// A small button on the current line that queues `action` as the manual test action.
+fn test_button(ui: &Ui, label: String, queue: &Mutex<Option<ManualTest>>, action: ManualTest) {
     ui.same_line();
     if ui.small_button(label)
         && let Ok(mut queued) = queue.lock()

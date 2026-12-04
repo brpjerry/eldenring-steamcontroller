@@ -6,9 +6,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use er_sc_core::{
-    BackPaddles, CatalystCapabilities, HapticEvent, PadActionTarget, PadCategory, PadRuntimeState,
-    PadSide, PadWheel, ParsedReport, PerPad, SprintState, StateConfig, TouchpadState,
-    WeaponStance, encode_triton_haptic_command, haptic_strength_to_gain_db, is_triton_pid,
+    BackPaddles, CastIntent, CastStateMachine, CatalystCapabilities, HapticEvent, PadActionTarget,
+    PadCategory, PadRuntimeState, PadSide, PadWheel, ParsedReport, PerPad, SprintState,
+    StateConfig, TouchpadState, WeaponStance, encode_triton_haptic_command,
+    haptic_strength_to_gain_db, is_triton_pid,
 };
 
 use crate::config::ModConfig;
@@ -205,6 +206,74 @@ impl HudSnapshot {
             .filter(|&(pad, target)| pad == side && target.category() == category)
             .map(|(_, target)| target.index())
     }
+}
+
+/// A test action queued from the settings panel's Diagnostics lists for the game task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManualTest {
+    /// Cast the attuned spell at this compacted index.
+    Cast(usize),
+    /// Use the Quick Item at this compacted index.
+    UseItem(usize),
+    /// Equip the weapon instance with this `GaitemHandle` in the given hand.
+    Hardswap { gaitem_handle: u32, is_right_hand: bool },
+}
+
+/// Fewest frames a Diagnostics test press is held, whatever `min_cast_pulse_frames` is.
+pub const MIN_MANUAL_PULSE_FRAMES: u8 = 4;
+
+/// A Diagnostics test cast or item use, replayed by the game task as a press held for a few
+/// frames. It does not go through the state machine, whose actions are off while the settings
+/// panel (where the test buttons are) is open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ManualPulse {
+    target: PadActionTarget,
+    frames_left: u8,
+    first: bool,
+}
+
+impl ManualPulse {
+    pub fn new(target: PadActionTarget, min_cast_pulse_frames: u8) -> Self {
+        Self {
+            target,
+            frames_left: min_cast_pulse_frames.max(MIN_MANUAL_PULSE_FRAMES),
+            first: true,
+        }
+    }
+
+    /// This frame's press of `pulse` while it runs: attributed to the Right pad, and a new press
+    /// on its first frame. The pulse ends, clearing `pulse`, once its frames are used up or the
+    /// game stops polling the pad.
+    pub fn next_frame(pulse: &mut Option<Self>, allow_polling: bool) -> Option<CastIntent> {
+        let Some(running) = pulse.as_mut().filter(|p| p.frames_left > 0 && allow_polling) else {
+            *pulse = None;
+            return None;
+        };
+        running.frames_left -= 1;
+        Some(CastIntent {
+            source_pad: PadSide::Right,
+            target: running.target,
+            is_new_press: std::mem::take(&mut running.first),
+            is_charge_locked: false,
+            charge_lock_engaged: false,
+        })
+    }
+}
+
+/// Drops the frame's action because it cannot run (no usable catalyst, an empty item, a refused
+/// hardswap). An action of the state machine cancels its cast; a manual test pulse ends. Returns
+/// whether it was the state machine's, which is when the "blocked" haptic cue plays.
+pub fn reject_action(
+    from_state_machine: bool,
+    sm: &mut CastStateMachine,
+    manual_pulse: &mut Option<ManualPulse>,
+) -> bool {
+    if from_state_machine {
+        sm.cancel_active_cast();
+    } else {
+        *manual_pulse = None;
+    }
+    from_state_machine
 }
 
 /// Live in-process HID reader state updated by the background HID reader threads.
@@ -530,12 +599,9 @@ pub struct SharedState {
     pub weapon_names: OnceLock<BTreeMap<i32, String>>,
     /// True while the user has the interactive Page Up settings window open.
     pub settings_open: AtomicBool,
-    /// Optional manual test-cast triggered from the Page Up diagnostics panel (`compacted_spell_idx`).
-    pub manual_test_cast: Mutex<Option<usize>>,
-    /// Optional manual test Quick Item use triggered from the Page Up diagnostics panel (`compacted_item_idx`).
-    pub manual_test_item: Mutex<Option<usize>>,
-    /// Optional manual test Hardswap triggered from Diagnostics (`(gaitem_handle, is_right_hand)`).
-    pub manual_test_hardswap: Mutex<Option<(u32, bool)>>,
+    /// The test action last clicked in the Page Up diagnostics panel, until the game task takes
+    /// it.
+    pub manual_test: Mutex<Option<ManualTest>>,
     /// One-shot flag set from Page Up settings to clear peak pressure calibration readouts.
     pub reset_peak_pressure: AtomicBool,
     /// Set by `GameFlowStep` and consumed by `ChrIns_PreBehaviorSafe` to drive native sprinting
@@ -560,9 +626,7 @@ impl SharedState {
             goods_names: OnceLock::new(),
             weapon_names: OnceLock::new(),
             settings_open: AtomicBool::new(false),
-            manual_test_cast: Mutex::new(None),
-            manual_test_item: Mutex::new(None),
-            manual_test_hardswap: Mutex::new(None),
+            manual_test: Mutex::new(None),
             reset_peak_pressure: AtomicBool::new(false),
             sprint_dash_active: AtomicBool::new(false),
             sprint_suppress_sp_move: AtomicBool::new(false),
@@ -626,9 +690,7 @@ impl SharedState {
 #[cfg(test)]
 mod tests {
     use er_sc_core::triton::{PID_STEAM_DECK, PID_TRITON_PUCK, PID_TRITON_WIRED};
-    use er_sc_core::{
-        CastStateMachine, PadSample, StepInput, TriggerMode, WheelCounts, plan_wheels,
-    };
+    use er_sc_core::{PadSample, StepInput, TriggerMode, WheelCounts, plan_wheels};
 
     use super::*;
 
@@ -937,6 +999,89 @@ mod tests {
         hud.active = Some((PadSide::Left, weapon));
         assert_eq!(hud.acting_slot(PadSide::Left, PadCategory::Hardswaps), Some(2));
         assert_eq!(hud.acting_slot(PadSide::Left, PadCategory::Spells), None);
+    }
+
+    /// Runs `pulse` with the game polling the pad until it ends; one intent per frame.
+    fn pulse_frames(mut pulse: Option<ManualPulse>) -> Vec<CastIntent> {
+        std::iter::from_fn(|| ManualPulse::next_frame(&mut pulse, true)).collect()
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn manual_pulse_is_one_new_press_held_for_the_configured_frames_but_at_least_the_minimum() {
+        let target = PadActionTarget::Consumable(3);
+        for (min_cast_pulse_frames, held) in [(0, 4), (4, 4), (9, 9)] {
+            let frames = pulse_frames(Some(ManualPulse::new(target, min_cast_pulse_frames)));
+            assert_eq!(frames.len(), held, "min_cast_pulse_frames {min_cast_pulse_frames}");
+            for (frame, intent) in frames.into_iter().enumerate() {
+                let expected = CastIntent {
+                    source_pad: PadSide::Right,
+                    target,
+                    is_new_press: frame == 0,
+                    is_charge_locked: false,
+                    charge_lock_engaged: false,
+                };
+                assert_eq!(intent, expected, "frame {frame}");
+            }
+        }
+        assert!(pulse_frames(None).is_empty());
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn manual_pulse_ends_for_good_once_the_game_stops_polling_the_pad() {
+        let armed = Some(ManualPulse::new(PadActionTarget::Spell(0), 4));
+
+        let mut pulse = armed;
+        assert!(ManualPulse::next_frame(&mut pulse, true).is_some());
+        assert_eq!(ManualPulse::next_frame(&mut pulse, false), None);
+        assert_eq!(pulse, None);
+        assert_eq!(ManualPulse::next_frame(&mut pulse, true), None);
+
+        // Queued while the game is not polling: dropped without ever pressing.
+        let mut pulse = armed;
+        assert_eq!(ManualPulse::next_frame(&mut pulse, false), None);
+        assert_eq!(pulse, None);
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn reject_action_stops_the_source_of_the_action_and_leaves_the_other_running() {
+        let cfg = StateConfig::default();
+        let wheels = plan_wheels(&cfg, WheelCounts { spells: 4, ..WheelCounts::default() }, false);
+        let clicking = TouchpadState {
+            connected: true,
+            pads: PerPad {
+                left: PadSample::default(),
+                right: PadSample { touched: true, clicked: true, y: -0.8, pressure: 1.0, x: 0.0 },
+            },
+            ..TouchpadState::default()
+        };
+        let step = |sm: &mut CastStateMachine| {
+            let frame = StepInput {
+                touchpad: &clicking,
+                cfg: &cfg,
+                wheels: &wheels,
+                actions_enabled: true,
+                dt_ms: 1000.0 / 60.0,
+            };
+            sm.step(frame, |_| false)
+        };
+        // A held click keeps its cast button held frame after frame.
+        let mut sm = CastStateMachine::new();
+        assert!(step(&mut sm).is_some());
+        assert!(step(&mut sm).is_some());
+        let armed = Some(ManualPulse::new(PadActionTarget::Spell(1), 4));
+
+        let mut pulse = armed;
+        assert!(!reject_action(false, &mut sm, &mut pulse));
+        assert_eq!(pulse, None);
+        assert!(step(&mut sm).is_some(), "a rejected test pulse must not cancel the pad's cast");
+
+        let mut pulse = armed;
+        assert!(reject_action(true, &mut sm, &mut pulse));
+        assert_eq!(pulse, armed, "a rejected pad cast must not end a queued test pulse");
+        assert_eq!(step(&mut sm), None, "the click still held must not cast again");
     }
 
     // Bugs caught: 0, False positives: 0
