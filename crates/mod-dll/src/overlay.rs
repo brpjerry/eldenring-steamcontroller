@@ -12,9 +12,10 @@ use er_sc_core::{
     CastHand, HapticEvent, MAX_FULL_CHARGE_HOLD_MS, MAX_PRESSURE, MAX_PRIMARY_PAD_CONSUMABLES,
     MAX_PRIMARY_PAD_SPELLS, MIN_FULL_CHARGE_HOLD_MS, PadAssignment, PadCategory,
     PadOverlayActivity, PadSample, PadSide, PadZoneSpec, TriggerMode, ZoneGeometry,
-    clamp_to_rounded_square, compute_icon_layout, dynamic_zones, ease_out_fade_alpha,
-    pad_spell_indices, resolve_cast_button, resolve_heavy_slot2_cast_button,
-    rounded_square_boundary_point, rounded_square_sector_samples, select_shared_overlay_pad,
+    clamp_to_rounded_square, compute_banner_placement, compute_icon_layout, dynamic_zones,
+    ease_out_fade_alpha, pad_consumable_indices, pad_spell_indices, preferred_pad_for_category,
+    resolve_cast_button, resolve_heavy_slot2_cast_button, rounded_square_boundary_point,
+    rounded_square_sector_samples, select_shared_overlay_pad,
 };
 use hudhook::imgui::{
     Condition, Context, DrawListMut, FontConfig, FontGlyphRanges, FontId, FontSource, ImColor32,
@@ -30,6 +31,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::config::{ModConfig, should_flush_auto_save};
 use crate::icons::IconTextureManager;
+use crate::items::EquippedConsumableInfo;
 use crate::spells::{AttunedSpellInfo, SpellSchool};
 use crate::state::{HudSnapshot, SharedState};
 
@@ -43,6 +45,8 @@ const COL_GOLD_DIM: [f32; 3] = [0.48, 0.40, 0.26];
 const COL_IVORY: [f32; 3] = [0.94, 0.90, 0.80];
 const COL_SORCERY_RIM: [f32; 3] = [0.45, 0.74, 0.94];
 const COL_INCANT_RIM: [f32; 3] = [0.90, 0.75, 0.40];
+const COL_CONSUMABLE_RIM: [f32; 3] = [0.58, 0.74, 0.52];
+const COL_CONSUMABLE_BRONZE: [f32; 3] = [0.84, 0.74, 0.56];
 const COL_LOW_FP: [f32; 3] = [0.88, 0.38, 0.34];
 
 pub struct SpellWheelOverlay {
@@ -54,6 +58,12 @@ pub struct SpellWheelOverlay {
     font_init_height: f32,
     prev_toggle_down: bool,
     prev_settings_open: bool,
+    prev_left_touched: bool,
+    prev_right_touched: bool,
+    touch_seq_counter: u64,
+    left_touch_seq: u64,
+    right_touch_seq: u64,
+    preview_category: Option<PadCategory>,
     /// Tracks whether `WM_MOUSEMOVE` has delivered moving client coordinates while settings are
     /// open so we can suppress duplicate relative `WM_INPUT` mouse deltas from `hudhook`.
     first_mousemove_packed: AtomicU64,
@@ -72,6 +82,12 @@ impl SpellWheelOverlay {
             font_init_height: 1080.0,
             prev_toggle_down: false,
             prev_settings_open: false,
+            prev_left_touched: false,
+            prev_right_touched: false,
+            touch_seq_counter: 0,
+            left_touch_seq: 0,
+            right_touch_seq: 0,
+            preview_category: None,
             first_mousemove_packed: AtomicU64::new(NO_MOUSEMOVE_SENTINEL),
             os_cursor_unlocked: AtomicBool::new(false),
             pending_save_since: None,
@@ -242,6 +258,17 @@ impl ImguiRenderLoop for SpellWheelOverlay {
             Err(_) => return,
         };
 
+        if snap.left_sample.touched && !self.prev_left_touched {
+            self.touch_seq_counter = self.touch_seq_counter.wrapping_add(1);
+            self.left_touch_seq = self.touch_seq_counter;
+        }
+        if snap.right_sample.touched && !self.prev_right_touched {
+            self.touch_seq_counter = self.touch_seq_counter.wrapping_add(1);
+            self.right_touch_seq = self.touch_seq_counter;
+        }
+        self.prev_left_touched = snap.left_sample.touched;
+        self.prev_right_touched = snap.right_sample.touched;
+
         let mut settings_open = self.shared.settings_open.load(Ordering::Acquire);
 
         if cfg.overlay.enabled && (snap.in_game || settings_open) {
@@ -321,19 +348,11 @@ impl SpellWheelOverlay {
         if cfg.overlay.always_show {
             for side in [PadSide::Right, PadSide::Left] {
                 let assignment = cfg.pad_assignment(side);
-                if assignment.is_disabled() {
+                let Some(category) = assignment.category() else {
                     continue;
-                }
-                let spell_indices = pad_spell_indices(
-                    side,
-                    cfg.left_pad_assignment,
-                    cfg.right_pad_assignment,
-                    snap.attuned_spells.len(),
-                    cfg.primary_pad_max_spells,
-                    cfg.lock_slot1_default_spell,
-                    reserve_slot2,
-                );
-                if spell_indices.is_empty() && !force_preview {
+                };
+                let slot_indices = pad_slot_indices(side, category, cfg, snap, reserve_slot2);
+                if slot_indices.is_empty() && !force_preview {
                     continue;
                 }
                 let (anchor_x, anchor_y) = match side {
@@ -349,7 +368,8 @@ impl SpellWheelOverlay {
                         &self.icons,
                         banner_font,
                         side,
-                        &spell_indices,
+                        category,
+                        &slot_indices,
                         cfg,
                         snap,
                         center,
@@ -363,31 +383,28 @@ impl SpellWheelOverlay {
             return;
         }
 
-        // Tap-to-show mode: render at most one pad in the shared bottom-left HUD area,
-        // giving primary-pad precedence when both trackpads are held simultaneously.
-        let r_spells = pad_spell_indices(
-            PadSide::Right,
-            cfg.left_pad_assignment,
-            cfg.right_pad_assignment,
-            snap.attuned_spells.len(),
-            cfg.primary_pad_max_spells,
-            cfg.lock_slot1_default_spell,
-            reserve_slot2,
-        );
-        let l_spells = pad_spell_indices(
-            PadSide::Left,
-            cfg.left_pad_assignment,
-            cfg.right_pad_assignment,
-            snap.attuned_spells.len(),
-            cfg.primary_pad_max_spells,
-            cfg.lock_slot1_default_spell,
-            reserve_slot2,
-        );
+        // Tap-to-show mode: render at most one pad at a time, anchored at its own category's
+        // stock bottom-left HUD slot (Top Spell slot vs Bottom Quick Item slot) so adjacent
+        // wheels never collide.
+        let r_slots = cfg
+            .right_pad_assignment
+            .category()
+            .map(|cat| pad_slot_indices(PadSide::Right, cat, cfg, snap, reserve_slot2))
+            .unwrap_or_default();
+        let l_slots = cfg
+            .left_pad_assignment
+            .category()
+            .map(|cat| pad_slot_indices(PadSide::Left, cat, cfg, snap, reserve_slot2))
+            .unwrap_or_default();
         let base_opacity = cfg.overlay.opacity.clamp(0.0, 1.0);
+        let right_acting = snap.active_cast.is_some_and(|(p, _)| p == PadSide::Right)
+            || snap.active_item.is_some_and(|(p, _)| p == PadSide::Right);
+        let left_acting = snap.active_cast.is_some_and(|(p, _)| p == PadSide::Left)
+            || snap.active_item.is_some_and(|(p, _)| p == PadSide::Left);
         let right_activity = PadOverlayActivity {
-            has_spells: !r_spells.is_empty(),
+            has_items: !r_slots.is_empty(),
             touched: snap.right_sample.touched,
-            casting: snap.active_cast.is_some_and(|(p, _)| p == PadSide::Right),
+            acting: right_acting,
             fade_alpha: if force_preview {
                 0.0
             } else {
@@ -399,11 +416,12 @@ impl SpellWheelOverlay {
                     base_opacity,
                 )
             },
+            last_touch_seq: self.right_touch_seq,
         };
         let left_activity = PadOverlayActivity {
-            has_spells: !l_spells.is_empty(),
+            has_items: !l_slots.is_empty(),
             touched: snap.left_sample.touched,
-            casting: snap.active_cast.is_some_and(|(p, _)| p == PadSide::Left),
+            acting: left_acting,
             fade_alpha: if force_preview {
                 0.0
             } else {
@@ -415,17 +433,24 @@ impl SpellWheelOverlay {
                     base_opacity,
                 )
             },
+            last_touch_seq: self.left_touch_seq,
         };
 
-        let preview_pad = cfg.primary_spell_pad().or_else(|| {
-            if !cfg.right_pad_assignment.is_disabled() {
-                Some(PadSide::Right)
-            } else if !cfg.left_pad_assignment.is_disabled() {
-                Some(PadSide::Left)
-            } else {
-                None
-            }
-        });
+        let preview_pad = self
+            .preview_category
+            .and_then(|cat| {
+                preferred_pad_for_category(cfg.left_pad_assignment, cfg.right_pad_assignment, cat)
+            })
+            .or_else(|| cfg.primary_spell_pad())
+            .or_else(|| {
+                if !cfg.right_pad_assignment.is_disabled() {
+                    Some(PadSide::Right)
+                } else if !cfg.left_pad_assignment.is_disabled() {
+                    Some(PadSide::Left)
+                } else {
+                    None
+                }
+            });
 
         let chosen = select_shared_overlay_pad(
             cfg.left_pad_assignment,
@@ -443,22 +468,28 @@ impl SpellWheelOverlay {
 
         if let Some((side, alpha)) = chosen
             && alpha > 0.01
+            && let Some(category) = cfg.pad_assignment(side).category()
         {
-            let spell_indices = match side {
-                PadSide::Right => r_spells.as_slice(),
-                PadSide::Left => l_spells.as_slice(),
+            let slot_indices = match side {
+                PadSide::Right => r_slots.as_slice(),
+                PadSide::Left => l_slots.as_slice(),
             };
-            let center = [
-                disp_w * cfg.overlay.shared_anchor_x,
-                disp_h * cfg.overlay.shared_anchor_y,
-            ];
+            let (anchor_x, anchor_y) = match category {
+                PadCategory::Spells => (cfg.overlay.spell_anchor_x, cfg.overlay.spell_anchor_y),
+                PadCategory::Consumables => (
+                    cfg.overlay.consumable_anchor_x,
+                    cfg.overlay.consumable_anchor_y,
+                ),
+            };
+            let center = [disp_w * anchor_x, disp_h * anchor_y];
             draw_pad_overlay(
                 &draw_list,
                 ui,
                 &self.icons,
                 banner_font,
                 side,
-                spell_indices,
+                category,
+                slot_indices,
                 cfg,
                 snap,
                 center,
@@ -520,6 +551,9 @@ impl SpellWheelOverlay {
                         let selected = cfg.right_pad_assignment == role;
                         if ui.selectable_config(role.label()).selected(selected).build() {
                             cfg.right_pad_assignment = role;
+                            if let Some(cat) = role.category() {
+                                self.preview_category = Some(cat);
+                            }
                             *dirty = true;
                         }
                     }
@@ -529,6 +563,9 @@ impl SpellWheelOverlay {
                         let selected = cfg.left_pad_assignment == role;
                         if ui.selectable_config(role.label()).selected(selected).build() {
                             cfg.left_pad_assignment = role;
+                            if let Some(cat) = role.category() {
+                                self.preview_category = Some(cat);
+                            }
                             *dirty = true;
                         }
                     }
@@ -616,12 +653,14 @@ impl SpellWheelOverlay {
                         "Lock Slot 1 to Default Spell",
                         &mut cfg.lock_slot1_default_spell,
                     ) {
+                        self.preview_category = Some(PadCategory::Spells);
                         *dirty = true;
                     }
                     if ui.checkbox(
                         "Catalyst Heavy Attack (R2) Casts Slot 2",
                         &mut cfg.catalyst_heavy_casts_slot2,
                     ) {
+                        self.preview_category = Some(PadCategory::Spells);
                         *dirty = true;
                     }
                     if has_spell_overflow {
@@ -640,6 +679,7 @@ impl SpellWheelOverlay {
                         {
                             cfg.primary_pad_max_spells =
                                 max_primary.clamp(1, MAX_PRIMARY_PAD_SPELLS as i32) as usize;
+                            self.preview_category = Some(PadCategory::Spells);
                             *dirty = true;
                         }
                     }
@@ -647,6 +687,7 @@ impl SpellWheelOverlay {
                         "Rotate Spell Zones Half-Step (4 -> Corners)",
                         &mut cfg.rotate_spell_zones_half_step,
                     ) {
+                        self.preview_category = Some(PadCategory::Spells);
                         *dirty = true;
                     }
                 }
@@ -654,15 +695,11 @@ impl SpellWheelOverlay {
                 if has_consumables {
                     ui.separator();
                     ui.text("Consumables");
-                    let _col = ui.push_style_color(StyleColor::Text, [0.95, 0.78, 0.35, 0.95]);
-                    ui.text_wrapped(
-                        "Consumables touchpad activation is active; the dedicated Consumables wheel overlay is coming next.",
-                    );
-                    drop(_col);
                     if ui.checkbox(
                         "Lock Slot 1 to Default Consumable",
                         &mut cfg.lock_slot1_default_consumable,
                     ) {
+                        self.preview_category = Some(PadCategory::Consumables);
                         *dirty = true;
                     }
                     if has_consumable_overflow {
@@ -681,6 +718,7 @@ impl SpellWheelOverlay {
                         {
                             cfg.primary_pad_max_consumables =
                                 max_primary.clamp(1, MAX_PRIMARY_PAD_CONSUMABLES as i32) as usize;
+                            self.preview_category = Some(PadCategory::Consumables);
                             *dirty = true;
                         }
                     }
@@ -688,6 +726,7 @@ impl SpellWheelOverlay {
                         "Rotate Consumable Zones Half-Step (4 -> Corners)",
                         &mut cfg.rotate_consumable_zones_half_step,
                     ) {
+                        self.preview_category = Some(PadCategory::Consumables);
                         *dirty = true;
                     }
                 }
@@ -814,7 +853,7 @@ impl SpellWheelOverlay {
                 if ui.checkbox("Always Show", &mut cfg.overlay.always_show) {
                     *dirty = true;
                 }
-                if ui.checkbox("Show FP Cost", &mut cfg.overlay.show_fp_cost) {
+                if ui.checkbox("Show Cost / Quantity", &mut cfg.overlay.show_fp_cost) {
                     *dirty = true;
                 }
                 ui.same_line();
@@ -850,48 +889,85 @@ impl SpellWheelOverlay {
                     *dirty = true;
                 }
                 if cfg.overlay.always_show {
-                    if ui
-                        .slider_config("Right Anchor X", 0.020, 0.980)
-                        .display_format("%.3f")
-                        .build(&mut cfg.overlay.right_anchor_x)
-                    {
-                        *dirty = true;
+                    if !cfg.right_pad_assignment.is_disabled() {
+                        if ui
+                            .slider_config("Right Anchor X", 0.020, 0.980)
+                            .display_format("%.3f")
+                            .build(&mut cfg.overlay.right_anchor_x)
+                        {
+                            *dirty = true;
+                        }
+                        if ui
+                            .slider_config("Right Anchor Y", 0.020, 0.980)
+                            .display_format("%.3f")
+                            .build(&mut cfg.overlay.right_anchor_y)
+                        {
+                            *dirty = true;
+                        }
                     }
-                    if ui
-                        .slider_config("Right Anchor Y", 0.020, 0.980)
-                        .display_format("%.3f")
-                        .build(&mut cfg.overlay.right_anchor_y)
-                    {
-                        *dirty = true;
-                    }
-                    if ui
-                        .slider_config("Left Anchor X", 0.020, 0.980)
-                        .display_format("%.3f")
-                        .build(&mut cfg.overlay.left_anchor_x)
-                    {
-                        *dirty = true;
-                    }
-                    if ui
-                        .slider_config("Left Anchor Y", 0.020, 0.980)
-                        .display_format("%.3f")
-                        .build(&mut cfg.overlay.left_anchor_y)
-                    {
-                        *dirty = true;
+                    if !cfg.left_pad_assignment.is_disabled() {
+                        if ui
+                            .slider_config("Left Anchor X", 0.020, 0.980)
+                            .display_format("%.3f")
+                            .build(&mut cfg.overlay.left_anchor_x)
+                        {
+                            *dirty = true;
+                        }
+                        if ui
+                            .slider_config("Left Anchor Y", 0.020, 0.980)
+                            .display_format("%.3f")
+                            .build(&mut cfg.overlay.left_anchor_y)
+                        {
+                            *dirty = true;
+                        }
                     }
                 } else {
-                    if ui
-                        .slider_config("Shared Anchor X", 0.020, 0.980)
-                        .display_format("%.3f")
-                        .build(&mut cfg.overlay.shared_anchor_x)
-                    {
-                        *dirty = true;
+                    if has_spells && has_consumables {
+                        ui.text("Preview Wheel:");
+                        ui.same_line();
+                        if ui.small_button("Spells##preview_spells") {
+                            self.preview_category = Some(PadCategory::Spells);
+                        }
+                        ui.same_line();
+                        if ui.small_button("Consumables##preview_consumables") {
+                            self.preview_category = Some(PadCategory::Consumables);
+                        }
                     }
-                    if ui
-                        .slider_config("Shared Anchor Y", 0.020, 0.980)
-                        .display_format("%.3f")
-                        .build(&mut cfg.overlay.shared_anchor_y)
-                    {
-                        *dirty = true;
+                    if has_spells {
+                        if ui
+                            .slider_config("Spell Anchor X", 0.020, 0.980)
+                            .display_format("%.3f")
+                            .build(&mut cfg.overlay.spell_anchor_x)
+                        {
+                            self.preview_category = Some(PadCategory::Spells);
+                            *dirty = true;
+                        }
+                        if ui
+                            .slider_config("Spell Anchor Y", 0.020, 0.980)
+                            .display_format("%.3f")
+                            .build(&mut cfg.overlay.spell_anchor_y)
+                        {
+                            self.preview_category = Some(PadCategory::Spells);
+                            *dirty = true;
+                        }
+                    }
+                    if has_consumables {
+                        if ui
+                            .slider_config("Consumable Anchor X", 0.020, 0.980)
+                            .display_format("%.3f")
+                            .build(&mut cfg.overlay.consumable_anchor_x)
+                        {
+                            self.preview_category = Some(PadCategory::Consumables);
+                            *dirty = true;
+                        }
+                        if ui
+                            .slider_config("Consumable Anchor Y", 0.020, 0.980)
+                            .display_format("%.3f")
+                            .build(&mut cfg.overlay.consumable_anchor_y)
+                        {
+                            self.preview_category = Some(PadCategory::Consumables);
+                            *dirty = true;
+                        }
                     }
                 }
 
@@ -1089,6 +1165,63 @@ impl SpellWheelOverlay {
     }
 }
 
+fn pad_slot_indices(
+    side: PadSide,
+    category: PadCategory,
+    cfg: &ModConfig,
+    snap: &HudSnapshot,
+    reserve_slot2: bool,
+) -> Vec<usize> {
+    match category {
+        PadCategory::Spells => pad_spell_indices(
+            side,
+            cfg.left_pad_assignment,
+            cfg.right_pad_assignment,
+            snap.attuned_spells.len(),
+            cfg.primary_pad_max_spells,
+            cfg.lock_slot1_default_spell,
+            reserve_slot2,
+        ),
+        PadCategory::Consumables => pad_consumable_indices(
+            side,
+            cfg.left_pad_assignment,
+            cfg.right_pad_assignment,
+            snap.equipped_consumables.len(),
+            cfg.primary_pad_max_consumables,
+            cfg.lock_slot1_default_consumable,
+        ),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum WheelSlot<'a> {
+    Spell(&'a AttunedSpellInfo),
+    Consumable(&'a EquippedConsumableInfo),
+}
+
+impl<'a> WheelSlot<'a> {
+    fn icon_id(self) -> Option<u16> {
+        match self {
+            Self::Spell(s) => s.icon_id,
+            Self::Consumable(c) => c.icon_id,
+        }
+    }
+
+    fn can_use(self) -> bool {
+        match self {
+            Self::Spell(s) => s.has_enough_fp,
+            Self::Consumable(c) => c.can_use,
+        }
+    }
+
+    fn name(self) -> &'a str {
+        match self {
+            Self::Spell(s) => &s.name,
+            Self::Consumable(c) => &c.name,
+        }
+    }
+}
+
 fn slot2_reserved_for_heavy(cfg: &ModConfig, snap: &HudSnapshot) -> bool {
     cfg.catalyst_heavy_casts_slot2
         && snap.attuned_spells.get(1).is_some_and(|s| {
@@ -1129,7 +1262,8 @@ fn draw_pad_overlay(
     icons: &IconTextureManager,
     banner_font: Option<FontId>,
     side: PadSide,
-    spell_indices: &[usize],
+    category: PadCategory,
+    slot_indices: &[usize],
     cfg: &ModConfig,
     snap: &HudSnapshot,
     center: [f32; 2],
@@ -1146,7 +1280,11 @@ fn draw_pad_overlay(
         PadSide::Left => snap.left_hovered_zone,
         PadSide::Right => snap.right_hovered_zone,
     };
-    let zones = dynamic_zones(spell_indices.len(), cfg.rotate_spell_zones_half_step);
+    let rotate_half_step = match category {
+        PadCategory::Spells => cfg.rotate_spell_zones_half_step,
+        PadCategory::Consumables => cfg.rotate_consumable_zones_half_step,
+    };
+    let zones = dynamic_zones(slot_indices.len(), rotate_half_step);
 
     draw_trackpad_overlay(
         draw,
@@ -1154,7 +1292,8 @@ fn draw_pad_overlay(
         icons,
         banner_font,
         side,
-        spell_indices,
+        category,
+        slot_indices,
         &zones,
         cfg,
         snap,
@@ -1175,7 +1314,8 @@ fn draw_trackpad_overlay(
     icons: &IconTextureManager,
     banner_font: Option<FontId>,
     side: PadSide,
-    spell_indices: &[usize],
+    category: PadCategory,
+    slot_indices: &[usize],
     zones: &[PadZoneSpec],
     cfg: &ModConfig,
     snap: &HudSnapshot,
@@ -1321,10 +1461,10 @@ fn draw_trackpad_overlay(
     // Precompute zone metadata and clipped boundary samples so painter's order stays clean.
     struct PreparedZone<'a> {
         spec: PadZoneSpec,
-        spell_idx: Option<usize>,
-        spell: Option<&'a AttunedSpellInfo>,
+        slot_idx: Option<usize>,
+        slot: Option<WheelSlot<'a>>,
         is_hovered: bool,
-        is_casting: bool,
+        is_acting: bool,
         is_selected_in_game: bool,
         samples: Vec<(f32, [f32; 2])>,
         anchor: [f32; 2],
@@ -1335,14 +1475,31 @@ fn draw_trackpad_overlay(
         .copied()
         .enumerate()
         .map(|(i, spec)| {
-            let spell_idx = spell_indices.get(spec.zone_index).copied();
-            let spell = spell_idx.and_then(|idx| snap.attuned_spells.get(idx));
+            let slot_idx = slot_indices.get(spec.zone_index).copied();
+            let slot = match category {
+                PadCategory::Spells => slot_idx
+                    .and_then(|idx| snap.attuned_spells.get(idx))
+                    .map(WheelSlot::Spell),
+                PadCategory::Consumables => slot_idx
+                    .and_then(|idx| snap.equipped_consumables.get(idx))
+                    .map(WheelSlot::Consumable),
+            };
             let is_hovered = hovered_zone == Some(spec.zone_index);
-            let is_casting = snap
-                .active_cast
-                .is_some_and(|(p, si)| p == side && spell_idx == Some(si));
-            let is_selected_in_game =
-                spell.is_some_and(|s| s.raw_slot_index as i32 == snap.active_raw_slot);
+            let is_acting = match category {
+                PadCategory::Spells => snap
+                    .active_cast
+                    .is_some_and(|(p, si)| p == side && slot_idx == Some(si)),
+                PadCategory::Consumables => snap
+                    .active_item
+                    .is_some_and(|(p, ci)| p == side && slot_idx == Some(ci)),
+            };
+            let is_selected_in_game = match slot {
+                Some(WheelSlot::Spell(s)) => s.raw_slot_index as i32 == snap.active_raw_slot,
+                Some(WheelSlot::Consumable(c)) => {
+                    c.raw_slot_index as i32 == snap.active_quick_raw_slot
+                }
+                None => false,
+            };
 
             let samples = match spec.geometry {
                 ZoneGeometry::FullPad => Vec::new(),
@@ -1360,10 +1517,10 @@ fn draw_trackpad_overlay(
 
             PreparedZone {
                 spec,
-                spell_idx,
-                spell,
+                slot_idx,
+                slot,
                 is_hovered,
-                is_casting,
+                is_acting,
                 is_selected_in_game,
                 samples,
                 anchor,
@@ -1371,30 +1528,30 @@ fn draw_trackpad_overlay(
         })
         .collect();
 
-    // Layer 2: Seamless wedge fills + restrained school/hover/active rims.
+    // Layer 2: Seamless wedge fills + restrained school/category/hover/active rims.
     for z in &prepared {
-        let fill_col = slice_fill_color(z.spell, z.is_hovered, z.is_casting, pulse, alpha);
+        let fill_col = slice_fill_color(z.slot, z.is_hovered, z.is_acting, pulse, alpha);
         match z.spec.geometry {
             ZoneGeometry::FullPad => {
                 draw.add_rect(pad_min, pad_max, fill_col)
                     .filled(true)
                     .rounding(corner_px)
                     .build();
-                if let Some(school_col) = school_rim_color(z.spell, alpha * 0.45) {
+                if let Some(rim_col) = slot_rim_color(z.slot, alpha * 0.45) {
                     let inset = 2.0 * scale;
                     draw.add_rect(
                         [pad_min[0] + inset, pad_min[1] + inset],
                         [pad_max[0] - inset, pad_max[1] - inset],
-                        school_col,
+                        rim_col,
                     )
                     .thickness(1.6 * scale)
                     .rounding((corner_px - inset).max(0.0))
                     .build();
                 }
-                if z.is_hovered || z.is_selected_in_game || z.is_casting {
+                if z.is_hovered || z.is_selected_in_game || z.is_acting {
                     let (rim_col, thick) = active_rim_style(
                         z.is_hovered,
-                        z.is_casting,
+                        z.is_acting,
                         z.is_selected_in_game,
                         pulse,
                         scale,
@@ -1414,23 +1571,23 @@ fn draw_trackpad_overlay(
             ZoneGeometry::Wedge { span_deg, .. } => {
                 draw_clipped_wedge(draw, center, half, inner_r, span_deg, &z.samples, fill_col);
 
-                // Subtle school rim glow around the outer perimeter of each zone.
-                if let Some(school_col) = school_rim_color(z.spell, alpha * 0.42) {
+                // Subtle category/school rim glow around the outer perimeter of each zone.
+                if let Some(rim_col) = slot_rim_color(z.slot, alpha * 0.42) {
                     draw_clipped_rim(
                         draw,
                         center,
                         half,
                         &z.samples,
                         2.5 * scale,
-                        school_col,
+                        rim_col,
                         1.8 * scale,
                     );
                 }
 
-                if z.is_hovered || z.is_selected_in_game || z.is_casting {
+                if z.is_hovered || z.is_selected_in_game || z.is_acting {
                     let (rim_col, thick) = active_rim_style(
                         z.is_hovered,
-                        z.is_casting,
+                        z.is_acting,
                         z.is_selected_in_game,
                         pulse,
                         scale,
@@ -1494,8 +1651,12 @@ fn draw_trackpad_overlay(
         draw_diamond(draw, pt, diamond_r, diamond_col);
     }
 
-    let pad_casting = snap.active_cast.is_some_and(|(p, _)| p == side);
-    let pad_charge_locked = pad_casting && snap.active_cast_charge_locked;
+    let pad_acting = match category {
+        PadCategory::Spells => snap.active_cast.is_some_and(|(p, _)| p == side),
+        PadCategory::Consumables => snap.active_item.is_some_and(|(p, _)| p == side),
+    };
+    let pad_charge_locked =
+        category == PadCategory::Spells && pad_acting && snap.active_cast_charge_locked;
 
     // Layer 5: Center deadzone medallion (fill and R/L emblem fade with `center_opacity` so
     // Elden Ring's stock spell slot shows through cleanly at `0.0`, while keeping the gold
@@ -1565,16 +1726,16 @@ fn draw_trackpad_overlay(
         }
     }
 
-    // Layer 6: Native spell icons, active-slot diamond pip, and crisp compact labels.
+    // Layer 6: Native slot icons, active-slot diamond pip, and crisp compact captions.
     let mut content_min_y = pad_min[1];
     let mut content_max_y = pad_max[1];
     let half_base_icon = icon_layout.base_side * 0.5;
     for z in &prepared {
-        if z.spell.is_some() {
+        if z.slot.is_some() {
             content_min_y = content_min_y.min(z.anchor[1] - half_base_icon);
             content_max_y = content_max_y.max(z.anchor[1] + half_base_icon);
         }
-        draw_spell_content(
+        draw_slot_content(
             draw,
             ui,
             icons,
@@ -1582,138 +1743,185 @@ fn draw_trackpad_overlay(
             icon_layout.base_side,
             icon_layout.max_boosted_side,
             scale,
-            z.spell,
-            z.spell_idx,
+            z.slot,
+            z.slot_idx,
             z.spec.short_dir,
             cfg,
             z.is_hovered,
-            z.is_casting,
+            z.is_acting,
             z.is_selected_in_game,
             pulse,
             alpha,
         );
     }
 
-    // Layer 7: Top pad ribbon (when sharing bottom-left HUD area).
-    if show_top_pad_badge {
-        let badge = match side {
-            PadSide::Right => "R PAD",
-            PadSide::Left => "L PAD",
-        };
-        let [tw, th] = ui.calc_text_size(badge);
-        let ribbon_w = (tw + 44.0 * scale).max(110.0 * scale);
-        let ribbon_h = th + 8.0 * scale;
-        let ribbon_y = (content_min_y - ribbon_h * 0.5 - 8.0 * scale).max(ribbon_h * 0.5 + 4.0 * scale);
-        let ribbon_center = [center[0], ribbon_y];
-        draw_elden_ring_ribbon(draw, ribbon_center, ribbon_w, ribbon_h, scale, alpha);
-        draw_centered_text(
-            draw,
-            ui,
-            ribbon_center,
-            badge,
-            rgb_a(COL_IVORY, 0.94 * alpha),
-            alpha,
-        );
-    }
+    // Layer 7 & 8: Role-aware top ribbon + Elden Ring vignette banner with smart bottom-edge flip.
+    let side_prefix = match side {
+        PadSide::Right => "R",
+        PadSide::Left => "L",
+    };
+    let role_badge = format!("{side_prefix} {}", cfg.pad_assignment(side).short_tag());
 
-    // Layer 8: Elden Ring spell name + FP vignette banner below the trackpad.
-    let hovered_spell_info = match side {
-        PadSide::Left => snap.left_hovered_spell,
-        PadSide::Right => snap.right_hovered_spell,
-    }
-    .and_then(|i| snap.attuned_spells.get(i));
+    let hovered_spell_info = if category == PadCategory::Spells {
+        match side {
+            PadSide::Left => snap.left_hovered_spell,
+            PadSide::Right => snap.right_hovered_spell,
+        }
+        .and_then(|i| snap.attuned_spells.get(i))
+    } else {
+        None
+    };
+    let hovered_item_info = if category == PadCategory::Consumables {
+        match side {
+            PadSide::Left => snap.left_hovered_consumable,
+            PadSide::Right => snap.right_hovered_consumable,
+        }
+        .and_then(|i| snap.equipped_consumables.get(i))
+    } else {
+        None
+    };
 
-    let banner_spell = hovered_spell_info
-        .or_else(|| {
-            prepared
-                .iter()
-                .find(|z| z.is_selected_in_game)
-                .and_then(|z| z.spell)
-        })
-        .or_else(|| {
-            snap.attuned_spells
-                .first()
-                .filter(|s| {
-                    cfg.lock_slot1_default_spell && s.raw_slot_index as i32 == snap.active_raw_slot
+    let (title_line, sub_line, title_unusable, title_is_hovered) = match category {
+        PadCategory::Spells => {
+            let banner_spell = hovered_spell_info
+                .or_else(|| {
+                    prepared
+                        .iter()
+                        .find(|z| z.is_selected_in_game)
+                        .and_then(|z| match z.slot {
+                            Some(WheelSlot::Spell(s)) => Some(s),
+                            _ => None,
+                        })
                 })
                 .or_else(|| {
-                    snap.attuned_spells.get(1).filter(|s| {
-                        cfg.catalyst_heavy_casts_slot2
-                            && s.raw_slot_index as i32 == snap.active_raw_slot
-                    })
-                })
-        });
-
-    let hand_hint: String = if banner_spell.is_some_and(|s| {
-        cfg.catalyst_heavy_casts_slot2
-            && s.compact_index == 1
-            && resolve_heavy_slot2_cast_button(
-                snap.diag.stance,
-                snap.diag.right_catalyst,
-                snap.diag.left_catalyst,
-                s.school,
-            )
-            .is_some()
-    }) {
-        "R2".to_string()
-    } else if !cfg.trigger_mode.casts_from_touchpad() {
-        "HOVER SELECT".to_string()
-    } else {
-        match cfg.cast_hand {
-            CastHand::Auto => match banner_spell {
-                Some(spell) => match resolve_cast_button(
-                    cfg.cast_hand,
-                    side,
-                    spell.school,
-                    snap.diag.stance,
-                    snap.diag.right_catalyst,
-                    snap.diag.left_catalyst,
-                ) {
-                    Some(btn) => format!("AUTO {}", btn.label()),
-                    None => "NO CATALYST".to_string(),
-                },
-                None => "AUTO".to_string(),
-            },
-            _ => {
-                let school = banner_spell.map(|s| s.school).unwrap_or(SpellSchool::Other);
-                resolve_cast_button(
-                    cfg.cast_hand,
-                    side,
-                    school,
-                    snap.diag.stance,
-                    snap.diag.right_catalyst,
-                    snap.diag.left_catalyst,
+                    snap.attuned_spells
+                        .first()
+                        .filter(|s| {
+                            cfg.lock_slot1_default_spell
+                                && s.raw_slot_index as i32 == snap.active_raw_slot
+                        })
+                        .or_else(|| {
+                            snap.attuned_spells.get(1).filter(|s| {
+                                cfg.catalyst_heavy_casts_slot2
+                                    && s.raw_slot_index as i32 == snap.active_raw_slot
+                            })
+                        })
+                });
+            let hand_hint: String = if banner_spell.is_some_and(|s| {
+                cfg.catalyst_heavy_casts_slot2
+                    && s.compact_index == 1
+                    && resolve_heavy_slot2_cast_button(
+                        snap.diag.stance,
+                        snap.diag.right_catalyst,
+                        snap.diag.left_catalyst,
+                        s.school,
+                    )
+                    .is_some()
+            }) {
+                "R2".to_string()
+            } else if !cfg.trigger_mode.casts_from_touchpad() {
+                "HOVER SELECT".to_string()
+            } else {
+                match cfg.cast_hand {
+                    CastHand::Auto => match banner_spell {
+                        Some(spell) => match resolve_cast_button(
+                            cfg.cast_hand,
+                            side,
+                            spell.school,
+                            snap.diag.stance,
+                            snap.diag.right_catalyst,
+                            snap.diag.left_catalyst,
+                        ) {
+                            Some(btn) => format!("AUTO {}", btn.label()),
+                            None => "NO CATALYST".to_string(),
+                        },
+                        None => "AUTO".to_string(),
+                    },
+                    _ => {
+                        let school = banner_spell.map(|s| s.school).unwrap_or(SpellSchool::Other);
+                        resolve_cast_button(
+                            cfg.cast_hand,
+                            side,
+                            school,
+                            snap.diag.stance,
+                            snap.diag.right_catalyst,
+                            snap.diag.left_catalyst,
+                        )
+                        .map(|b| b.label().to_string())
+                        .unwrap_or_else(|| "--".to_string())
+                    }
+                }
+            };
+            let sub = if pad_charge_locked {
+                format!(
+                    "{role_badge}  |  {hand_hint}  |  CHARGING  |  FP {}/{}",
+                    snap.current_fp, snap.max_fp
                 )
-                .map(|b| b.label().to_string())
-                .unwrap_or_else(|| "--".to_string())
-            }
+            } else {
+                format!(
+                    "{role_badge}  |  {hand_hint}  |  FP {}/{}",
+                    snap.current_fp, snap.max_fp
+                )
+            };
+            let title = banner_spell.map(|sp| {
+                if sp.fp_cost > 0 {
+                    format!("{}   ({} FP)", sp.name, sp.fp_cost)
+                } else {
+                    sp.name.clone()
+                }
+            });
+            let unusable = banner_spell.is_some_and(|sp| !sp.has_enough_fp);
+            (title, sub, unusable, hovered_spell_info.is_some())
+        }
+        PadCategory::Consumables => {
+            let banner_item = hovered_item_info
+                .or_else(|| {
+                    prepared
+                        .iter()
+                        .find(|z| z.is_selected_in_game)
+                        .and_then(|z| match z.slot {
+                            Some(WheelSlot::Consumable(c)) => Some(c),
+                            _ => None,
+                        })
+                })
+                .or_else(|| {
+                    snap.equipped_consumables.first().filter(|c| {
+                        cfg.lock_slot1_default_consumable
+                            && c.raw_slot_index as i32 == snap.active_quick_raw_slot
+                    })
+                });
+            let action_hint = if banner_item.is_some_and(|it| it.is_consumable && it.quantity == 0)
+            {
+                "EMPTY"
+            } else if banner_item.is_some_and(|it| !it.has_enough_fp) {
+                "LOW FP"
+            } else if !cfg.trigger_mode.casts_from_touchpad() {
+                "HOVER SELECT"
+            } else {
+                "USE ITEM (X)"
+            };
+            let sub = format!("{role_badge}  |  {action_hint}");
+            let title = banner_item.map(|it| {
+                if it.is_consumable {
+                    if it.quantity == 0 {
+                        format!("{}   (EMPTY)", it.name)
+                    } else if it.fp_cost > 0 {
+                        format!("{}   (x{}, {} FP)", it.name, it.quantity, it.fp_cost)
+                    } else {
+                        format!("{}   (x{})", it.name, it.quantity)
+                    }
+                } else if it.fp_cost > 0 {
+                    format!("{}   ({} FP)", it.name, it.fp_cost)
+                } else {
+                    it.name.clone()
+                }
+            });
+            let unusable = banner_item.is_some_and(|it| !it.can_use);
+            (title, sub, unusable, hovered_item_info.is_some())
         }
     };
 
-    let pad_tag = match side {
-        PadSide::Right => "R PAD",
-        PadSide::Left => "L PAD",
-    };
-    let sub_line = if pad_charge_locked {
-        format!(
-            "{pad_tag}  |  {hand_hint}  |  CHARGING  |  FP {}/{}",
-            snap.current_fp, snap.max_fp
-        )
-    } else {
-        format!(
-            "{pad_tag}  |  {hand_hint}  |  FP {}/{}",
-            snap.current_fp, snap.max_fp
-        )
-    };
     let [sub_w, sub_h] = ui.calc_text_size(&sub_line);
-
-    let title_line = banner_spell.map(|sp| {
-        if sp.fp_cost > 0 {
-            format!("{}   ({} FP)", sp.name, sp.fp_cost)
-        } else {
-            sp.name.clone()
-        }
-    });
     let [title_w, title_h] = if let Some(ref title) = title_line {
         let _font_tok = banner_font.map(|f| ui.push_font(f));
         ui.calc_text_size(title)
@@ -1728,25 +1936,45 @@ fn draw_trackpad_overlay(
     } else {
         sub_h + 12.0 * scale
     };
-    let margin_x = banner_w * 0.5 + 12.0 * scale;
-    let banner_x = if disp_w > margin_x * 2.0 {
-        center[0].clamp(margin_x, disp_w - margin_x)
-    } else {
-        center[0]
-    };
-    let raw_banner_y = content_max_y + 10.0 * scale + banner_h * 0.5;
-    let banner_y = if disp_h > banner_h + 12.0 * scale {
-        raw_banner_y.min(disp_h - banner_h * 0.5 - 6.0 * scale)
-    } else {
-        raw_banner_y
-    };
-    let banner_center = [banner_x, banner_y];
+    let banner_pos = compute_banner_placement(
+        center[0],
+        content_min_y,
+        content_max_y,
+        banner_w,
+        banner_h,
+        disp_w,
+        disp_h,
+        scale,
+    );
+
+    // Draw the compact role-aware top ribbon above the wheel when the vignette banner stays below;
+    // when the vignette banner auto-flips above the wheel near the bottom screen edge, it already
+    // carries the role tag in its subtitle so the top stays clean and unobstructed.
+    if show_top_pad_badge && !banner_pos.placed_above {
+        let [tw, th] = ui.calc_text_size(&role_badge);
+        let ribbon_w = (tw + 44.0 * scale).max(110.0 * scale);
+        let ribbon_h = th + 8.0 * scale;
+        let ribbon_y =
+            (content_min_y - ribbon_h * 0.5 - 8.0 * scale).max(ribbon_h * 0.5 + 4.0 * scale);
+        let ribbon_center = [center[0], ribbon_y];
+        draw_elden_ring_ribbon(draw, ribbon_center, ribbon_w, ribbon_h, scale, alpha);
+        draw_centered_text(
+            draw,
+            ui,
+            ribbon_center,
+            &role_badge,
+            rgb_a(COL_IVORY, 0.94 * alpha),
+            alpha,
+        );
+    }
+
+    let banner_center = [banner_pos.center_x, banner_pos.center_y];
     draw_elden_ring_ribbon(draw, banner_center, banner_w, banner_h, scale, alpha);
 
     if let Some(ref title) = title_line {
-        let title_col = if banner_spell.is_some_and(|sp| !sp.has_enough_fp) {
+        let title_col = if title_unusable {
             rgb_a(COL_LOW_FP, 0.96 * alpha)
-        } else if hovered_spell_info.is_some() {
+        } else if title_is_hovered {
             rgb_a(COL_IVORY, 0.98 * alpha)
         } else {
             rgb_a(COL_IVORY, 0.78 * alpha)
@@ -1776,7 +2004,7 @@ fn draw_trackpad_overlay(
         );
     }
 
-    // Layer 9: Tactile thumb cursor dot + golden active-cast pulse & Stage 2 force-gauge ring.
+    // Layer 9: Tactile thumb cursor dot + golden active pulse & Stage 2 force-gauge ring (Spells only).
     if sample.touched {
         let (effective_clicked, charge_pressed) = match side {
             PadSide::Left => (snap.left_effective_clicked, snap.left_charge_pressed),
@@ -1784,10 +2012,14 @@ fn draw_trackpad_overlay(
         };
         let [tx, ty] = clamp_to_rounded_square(sample.x, sample.y, corner_ratio);
         let dot = [center[0] + tx * half, center[1] + ty * half];
-        let active_press = effective_clicked || pad_casting;
-        let stage2_flare = pad_charge_locked || charge_pressed;
+        let active_press = effective_clicked || pad_acting;
+        let stage2_flare =
+            category == PadCategory::Spells && (pad_charge_locked || charge_pressed);
 
-        if cfg.trigger_mode.casts_from_touchpad() && cfg.hard_press_charge_enabled {
+        if category == PadCategory::Spells
+            && cfg.trigger_mode.casts_from_touchpad()
+            && cfg.hard_press_charge_enabled
+        {
             let show_gauge = stage2_flare
                 || hovered_spell_info.is_some_and(|sp| sp.chargeable && sp.has_enough_fp);
             if show_gauge {
@@ -1861,7 +2093,7 @@ fn draw_trackpad_overlay(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_spell_content(
+fn draw_slot_content(
     draw: &DrawListMut<'_>,
     ui: &Ui,
     icons: &IconTextureManager,
@@ -1869,20 +2101,21 @@ fn draw_spell_content(
     base_side: f32,
     max_boosted_side: f32,
     scale: f32,
-    spell: Option<&AttunedSpellInfo>,
-    spell_idx: Option<usize>,
+    slot: Option<WheelSlot<'_>>,
+    slot_idx: Option<usize>,
     short_dir: &str,
     cfg: &ModConfig,
     is_hovered: bool,
-    is_casting: bool,
+    is_acting: bool,
     is_selected_in_game: bool,
     pulse: f32,
     alpha: f32,
 ) {
-    if let Some(spell) = spell
-        && let Some(tex_id) = icons.texture_for(spell.icon_id)
+    if let Some(slot) = slot
+        && let Some(tex_id) = icons.texture_for(slot.icon_id())
     {
-        let hover_boost = if is_casting {
+        let usable = slot.can_use();
+        let hover_boost = if is_acting {
             1.06 + 0.03 * pulse
         } else if is_hovered {
             1.04
@@ -1896,10 +2129,10 @@ fn draw_spell_content(
         let img_min = [icon_center[0] - half_icon, icon_center[1] - half_icon];
         let img_max = [icon_center[0] + half_icon, icon_center[1] + half_icon];
 
-        // Soft recessed halo behind icon (warm gold glow when hovered/casting).
-        let halo_col = if is_casting && spell.has_enough_fp {
+        // Soft recessed halo behind icon (warm gold glow when hovered/acting).
+        let halo_col = if is_acting && usable {
             rgb_a(COL_GOLD_BRIGHT, (0.24 + 0.14 * pulse) * alpha)
-        } else if is_hovered && spell.has_enough_fp {
+        } else if is_hovered && usable {
             rgb_a(COL_GOLD_BRIGHT, 0.16 * alpha)
         } else {
             rgb_a(COL_OBSIDIAN, 0.34 * alpha)
@@ -1909,10 +2142,10 @@ fn draw_spell_content(
             .num_segments(24)
             .build();
 
-        let tint = if !spell.has_enough_fp {
-            // Clearly dimmed/desaturated look when player lacks FP to cast.
+        let tint = if !usable {
+            // Clearly dimmed/desaturated look when empty or lacking FP.
             rgba(0.36, 0.34, 0.35, 0.46 * alpha)
-        } else if is_casting {
+        } else if is_acting {
             rgba(1.0, 0.96, 0.84, alpha)
         } else if is_hovered {
             rgba(1.0, 0.99, 0.95, alpha)
@@ -1922,7 +2155,7 @@ fn draw_spell_content(
 
         draw.add_image(tex_id, img_min, img_max).col(tint).build();
 
-        // Subtle golden diamond pip indicating Elden Ring's currently active top D-pad spell.
+        // Subtle golden diamond pip indicating Elden Ring's currently active D-pad slot.
         if is_selected_in_game {
             let pip_pos = [img_max[0] - 4.0 * scale, img_min[1] + 4.0 * scale];
             draw_diamond(draw, pip_pos, 5.2 * scale, rgb_a(COL_OBSIDIAN, 0.90 * alpha));
@@ -1930,14 +2163,14 @@ fn draw_spell_content(
         }
 
         if has_caption {
-            // Align the compact slot/FP pill flush with the icon's bottom edge so North icons
-            // never hang into the transparent center deadzone or collide with the bottom banner.
-            draw_spell_sub_caption(
+            // Align the compact slot/cost/quantity pill flush with the icon's bottom edge so
+            // North icons never hang into the transparent center deadzone or collide with banners.
+            draw_slot_sub_caption(
                 draw,
                 ui,
                 [icon_center[0], img_max[1]],
                 true,
-                spell,
+                slot,
                 cfg,
                 scale,
                 alpha,
@@ -1946,12 +2179,12 @@ fn draw_spell_content(
         return;
     }
 
-    draw_spell_label(
+    draw_slot_label(
         draw,
         ui,
         anchor,
-        spell,
-        spell_idx,
+        slot,
+        slot_idx,
         short_dir,
         cfg,
         scale,
@@ -1961,20 +2194,20 @@ fn draw_spell_content(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_spell_label(
+fn draw_slot_label(
     draw: &DrawListMut<'_>,
     ui: &Ui,
     anchor: [f32; 2],
-    spell: Option<&AttunedSpellInfo>,
-    spell_idx: Option<usize>,
+    slot: Option<WheelSlot<'_>>,
+    slot_idx: Option<usize>,
     short_dir: &str,
     cfg: &ModConfig,
     scale: f32,
     is_hovered: bool,
     alpha: f32,
 ) {
-    let Some(spell) = spell else {
-        let empty = match (short_dir.is_empty(), spell_idx) {
+    let Some(slot) = slot else {
+        let empty = match (short_dir.is_empty(), slot_idx) {
             (false, Some(i)) => format!("{} ({})", short_dir, i + 1),
             (true, Some(i)) => format!("#{}", i + 1),
             (_, None) => short_dir.to_string(),
@@ -1990,8 +2223,8 @@ fn draw_spell_label(
         return;
     };
 
-    let short_name = abbreviate_name(&spell.name, 14);
-    let name_col = if !spell.has_enough_fp {
+    let short_name = abbreviate_name(slot.name(), 14);
+    let name_col = if !slot.can_use() {
         rgb_a(COL_LOW_FP, 0.92 * alpha)
     } else if is_hovered {
         rgb_a(COL_IVORY, 1.0 * alpha)
@@ -2009,12 +2242,12 @@ fn draw_spell_label(
     );
 
     if cfg.overlay.show_fp_cost || cfg.overlay.show_slot_badges {
-        draw_spell_sub_caption(
+        draw_slot_sub_caption(
             draw,
             ui,
             [anchor[0], anchor[1] + 10.0 * scale],
             false,
-            spell,
+            slot,
             cfg,
             scale,
             alpha,
@@ -2023,25 +2256,51 @@ fn draw_spell_label(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_spell_sub_caption(
+fn draw_slot_sub_caption(
     draw: &DrawListMut<'_>,
     ui: &Ui,
     pos: [f32; 2],
     align_bottom: bool,
-    spell: &AttunedSpellInfo,
+    slot: WheelSlot<'_>,
     cfg: &ModConfig,
     scale: f32,
     alpha: f32,
 ) {
     let mut sub = String::new();
-    if cfg.overlay.show_slot_badges {
-        sub.push_str(&format!("#{}", spell.compact_index + 1));
-    }
-    if cfg.overlay.show_fp_cost && spell.fp_cost > 0 {
-        if !sub.is_empty() {
-            sub.push_str("  ");
+    match slot {
+        WheelSlot::Spell(spell) => {
+            if cfg.overlay.show_slot_badges {
+                sub.push_str(&format!("#{}", spell.compact_index + 1));
+            }
+            if cfg.overlay.show_fp_cost && spell.fp_cost > 0 {
+                if !sub.is_empty() {
+                    sub.push_str("  ");
+                }
+                sub.push_str(&format!("{} FP", spell.fp_cost));
+            }
         }
-        sub.push_str(&format!("{} FP", spell.fp_cost));
+        WheelSlot::Consumable(item) => {
+            if cfg.overlay.show_slot_badges {
+                sub.push_str(&format!("#{}", item.compact_index + 1));
+            }
+            if cfg.overlay.show_fp_cost {
+                if item.is_consumable {
+                    if !sub.is_empty() {
+                        sub.push_str("  ");
+                    }
+                    if item.quantity == 0 {
+                        sub.push('0');
+                    } else {
+                        sub.push_str(&format!("x{}", item.quantity));
+                    }
+                } else if item.fp_cost > 0 {
+                    if !sub.is_empty() {
+                        sub.push_str("  ");
+                    }
+                    sub.push_str(&format!("{} FP", item.fp_cost));
+                }
+            }
+        }
     }
     if sub.is_empty() {
         return;
@@ -2064,26 +2323,39 @@ fn draw_spell_sub_caption(
     .rounding(2.5 * scale)
     .build();
 
-    let sub_col = if !spell.has_enough_fp {
-        rgb_a(COL_LOW_FP, 0.94 * alpha)
-    } else {
-        match spell.school {
-            SpellSchool::Sorcery => rgba(0.68, 0.84, 0.96, 0.90 * alpha),
-            SpellSchool::Incantation => rgb_a(COL_GOLD_BRIGHT, 0.90 * alpha),
-            SpellSchool::Other => rgb_a(COL_IVORY, 0.82 * alpha),
+    let sub_col = match slot {
+        WheelSlot::Spell(spell) => {
+            if !spell.has_enough_fp {
+                rgb_a(COL_LOW_FP, 0.94 * alpha)
+            } else {
+                match spell.school {
+                    SpellSchool::Sorcery => rgba(0.68, 0.84, 0.96, 0.90 * alpha),
+                    SpellSchool::Incantation => rgb_a(COL_GOLD_BRIGHT, 0.90 * alpha),
+                    SpellSchool::Other => rgb_a(COL_IVORY, 0.82 * alpha),
+                }
+            }
+        }
+        WheelSlot::Consumable(item) => {
+            if !item.can_use {
+                rgb_a(COL_LOW_FP, 0.94 * alpha)
+            } else if !item.is_consumable && item.fp_cost > 0 {
+                rgba(0.68, 0.84, 0.96, 0.90 * alpha)
+            } else {
+                rgb_a(COL_CONSUMABLE_BRONZE, 0.92 * alpha)
+            }
         }
     };
     draw_centered_text(draw, ui, center, &sub, sub_col, alpha);
 }
 
 fn slice_fill_color(
-    spell: Option<&AttunedSpellInfo>,
+    slot: Option<WheelSlot<'_>>,
     is_hovered: bool,
-    is_casting: bool,
+    is_acting: bool,
     pulse: f32,
     alpha: f32,
 ) -> ImColor32 {
-    if is_casting {
+    if is_acting {
         return rgba(
             0.46 + 0.14 * pulse,
             0.37 + 0.11 * pulse,
@@ -2091,7 +2363,7 @@ fn slice_fill_color(
             (0.76 + 0.14 * pulse) * alpha,
         );
     }
-    let Some(spell) = spell else {
+    let Some(slot) = slot else {
         return if is_hovered {
             rgba(0.14, 0.13, 0.11, 0.52 * alpha)
         } else {
@@ -2099,7 +2371,7 @@ fn slice_fill_color(
         };
     };
 
-    if !spell.has_enough_fp {
+    if !slot.can_use() {
         return if is_hovered {
             rgba(0.24, 0.09, 0.09, 0.72 * alpha)
         } else {
@@ -2108,25 +2380,34 @@ fn slice_fill_color(
     }
 
     if is_hovered {
-        return rgba(0.30, 0.24, 0.12, 0.74 * alpha);
+        return match slot {
+            WheelSlot::Spell(_) => rgba(0.30, 0.24, 0.12, 0.74 * alpha),
+            WheelSlot::Consumable(_) => rgba(0.24, 0.25, 0.16, 0.74 * alpha),
+        };
     }
 
-    match spell.school {
-        SpellSchool::Sorcery => rgba(0.075, 0.098, 0.128, 0.54 * alpha),
-        SpellSchool::Incantation => rgba(0.115, 0.098, 0.068, 0.54 * alpha),
-        SpellSchool::Other => rgba(0.088, 0.082, 0.074, 0.50 * alpha),
+    match slot {
+        WheelSlot::Spell(spell) => match spell.school {
+            SpellSchool::Sorcery => rgba(0.075, 0.098, 0.128, 0.54 * alpha),
+            SpellSchool::Incantation => rgba(0.115, 0.098, 0.068, 0.54 * alpha),
+            SpellSchool::Other => rgba(0.088, 0.082, 0.074, 0.50 * alpha),
+        },
+        WheelSlot::Consumable(_) => rgba(0.082, 0.104, 0.084, 0.54 * alpha),
     }
 }
 
-fn school_rim_color(spell: Option<&AttunedSpellInfo>, alpha: f32) -> Option<ImColor32> {
-    let spell = spell?;
-    if !spell.has_enough_fp {
+fn slot_rim_color(slot: Option<WheelSlot<'_>>, alpha: f32) -> Option<ImColor32> {
+    let slot = slot?;
+    if !slot.can_use() {
         return Some(rgb_a(COL_LOW_FP, 0.65 * alpha));
     }
-    match spell.school {
-        SpellSchool::Sorcery => Some(rgb_a(COL_SORCERY_RIM, alpha)),
-        SpellSchool::Incantation => Some(rgb_a(COL_INCANT_RIM, alpha)),
-        SpellSchool::Other => None,
+    match slot {
+        WheelSlot::Spell(spell) => match spell.school {
+            SpellSchool::Sorcery => Some(rgb_a(COL_SORCERY_RIM, alpha)),
+            SpellSchool::Incantation => Some(rgb_a(COL_INCANT_RIM, alpha)),
+            SpellSchool::Other => None,
+        },
+        WheelSlot::Consumable(_) => Some(rgb_a(COL_CONSUMABLE_RIM, alpha)),
     }
 }
 

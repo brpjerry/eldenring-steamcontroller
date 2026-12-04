@@ -740,24 +740,29 @@ pub fn compute_icon_layout(
     }
 }
 
-/// Input activity for one touchpad when deciding which pad occupies the shared tap-to-show overlay.
+/// Input activity for one touchpad when deciding which pad occupies the tap-to-show overlay.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PadOverlayActivity {
-    pub has_spells: bool,
+    pub has_items: bool,
     pub touched: bool,
-    pub casting: bool,
+    pub acting: bool,
     /// Pre-computed fade alpha (`0.0..=base_opacity`) from the pad's most recent touch.
     pub fade_alpha: f32,
+    /// Monotonic touch sequence number (higher = touched more recently) used to break
+    /// simultaneous-touch ties across distinct pad categories (e.g. Spells vs Consumables).
+    pub last_touch_seq: u64,
 }
 
 /// Selects at most one `(pad, alpha)` to render in tap-to-show mode when `always_show` is disabled.
 ///
 /// Precedence:
-/// 1. Disabled pads are never selected.
-/// 2. Primary pad beats an Overflow/Disabled partner (ties favor Right pad) when both have
-///    assigned items and are touched or actively executing an action.
-/// 3. During post-release fade-out, whichever active pad has the higher remaining `fade_alpha`
-///    (breaking ties in favor of the higher-precedence pad).
+/// 1. Disabled pads and pads with no assigned items are never selected.
+/// 2. An actively executing (`casting` / `using`) pad beats a merely touched or fading pad.
+/// 3. An actively touched pad beats a fading pad. When both eligible pads are touched:
+///    - Same category (`Spells` + `SpellOverflow`, etc.): Primary beats Overflow (ties favor Right).
+///    - Distinct categories (`Spells` + `Consumables`): higher `last_touch_seq` wins (ties favor Right).
+/// 4. During post-release fade-out, whichever eligible pad has the higher remaining `fade_alpha`
+///    wins (ties favor the higher-precedence pad).
 pub fn select_shared_overlay_pad(
     left_assignment: PadAssignment,
     right_assignment: PadAssignment,
@@ -765,8 +770,8 @@ pub fn select_shared_overlay_pad(
     right: PadOverlayActivity,
     base_opacity: f32,
 ) -> Option<(PadSide, f32)> {
-    let right_eligible = !right_assignment.is_disabled() && right.has_spells;
-    let left_eligible = !left_assignment.is_disabled() && left.has_spells;
+    let right_eligible = !right_assignment.is_disabled() && right.has_items;
+    let left_eligible = !left_assignment.is_disabled() && left.has_items;
 
     let left_first = left_assignment.is_primary() && !right_assignment.is_primary();
     let (primary, secondary, p, s, p_elig, s_elig) = if left_first {
@@ -789,13 +794,32 @@ pub fn select_shared_overlay_pad(
         )
     };
 
-    if p_elig && (p.touched || p.casting) {
+    // 1. Actively executing (casting / using item) wins over merely touched or fading pads.
+    if p_elig && p.acting {
         return Some((primary, base_opacity));
     }
-    if s_elig && (s.touched || s.casting) {
+    if s_elig && s.acting {
         return Some((secondary, base_opacity));
     }
 
+    // 2. Actively touched beats fading.
+    let p_touched = p_elig && p.touched;
+    let s_touched = s_elig && s.touched;
+    match (p_touched, s_touched) {
+        (true, true) => {
+            if left_assignment.category() != right_assignment.category()
+                && s.last_touch_seq > p.last_touch_seq
+            {
+                return Some((secondary, base_opacity));
+            }
+            return Some((primary, base_opacity));
+        }
+        (true, false) => return Some((primary, base_opacity)),
+        (false, true) => return Some((secondary, base_opacity)),
+        (false, false) => {}
+    }
+
+    // 3. Post-release fade-out: highest remaining fade alpha wins (ties go to primary).
     let p_fade = (p_elig && p.fade_alpha > 0.01).then_some(p.fade_alpha);
     let s_fade = (s_elig && s.fade_alpha > 0.01).then_some(s.fade_alpha);
     match (p_fade, s_fade) {
@@ -804,6 +828,69 @@ pub fn select_shared_overlay_pad(
         (Some(pa), None) => Some((primary, pa)),
         (None, Some(sa)) => Some((secondary, sa)),
         (None, None) => None,
+    }
+}
+
+/// Computed screen placement for an overlay's vignette banner (below the wheel by default,
+/// automatically flipped above `content_min_y` near the bottom viewport edge so South icons
+/// remain unobstructed).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BannerPlacement {
+    pub center_x: f32,
+    pub center_y: f32,
+    pub placed_above: bool,
+}
+
+/// Places a vignette banner horizontally clamped inside the viewport and vertically below
+/// `content_max_y` unless clamping against the bottom screen edge would overlap `content_max_y`,
+/// in which case it flips cleanly above `content_min_y`.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_banner_placement(
+    wheel_center_x: f32,
+    content_min_y: f32,
+    content_max_y: f32,
+    banner_w: f32,
+    banner_h: f32,
+    disp_w: f32,
+    disp_h: f32,
+    scale: f32,
+) -> BannerPlacement {
+    let margin_x = banner_w * 0.5 + 12.0 * scale;
+    let center_x = if disp_w > margin_x * 2.0 {
+        wheel_center_x.clamp(margin_x, disp_w - margin_x)
+    } else {
+        wheel_center_x
+    };
+
+    let gap = 10.0 * scale;
+    let edge_pad = 6.0 * scale;
+    let below_y = content_max_y + gap + banner_h * 0.5;
+    let max_y = disp_h - banner_h * 0.5 - edge_pad;
+    let min_y = banner_h * 0.5 + edge_pad;
+
+    if disp_h <= banner_h + edge_pad * 2.0 {
+        return BannerPlacement {
+            center_x,
+            center_y: below_y,
+            placed_above: false,
+        };
+    }
+
+    let clamped_below_y = below_y.min(max_y);
+    let below_top = clamped_below_y - banner_h * 0.5;
+    if below_top >= content_max_y + 2.0 * scale {
+        BannerPlacement {
+            center_x,
+            center_y: clamped_below_y,
+            placed_above: false,
+        }
+    } else {
+        let above_y = (content_min_y - gap - banner_h * 0.5).max(min_y);
+        BannerPlacement {
+            center_x,
+            center_y: above_y,
+            placed_above: true,
+        }
     }
 }
 
@@ -1688,10 +1775,11 @@ mod tests {
     #[test]
     fn shared_overlay_prefers_primary_on_simultaneous_hold_and_handles_fade_ties() {
         let active = |touched: bool, fade_alpha: f32| PadOverlayActivity {
-            has_spells: true,
+            has_items: true,
             touched,
-            casting: false,
+            acting: false,
             fade_alpha,
+            last_touch_seq: 0,
         };
         let empty = PadOverlayActivity::default();
 
@@ -1773,10 +1861,11 @@ mod tests {
                 PadAssignment::Consumables,
                 PadAssignment::SpellOverflow,
                 PadOverlayActivity {
-                    has_spells: false,
+                    has_items: false,
                     touched: true,
-                    casting: false,
-                    fade_alpha: 0.92
+                    acting: false,
+                    fade_alpha: 0.92,
+                    last_touch_seq: 1,
                 },
                 active(true, 0.92),
                 0.92
@@ -1784,16 +1873,17 @@ mod tests {
             Some((PadSide::Right, 0.92))
         );
 
-        // Pad without assigned spells is never selected even if touched.
+        // Pad without assigned items is never selected even if touched.
         assert_eq!(
             select_shared_overlay_pad(
                 r_pri_l_ovf.0,
                 r_pri_l_ovf.1,
                 PadOverlayActivity {
-                    has_spells: false,
+                    has_items: false,
                     touched: true,
-                    casting: false,
-                    fade_alpha: 0.92
+                    acting: false,
+                    fade_alpha: 0.92,
+                    last_touch_seq: 1,
                 },
                 active(false, 0.0),
                 0.92
@@ -1805,22 +1895,146 @@ mod tests {
             None
         );
 
-        // Active casting pulse keeps pad (Right) visible even right after touch lift.
+        // Active casting/using pulse beats a merely touched partner pad even across categories.
         assert_eq!(
             select_shared_overlay_pad(
-                r_pri_l_ovf.0,
-                r_pri_l_ovf.1,
-                active(true, 0.92),
+                PadAssignment::Consumables,
+                PadAssignment::Spells,
                 PadOverlayActivity {
-                    has_spells: true,
+                    has_items: true,
                     touched: false,
-                    casting: true,
-                    fade_alpha: 0.0
+                    acting: true,
+                    fade_alpha: 0.0,
+                    last_touch_seq: 1,
+                },
+                PadOverlayActivity {
+                    has_items: true,
+                    touched: true,
+                    acting: false,
+                    fade_alpha: 0.92,
+                    last_touch_seq: 5,
+                },
+                0.92
+            ),
+            Some((PadSide::Left, 0.92))
+        );
+
+        // Distinct categories (Left=Consumables, Right=Spells) touched simultaneously:
+        // most-recently-touched pad wins; equal sequence favors Right.
+        assert_eq!(
+            select_shared_overlay_pad(
+                PadAssignment::Consumables,
+                PadAssignment::Spells,
+                PadOverlayActivity {
+                    has_items: true,
+                    touched: true,
+                    acting: false,
+                    fade_alpha: 0.92,
+                    last_touch_seq: 4,
+                },
+                PadOverlayActivity {
+                    has_items: true,
+                    touched: true,
+                    acting: false,
+                    fade_alpha: 0.92,
+                    last_touch_seq: 2,
+                },
+                0.92
+            ),
+            Some((PadSide::Left, 0.92))
+        );
+        assert_eq!(
+            select_shared_overlay_pad(
+                PadAssignment::Consumables,
+                PadAssignment::Spells,
+                PadOverlayActivity {
+                    has_items: true,
+                    touched: true,
+                    acting: false,
+                    fade_alpha: 0.92,
+                    last_touch_seq: 3,
+                },
+                PadOverlayActivity {
+                    has_items: true,
+                    touched: true,
+                    acting: false,
+                    fade_alpha: 0.92,
+                    last_touch_seq: 3,
                 },
                 0.92
             ),
             Some((PadSide::Right, 0.92))
         );
+        // Same-category primary still beats overflow even if overflow was touched more recently.
+        assert_eq!(
+            select_shared_overlay_pad(
+                PadAssignment::ConsumableOverflow,
+                PadAssignment::Consumables,
+                PadOverlayActivity {
+                    has_items: true,
+                    touched: true,
+                    acting: false,
+                    fade_alpha: 0.92,
+                    last_touch_seq: 10,
+                },
+                PadOverlayActivity {
+                    has_items: true,
+                    touched: true,
+                    acting: false,
+                    fade_alpha: 0.92,
+                    last_touch_seq: 1,
+                },
+                0.92
+            ),
+            Some((PadSide::Right, 0.92))
+        );
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn banner_placement_stays_below_midscreen_and_flips_above_near_bottom_edge() {
+        // At 4K (3840x2160, scale=2.0), Top Spell slot at y=0.791 (~1709) with wheel radius 220
+        // leaves plenty of room below content_max_y (~1940) for a 96px banner.
+        let spell = compute_banner_placement(
+            373.0,  // wheel_center_x (0.097 * 3840)
+            1480.0, // content_min_y
+            1940.0, // content_max_y
+            520.0,  // banner_w
+            96.0,   // banner_h
+            3840.0,
+            2160.0,
+            2.0,
+        );
+        assert!(!spell.placed_above);
+        assert!(
+            spell.center_y - 48.0 >= 1940.0 + 4.0,
+            "below banner must clear content_max_y"
+        );
+        assert!(
+            spell.center_y + 48.0 <= 2160.0 - 12.0,
+            "below banner must stay inside bottom viewport margin"
+        );
+        // Horizontal clamping keeps wide banner inside left screen edge.
+        assert!(spell.center_x - 260.0 >= 24.0 - 1e-3);
+
+        // Near bottom viewport edge (Bottom Quick Item slot at y=0.900 -> ~1944, content_max_y ~2170),
+        // clamping below would collide with the South icon, so banner flips cleanly above content_min_y.
+        let consumable = compute_banner_placement(
+            373.0,
+            1714.0, // content_min_y
+            2170.0, // content_max_y (past/near viewport bottom)
+            520.0,
+            96.0,
+            3840.0,
+            2160.0,
+            2.0,
+        );
+        assert!(consumable.placed_above);
+        assert!(
+            consumable.center_y + 48.0 <= 1714.0 - 20.0 + 1e-3,
+            "flipped above banner must clear content_min_y"
+        );
+        assert!(consumable.center_y - 48.0 >= 12.0 - 1e-3);
     }
 
     // Bugs caught: 0, False positives: 0
