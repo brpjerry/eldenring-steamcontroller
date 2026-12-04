@@ -12,16 +12,16 @@ use std::time::{Duration, Instant};
 use eldenring::cs::{
     CSInGamePad, CSMenuManImp, CSMouseMan, CSPad, CSTaskGroupIndex, CSTaskImp, ChrAsmArmStyle,
     ChrAsmSlot, EquipGameData, EquipParamGoods, EquipParamWeapon, GaitemHandle, GameDataMan,
-    ItemCategory, ItemId, Magic, SoloParamRepository, UserInputKey, WorldChrMan,
+    ItemCategory, ItemId, LadderState, Magic, SoloParamRepository, UserInputKey, WorldChrMan,
 };
 use eldenring::fd4::{FD4PadManager, FD4TaskData, InputType};
 use er_sc_core::{
     CastAction, CastButton, CastStateMachine, CatalystCapabilities, FrameHapticInput,
     HeavySlot2Controller, HeavySlot2Input, MAX_HARDSWAP_WEAPONS, PadActionTarget, PadCategory,
-    PadSide, Slot1LockController, Slot1LockInput, TouchpadState, WeaponInventoryCandidate,
-    WeaponStance, active_cast_buttons, compact_attuned_spells, compact_equipped_items,
-    resolve_cast_button, resolve_heavy_slot2_cast_button, select_frame_haptic,
-    select_recent_weapons,
+    PadSide, Slot1LockController, Slot1LockInput, SprintDodgeAction, SprintDodgeController,
+    SprintDodgeInput, SprintState, TouchpadState, WeaponInventoryCandidate, WeaponStance, active_cast_buttons,
+    compact_attuned_spells, compact_equipped_items, resolve_cast_button,
+    resolve_heavy_slot2_cast_button, select_frame_haptic, select_recent_weapons,
 };
 use fromsoftware_shared::{FromStatic, SharedTaskImpExt};
 use tracing::{debug, info, warn};
@@ -45,6 +45,7 @@ struct GameTickState {
     slot1_lock: Slot1LockController,
     quick_slot1_lock: Slot1LockController,
     heavy_slot2: HeavySlot2Controller,
+    sprint_dodge: SprintDodgeController,
     last_frame_at: Option<Instant>,
     last_left_touch: Option<Instant>,
     last_right_touch: Option<Instant>,
@@ -69,6 +70,7 @@ impl Default for GameTickState {
             slot1_lock: Slot1LockController::new(),
             quick_slot1_lock: Slot1LockController::new(),
             heavy_slot2: HeavySlot2Controller::new(),
+            sprint_dodge: SprintDodgeController::new(),
             last_frame_at: None,
             last_left_touch: None,
             last_right_touch: None,
@@ -88,21 +90,46 @@ impl Default for GameTickState {
     }
 }
 
-/// Registers the recurring game-thread spell-casting & HUD-snapshot task.
+/// Registers the recurring game-thread spell-casting, sprint/dodge & HUD-snapshot tasks.
 pub fn register_game_task(cs_task: &CSTaskImp, shared: Arc<SharedState>) {
     let tick_state = Mutex::new(GameTickState::default());
+    let shared_main = shared.clone();
 
     cs_task.run_recurring(
         move |_: &FD4TaskData| {
             let Ok(mut local) = tick_state.lock() else {
                 return;
             };
-            step_game_frame(&shared, &mut local);
+            step_game_frame(&shared_main, &mut local);
         },
         CSTaskGroupIndex::GameFlowStep,
     );
 
-    info!("Registered Steam Controller spell task on CSTaskGroupIndex::GameFlowStep");
+    cs_task.run_recurring(
+        move |_: &FD4TaskData| {
+            let dash = shared.sprint_dash_active.load(Ordering::Acquire);
+            let suppress_ladder_sp = shared.sprint_suppress_ladder_sp_move.load(Ordering::Acquire);
+            if !dash && !suppress_ladder_sp {
+                return;
+            }
+            if let Ok(world_chr) = unsafe { WorldChrMan::instance_mut() }
+                && let Some(player) = world_chr.main_player.as_deref_mut()
+            {
+                let req = &mut *player.chr_ins.modules.action_request;
+                if dash {
+                    req.movement_request_flags.set_dash(true);
+                }
+                if suppress_ladder_sp {
+                    req.new_action_presses.set_sp_move(false);
+                }
+            }
+        },
+        CSTaskGroupIndex::ChrIns_PreBehaviorSafe,
+    );
+
+    info!(
+        "Registered Steam Controller tasks on CSTaskGroupIndex::GameFlowStep and ChrIns_PreBehaviorSafe"
+    );
 }
 
 fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
@@ -208,6 +235,11 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         local.slot1_lock.reset();
         local.quick_slot1_lock.reset();
         local.heavy_slot2.reset();
+        local.sprint_dodge.reset();
+        shared.sprint_dash_active.store(false, Ordering::Release);
+        shared
+            .sprint_suppress_ladder_sp_move
+            .store(false, Ordering::Release);
         local.last_left_touch = None;
         local.last_right_touch = None;
         local.manual_pulse_remaining = 0;
@@ -250,6 +282,9 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
                 .unwrap_or(0);
             hud.diag.hardswap_ready = local.equip_gear_fn.is_some();
             hud.diag.hardswap_status = local.hardswap_status.clone();
+            hud.diag.back_paddles = input.back_paddles;
+            hud.diag.raw_buttons = input.raw_buttons;
+            hud.diag.sprint_state = SprintState::Idle;
         }
         return;
     };
@@ -435,11 +470,14 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         physical_cast_held,
         physical_strong_attack,
         physical_use_item_held,
+        physical_face_dodge_held,
+        pad_moving,
         attack_vidx,
         strong_attack_vidx,
         guard_vidx,
         skill_vidx,
         use_item_vidx,
+        backstep_vidx,
     ) = match pad_man.as_deref() {
         Some(pm) if !pm.is_back_ground_window => match pm.get_in_game_pad() {
             Some(pad) => (
@@ -450,15 +488,26 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
                     .any(|btn| pad.poll_digital_input(cast_button_to_user_input_key(btn))),
                 pad.poll_digital_input(UserInputKey::StrongAttack),
                 pad.poll_digital_input(UserInputKey::UseItem),
+                cfg.split_sprint_dodge && pad.poll_digital_input(UserInputKey::Backstep),
+                cfg.split_sprint_dodge
+                    && (pad.poll_digital_input(UserInputKey::MoveForwards)
+                        || pad.poll_digital_input(UserInputKey::MoveBackwards)
+                        || pad.poll_digital_input(UserInputKey::MoveLeft)
+                        || pad.poll_digital_input(UserInputKey::MoveRight)),
                 resolve_digital_vidx(pad, UserInputKey::Attack),
                 resolve_digital_vidx(pad, UserInputKey::StrongAttack),
                 resolve_digital_vidx(pad, UserInputKey::Guard),
                 resolve_digital_vidx(pad, UserInputKey::Skill),
                 resolve_digital_vidx(pad, UserInputKey::UseItem),
+                resolve_digital_vidx(pad, UserInputKey::Backstep),
             ),
-            None => (false, false, false, false, None, None, None, None, None),
+            None => (
+                false, false, false, false, false, false, None, None, None, None, None, None,
+            ),
         },
-        _ => (false, false, false, false, None, None, None, None, None),
+        _ => (
+            false, false, false, false, false, false, None, None, None, None, None, None,
+        ),
     };
 
     if !local.logged_vidx
@@ -466,7 +515,8 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
             || strong_attack_vidx.is_some()
             || guard_vidx.is_some()
             || skill_vidx.is_some()
-            || use_item_vidx.is_some())
+            || use_item_vidx.is_some()
+            || backstep_vidx.is_some())
     {
         info!(
             ?attack_vidx,
@@ -474,6 +524,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
             ?guard_vidx,
             ?skill_vidx,
             ?use_item_vidx,
+            ?backstep_vidx,
             "Resolved CSInGamePad virtual digital input indices"
         );
         local.logged_vidx = true;
@@ -810,7 +861,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
 
     let mut heavy_cast_injected = false;
     if (heavy_action.suppress_strong_attack || heavy_action.cast_slot2)
-        && let Some(pm) = pad_man
+        && let Some(pm) = pad_man.as_deref_mut()
         && let Some(in_game_pad) = pm.get_in_game_pad_mut()
     {
         if heavy_action.suppress_strong_attack {
@@ -924,6 +975,54 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         shared.send_haptic(pad, event, cfg.haptic_strength);
     }
 
+    let sprint_action = if cfg.split_sprint_dodge {
+        let menu_popup_open = unsafe { CSMenuManImp::instance() }
+            .ok()
+            .is_some_and(|m| m.popup_menu.is_some());
+        let player_modules = &*player_ins.chr_ins.modules;
+        let is_moving = pad_moving
+            || player_modules
+                .action_request
+                .movement_request_flags
+                .raw_input();
+        let is_mounted =
+            player_modules.ride.is_mounted || player_modules.ride.ride_node.ride_state == 5;
+        let on_ladder = player_modules.ladder.state != LadderState::None;
+        let sprint_paddle_held =
+            input.connected && cfg.sprint_back_paddle.is_pressed(input.back_paddles);
+        local.sprint_dodge.step(SprintDodgeInput {
+            enabled: true,
+            allow_gameplay: allow_polling && !settings_open && !menu_popup_open,
+            physical_face_dodge_held,
+            sprint_paddle_held,
+            is_moving,
+            is_mounted,
+            on_ladder,
+            dt_ms,
+        })
+    } else {
+        local.sprint_dodge.reset();
+        SprintDodgeAction::default()
+    };
+    shared
+        .sprint_dash_active
+        .store(sprint_action.sprint_active, Ordering::Release);
+    shared.sprint_suppress_ladder_sp_move.store(
+        sprint_action.suppress_ladder_sp_move,
+        Ordering::Release,
+    );
+    if (sprint_action.suppress_face_backstep_hold
+        || sprint_action.inject_backstep_for_mount_or_ladder)
+        && let Some(pm) = pad_man
+        && let Some(in_game_pad) = pm.get_in_game_pad_mut()
+    {
+        if sprint_action.inject_backstep_for_mount_or_ladder {
+            let _ = inject_digital_key(in_game_pad, UserInputKey::Backstep);
+        } else if sprint_action.suppress_face_backstep_hold {
+            clear_digital_key(in_game_pad, UserInputKey::Backstep);
+        }
+    }
+
     let active_raw_slot = player_data.equipment.equip_magic_data.selected_slot;
     let active_quick_raw_slot = player_data.equipment.equip_item_data.selected_quick_slot;
     let hardswap_lockout = hardswaps_assigned
@@ -988,6 +1087,10 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
             guard_vidx,
             skill_vidx,
             use_item_vidx,
+            backstep_vidx,
+            back_paddles: input.back_paddles,
+            raw_buttons: input.raw_buttons,
+            sprint_state: sprint_action.sprint_state,
             goods_names_loaded,
             weapon_names_loaded,
             hardswap_ready: local.equip_gear_fn.is_some(),

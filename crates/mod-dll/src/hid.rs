@@ -181,6 +181,8 @@ fn spawn_device_reader(
                     hid.state.connected = false;
                     hid.state.left = PadSample::default();
                     hid.state.right = PadSample::default();
+                    hid.state.back_paddles = Default::default();
+                    hid.state.raw_buttons = 0;
                     // Also clear any stale target left behind by another path once no readers remain.
                     if hid.active_target.take().is_some() {
                         cleared_target = true;
@@ -291,6 +293,8 @@ fn run_device_read_loop(dev: &DiscoveredHidDevice, shared: &SharedState) -> Resu
                     right,
                     left_grip_touched,
                     right_grip_touched,
+                    back_paddles,
+                    raw_buttons,
                 } => {
                     hid.last_report_at = Some(Instant::now());
                     hid.state.connected = true;
@@ -298,6 +302,8 @@ fn run_device_read_loop(dev: &DiscoveredHidDevice, shared: &SharedState) -> Resu
                     hid.state.right = right;
                     hid.state.left_grip_touched = left_grip_touched;
                     hid.state.right_grip_touched = right_grip_touched;
+                    hid.state.back_paddles = back_paddles;
+                    hid.state.raw_buttons = raw_buttons;
                     if hid.active_target.is_none() {
                         hid.active_target = Some(dev.to_haptic_target());
                         probe_haptics = true;
@@ -319,6 +325,8 @@ fn run_device_read_loop(dev: &DiscoveredHidDevice, shared: &SharedState) -> Resu
                         hid.state.connected = false;
                         hid.state.left = PadSample::default();
                         hid.state.right = PadSample::default();
+                        hid.state.back_paddles = Default::default();
+                        hid.state.raw_buttons = 0;
                         hid.active_target = None;
                         disconnect_haptics = true;
                     }

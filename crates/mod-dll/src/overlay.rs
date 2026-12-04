@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use er_sc_core::{
-    CastHand, HapticEvent, HardswapHand, MAX_FULL_CHARGE_HOLD_MS, MAX_HARDSWAP_WEAPONS,
+    BackPaddle, CastHand, HapticEvent, HardswapHand, MAX_FULL_CHARGE_HOLD_MS, MAX_HARDSWAP_WEAPONS,
     MAX_PRESSURE, MAX_PRIMARY_PAD_CONSUMABLES, MAX_PRIMARY_PAD_SPELLS, MIN_FULL_CHARGE_HOLD_MS,
     PadAssignment, PadCategory, PadOverlayActivity, PadSample, PadSide, PadZoneSpec, TriggerMode,
     ZoneGeometry, clamp_to_rounded_square, clamp_wheel_center_to_viewport,
@@ -993,6 +993,36 @@ impl SpellWheelOverlay {
                 }
 
                 ui.separator();
+                ui.text("Movement (Split Sprint / Dodge)");
+                if ui.checkbox(
+                    "Split Sprint / Dodge (Instant Dodge on B/Circle)",
+                    &mut cfg.split_sprint_dodge,
+                ) {
+                    *dirty = true;
+                }
+                if cfg.split_sprint_dodge {
+                    if let Some(_combo) =
+                        ui.begin_combo("Sprint Back Paddle", cfg.sprint_back_paddle.label())
+                    {
+                        for paddle in BackPaddle::ALL {
+                            let selected = cfg.sprint_back_paddle == paddle;
+                            if ui
+                                .selectable_config(paddle.label())
+                                .selected(selected)
+                                .build()
+                            {
+                                cfg.sprint_back_paddle = paddle;
+                                *dirty = true;
+                            }
+                        }
+                    }
+                    let _col = ui.push_style_color(StyleColor::Text, [0.95, 0.80, 0.35, 0.95]);
+                    ui.text_wrapped(
+                        "Steam Input tip: leave the chosen back paddle Unbound in your Elden Ring controller layout so it does not send duplicate inputs.",
+                    );
+                }
+
+                ui.separator();
                 ui.text("Overlay");
                 if ui.checkbox("Enable Overlay", &mut cfg.overlay.enabled) {
                     *dirty = true;
@@ -1265,12 +1295,22 @@ impl SpellWheelOverlay {
                         snap.diag.left_catalyst.is_weapon_catalyst as u8,
                     ));
                     ui.text(format!(
-                        "Virtual Input Idx: R1={:?} R2={:?} L1={:?} L2={:?} UseItem={:?}",
+                        "Virtual Input Idx: R1={:?} R2={:?} L1={:?} L2={:?} UseItem={:?} Dodge={:?}",
                         snap.diag.attack_vidx,
                         snap.diag.strong_attack_vidx,
                         snap.diag.guard_vidx,
                         snap.diag.skill_vidx,
                         snap.diag.use_item_vidx,
+                        snap.diag.backstep_vidx,
+                    ));
+                    ui.text(format!(
+                        "Back Paddles: L4={} L5={} R4={} R5={} (raw 0x{:08x}) | Sprint: {}",
+                        snap.diag.back_paddles.l4 as u8,
+                        snap.diag.back_paddles.l5 as u8,
+                        snap.diag.back_paddles.r4 as u8,
+                        snap.diag.back_paddles.r5 as u8,
+                        snap.diag.raw_buttons,
+                        snap.diag.sprint_state.label(),
                     ));
                     ui.text(format!(
                         "Last Action: {} | FMG Names: Goods={} Weapons={}",

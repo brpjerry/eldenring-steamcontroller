@@ -6,7 +6,8 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
 use er_sc_core::{
-    CatalystCapabilities, HapticEvent, PadSample, PadSide, TouchpadState, WeaponStance,
+    BackPaddles, CatalystCapabilities, HapticEvent, PadSample, PadSide, SprintState, TouchpadState,
+    WeaponStance,
 };
 
 use crate::config::ModConfig;
@@ -59,6 +60,10 @@ pub struct DiagnosticsInfo {
     pub guard_vidx: Option<i32>,
     pub skill_vidx: Option<i32>,
     pub use_item_vidx: Option<i32>,
+    pub backstep_vidx: Option<i32>,
+    pub back_paddles: BackPaddles,
+    pub raw_buttons: u32,
+    pub sprint_state: SprintState,
     pub goods_names_loaded: usize,
     pub weapon_names_loaded: usize,
     pub hardswap_ready: bool,
@@ -184,6 +189,12 @@ pub struct SharedState {
     pub manual_test_hardswap: Mutex<Option<(u32, bool)>>,
     /// One-shot flag set from Page Up settings to clear peak pressure calibration readouts.
     pub reset_peak_pressure: AtomicBool,
+    /// Set by `GameFlowStep` and consumed by `ChrIns_PreBehaviorSafe` to drive native sprinting
+    /// (`movement_request_flags.dash`) without holding `UserInputKey::Backstep` on foot.
+    pub sprint_dash_active: AtomicBool,
+    /// Set by `GameFlowStep` and consumed by `ChrIns_PreBehaviorSafe` while sprinting on a ladder
+    /// so tapping the back paddle never triggers an accidental ladder drop-off.
+    pub sprint_suppress_ladder_sp_move: AtomicBool,
     haptic_tx: SyncSender<HapticMessage>,
     haptic_rx: Mutex<Option<Receiver<HapticMessage>>>,
 }
@@ -203,6 +214,8 @@ impl SharedState {
             manual_test_item: Mutex::new(None),
             manual_test_hardswap: Mutex::new(None),
             reset_peak_pressure: AtomicBool::new(false),
+            sprint_dash_active: AtomicBool::new(false),
+            sprint_suppress_ladder_sp_move: AtomicBool::new(false),
             haptic_tx,
             haptic_rx: Mutex::new(Some(haptic_rx)),
         })
