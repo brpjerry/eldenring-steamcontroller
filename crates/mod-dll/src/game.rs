@@ -98,7 +98,9 @@ pub fn register_game_task(cs_task: &CSTaskImp, shared: Arc<SharedState>) {
     let tick_state = Mutex::new(GameTickState::default());
     let shared_main = shared.clone();
 
-    cs_task.run_recurring(
+    // Dropping a `RecurringTaskHandle` cancels its task, so both handles are leaked: the tasks
+    // must run for the life of the process.
+    std::mem::forget(cs_task.run_recurring(
         move |_: &FD4TaskData| {
             let Ok(mut local) = tick_state.lock() else {
                 return;
@@ -106,9 +108,9 @@ pub fn register_game_task(cs_task: &CSTaskImp, shared: Arc<SharedState>) {
             step_game_frame(&shared_main, &mut local);
         },
         CSTaskGroupIndex::GameFlowStep,
-    );
+    ));
 
-    cs_task.run_recurring(
+    std::mem::forget(cs_task.run_recurring(
         move |_: &FD4TaskData| {
             let dash = shared.sprint_dash_active.load(Ordering::Acquire);
             let suppress_sp = shared.sprint_suppress_sp_move.load(Ordering::Acquire);
@@ -130,7 +132,7 @@ pub fn register_game_task(cs_task: &CSTaskImp, shared: Arc<SharedState>) {
             }
         },
         CSTaskGroupIndex::ChrIns_PreBehaviorSafe,
-    );
+    ));
 
     info!(
         "Registered Steam Controller tasks on CSTaskGroupIndex::GameFlowStep and ChrIns_PreBehaviorSafe"
@@ -233,7 +235,10 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         .ok()
         .and_then(|w| w.main_player.as_deref());
 
-    let Some(player_ins) = main_player else {
+    // No player, or no `GameDataMan` yet: both take the same idle reset so the sprint flags read
+    // by the `ChrIns_PreBehaviorSafe` task and the HUD snapshot never keep stale in-game values.
+    let game_data_man = unsafe { GameDataMan::instance_mut() }.ok();
+    let (Some(player_ins), Some(game_data_man)) = (main_player, game_data_man) else {
         let _ = local
             .sm
             .step_with_timing(&input, &cfg.to_state_config(), 0, false, dt_ms, |_| false);
@@ -291,10 +296,6 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
             hud.diag.raw_buttons = input.raw_buttons;
             hud.diag.sprint_state = SprintState::Idle;
         }
-        return;
-    };
-
-    let Ok(game_data_man) = (unsafe { GameDataMan::instance_mut() }) else {
         return;
     };
     let player_data = &mut *game_data_man.main_player_game_data;
@@ -848,13 +849,17 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
     }
 
     let spells_assigned = cfg.has_category(PadCategory::Spells);
+    // With no Steam Controller connected the mod is inert: the slot locks and the R2 -> Slot 2
+    // intercept reset and leave `selected_slot`, `selected_quick_slot` and `R2` to the game
+    // (same passthrough rule as sprint). Injection is per frame, so nothing stays held.
+    let slot_control_allowed = input.connected && allow_polling && !settings_open;
     let slot2_raw_slot = attuned_spells
         .get(1)
         .map(|s| s.raw_slot_index as i32)
         .unwrap_or(-1);
     let heavy_action = local.heavy_slot2.step(HeavySlot2Input {
         enabled: cfg.catalyst_heavy_casts_slot2 && spells_assigned,
-        allow_update: allow_polling && !settings_open,
+        allow_update: slot_control_allowed,
         attuned_spell_count: attuned_spells.len(),
         eligible: heavy_slot2_button.is_some(),
         physical_strong_attack,
@@ -921,7 +926,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         lock_enabled: cfg.lock_slot1_default_spell && spells_assigned,
         trigger_mode: cfg.trigger_mode,
         attuned_spell_count: attuned_spells.len(),
-        allow_update: allow_polling && !settings_open,
+        allow_update: slot_control_allowed,
         cast_active: cast_injected || heavy_cast_injected,
         hovered_spell: local.sm.active_hover_spell(),
         hover_edge_spell: local.sm.hover_select_spell(),
@@ -948,7 +953,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         lock_enabled: cfg.lock_slot1_default_consumable && consumables_assigned,
         trigger_mode: cfg.trigger_mode,
         attuned_spell_count: equipped_consumables.len(),
-        allow_update: allow_polling && !settings_open,
+        allow_update: slot_control_allowed,
         cast_active: item_injected,
         hovered_spell: local.sm.active_hover_consumable(),
         hover_edge_spell: local.sm.hover_select_consumable(),
