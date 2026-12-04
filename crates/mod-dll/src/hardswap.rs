@@ -76,6 +76,33 @@ pub fn find_equip_gear_offset(text: &[u8]) -> Result<usize, EquipGearScanError> 
     Ok(func_off)
 }
 
+/// Outcome of attempting a safe weapon hardswap into an armament slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HardswapOutcome {
+    Swapped,
+    AlreadyEquipped,
+    LockedOut(&'static str),
+    Unavailable,
+    /// The target is not an armament slot, or the inventory slot no longer holds the weapon
+    /// instance. Callers treat both the same (the pooled entry is stale), so they share one
+    /// variant.
+    InvalidSlot,
+}
+
+impl HardswapOutcome {
+    /// The Diagnostics "Last Action" text for this outcome of swapping the weapon `name` into
+    /// the hand labeled `hand` (`RH` / `LH`).
+    pub fn summary(self, hand: &str, name: &str) -> String {
+        match self {
+            Self::Swapped => format!("Hardswap {hand}: {name}"),
+            Self::AlreadyEquipped => format!("Already in {hand}: {name}"),
+            Self::LockedOut(reason) => format!("Hardswap blocked ({reason}): {name}"),
+            Self::Unavailable => "Hardswap unavailable (EquipGear not resolved)".to_string(),
+            Self::InvalidSlot => format!("Hardswap stale slot: {name}"),
+        }
+    }
+}
+
 #[cfg(windows)]
 pub mod runtime {
     use eldenring::cs::{
@@ -88,7 +115,7 @@ pub mod runtime {
     use pelite::pe64::Pe;
     use tracing::{debug, info, warn};
 
-    use super::{EquipGearScanError, find_equip_gear_offset};
+    use super::{EquipGearScanError, HardswapOutcome, find_equip_gear_offset};
 
     /// All six hand armament slots (`LH1, RH1, LH2, RH2, LH3, RH3`) in `ChrAsm`.
     pub const ARMAMENT_SLOTS: [ChrAsmSlot; 6] = [
@@ -110,19 +137,6 @@ pub mod runtime {
     /// - `arg6`: `update_entries` (`1`)
     /// - `arg7`: `0`
     pub type EquipGearFn = unsafe extern "C" fn(*mut EquipGameData, u32, *const u32, u32, u8, u8, u8);
-
-    /// Outcome of attempting a safe weapon hardswap into an armament slot.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum HardswapOutcome {
-        Swapped,
-        AlreadyEquipped,
-        LockedOut(&'static str),
-        Unavailable,
-        /// The target is not an armament slot, or the inventory slot no longer holds the weapon
-        /// instance. Callers treat both the same (the pooled entry is stale), so they share one
-        /// variant.
-        InvalidSlot,
-    }
 
     /// Scans the executable sections of the running `eldenring.exe` image to resolve
     /// `EquipGameData::EquipGear`. Returns `Err(reason)` cleanly if the signature cannot be
@@ -299,6 +313,24 @@ pub mod runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn hardswap_summary_names_the_hand_and_weapon_for_every_outcome() {
+        let summary = |outcome: HardswapOutcome| outcome.summary("LH", "Claymore +3");
+        assert_eq!(summary(HardswapOutcome::Swapped), "Hardswap LH: Claymore +3");
+        assert_eq!(summary(HardswapOutcome::AlreadyEquipped), "Already in LH: Claymore +3");
+        assert_eq!(
+            summary(HardswapOutcome::LockedOut("mid-dodge")),
+            "Hardswap blocked (mid-dodge): Claymore +3"
+        );
+        assert_eq!(
+            summary(HardswapOutcome::Unavailable),
+            "Hardswap unavailable (EquipGear not resolved)"
+        );
+        assert_eq!(summary(HardswapOutcome::InvalidSlot), "Hardswap stale slot: Claymore +3");
+        assert_eq!(HardswapOutcome::Swapped.summary("RH", "Staff"), "Hardswap RH: Staff");
+    }
 
     // Bugs caught: 0, False positives: 0
     #[test]

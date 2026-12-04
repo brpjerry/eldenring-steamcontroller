@@ -27,9 +27,9 @@ use fromsoftware_shared::{FromStatic, SharedTaskImpExt};
 use tracing::{debug, info, warn};
 
 use crate::config::ModConfig;
+use crate::hardswap::HardswapOutcome;
 use crate::hardswap::runtime::{
-    ARMAMENT_SLOTS, EquipGearFn, HardswapOutcome, execute_hardswap, hardswap_lockout_reason,
-    resolve_equip_gear_fn,
+    ARMAMENT_SLOTS, EquipGearFn, execute_hardswap, hardswap_lockout_reason, resolve_equip_gear_fn,
 };
 use crate::items::{EquippedConsumableInfo, classify_goods_state, has_enough_fp, lookup_item_name};
 use crate::spells::{AttunedSpellInfo, SpellSchool, lookup_spell_name};
@@ -304,49 +304,35 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         {
             let target_slot = if is_right_hand { right_slot } else { left_slot };
             let hand_label = if is_right_hand { "RH" } else { "LH" };
-            match execute_hardswap(
+            let outcome = execute_hardswap(
                 local.equip_gear_fn,
                 player_ins,
                 &mut player_data.equipment,
                 target_slot,
                 wep.inventory_slot,
                 GaitemHandle(wep.gaitem_handle),
-            ) {
-                HardswapOutcome::Swapped => {
-                    local.last_cast_summary = format!("Hardswap {hand_label}: {}", wep.name);
-                    info!(
-                        weapon = %wep.name,
-                        hand = hand_label,
-                        inv_slot = wep.inventory_slot,
-                        "Executed manual Diagnostics hardswap"
-                    );
-                    let refreshed_asm = &player_data.equipment.chr_asm;
-                    right_weapon_id = refreshed_asm.equipment_param_ids[right_slot as usize];
-                    left_weapon_id = refreshed_asm.equipment_param_ids[left_slot as usize];
-                    right_catalyst = inspect_catalyst(solo_param, right_weapon_id);
-                    left_catalyst = inspect_catalyst(solo_param, left_weapon_id);
-                    recent_weapons = extract_recent_weapons(
-                        &player_data.equipment,
-                        solo_param,
-                        right_slot,
-                        left_slot,
-                        weapon_names,
-                        &cfg.custom_weapon_names,
-                    );
-                }
-                HardswapOutcome::AlreadyEquipped => {
-                    local.last_cast_summary = format!("Already in {hand_label}: {}", wep.name);
-                }
-                HardswapOutcome::LockedOut(reason) => {
-                    local.last_cast_summary = format!("Hardswap blocked ({reason}): {}", wep.name);
-                }
-                HardswapOutcome::Unavailable => {
-                    local.last_cast_summary =
-                        "Hardswap unavailable (EquipGear not resolved)".to_string();
-                }
-                HardswapOutcome::InvalidSlot => {
-                    local.last_cast_summary = format!("Hardswap stale slot: {}", wep.name);
-                }
+            );
+            local.last_cast_summary = outcome.summary(hand_label, &wep.name);
+            if outcome == HardswapOutcome::Swapped {
+                info!(
+                    weapon = %wep.name,
+                    hand = hand_label,
+                    inv_slot = wep.inventory_slot,
+                    "Executed manual Diagnostics hardswap"
+                );
+                let refreshed_asm = &player_data.equipment.chr_asm;
+                right_weapon_id = refreshed_asm.equipment_param_ids[right_slot as usize];
+                left_weapon_id = refreshed_asm.equipment_param_ids[left_slot as usize];
+                right_catalyst = inspect_catalyst(solo_param, right_weapon_id);
+                left_catalyst = inspect_catalyst(solo_param, left_weapon_id);
+                recent_weapons = extract_recent_weapons(
+                    &player_data.equipment,
+                    solo_param,
+                    right_slot,
+                    left_slot,
+                    weapon_names,
+                    &cfg.custom_weapon_names,
+                );
             }
         } else {
             local.last_cast_summary =
@@ -614,65 +600,46 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
                     if let Some(wep) = recent_weapons.get(weapon_index).cloned() {
                         let target_slot = if is_right_hand { right_slot } else { left_slot };
                         let hand_label = if is_right_hand { "RH" } else { "LH" };
-                        match execute_hardswap(
+                        let outcome = execute_hardswap(
                             local.equip_gear_fn,
                             player_ins,
                             &mut player_data.equipment,
                             target_slot,
                             wep.inventory_slot,
                             GaitemHandle(wep.gaitem_handle),
-                        ) {
-                            HardswapOutcome::Swapped => {
-                                active_for_hud = Some((action.source_pad, action.target));
-                                if from_state_machine {
-                                    sm_action_succeeded = true;
-                                }
-                                local.last_cast_summary =
-                                    format!("Hardswap {hand_label}: {}", wep.name);
-                                debug!(
-                                    weapon = %wep.name,
-                                    hand = hand_label,
-                                    inv_slot = wep.inventory_slot,
-                                    "Executed trackpad weapon hardswap"
-                                );
-                                let refreshed_asm = &player_data.equipment.chr_asm;
-                                right_weapon_id =
-                                    refreshed_asm.equipment_param_ids[right_slot as usize];
-                                left_weapon_id =
-                                    refreshed_asm.equipment_param_ids[left_slot as usize];
-                                right_catalyst = inspect_catalyst(solo_param, right_weapon_id);
-                                left_catalyst = inspect_catalyst(solo_param, left_weapon_id);
-                                recent_weapons = extract_recent_weapons(
-                                    &player_data.equipment,
-                                    solo_param,
-                                    right_slot,
-                                    left_slot,
-                                    weapon_names,
-                                    &cfg.custom_weapon_names,
-                                );
+                        );
+                        local.last_cast_summary = outcome.summary(hand_label, &wep.name);
+                        if outcome == HardswapOutcome::Swapped {
+                            active_for_hud = Some((action.source_pad, action.target));
+                            if from_state_machine {
+                                sm_action_succeeded = true;
                             }
-                            other => {
-                                sm_action_blocked |= reject_action(
-                                    from_state_machine,
-                                    &mut local.sm,
-                                    &mut local.manual_pulse,
-                                );
-                                local.last_cast_summary = match other {
-                                    HardswapOutcome::AlreadyEquipped => {
-                                        format!("Already in {hand_label}: {}", wep.name)
-                                    }
-                                    HardswapOutcome::LockedOut(reason) => {
-                                        format!("Hardswap blocked ({reason}): {}", wep.name)
-                                    }
-                                    HardswapOutcome::Unavailable => {
-                                        "Hardswap unavailable (EquipGear not resolved)".to_string()
-                                    }
-                                    HardswapOutcome::InvalidSlot => {
-                                        format!("Hardswap stale slot: {}", wep.name)
-                                    }
-                                    HardswapOutcome::Swapped => unreachable!(),
-                                };
-                            }
+                            debug!(
+                                weapon = %wep.name,
+                                hand = hand_label,
+                                inv_slot = wep.inventory_slot,
+                                "Executed trackpad weapon hardswap"
+                            );
+                            let refreshed_asm = &player_data.equipment.chr_asm;
+                            right_weapon_id =
+                                refreshed_asm.equipment_param_ids[right_slot as usize];
+                            left_weapon_id = refreshed_asm.equipment_param_ids[left_slot as usize];
+                            right_catalyst = inspect_catalyst(solo_param, right_weapon_id);
+                            left_catalyst = inspect_catalyst(solo_param, left_weapon_id);
+                            recent_weapons = extract_recent_weapons(
+                                &player_data.equipment,
+                                solo_param,
+                                right_slot,
+                                left_slot,
+                                weapon_names,
+                                &cfg.custom_weapon_names,
+                            );
+                        } else {
+                            sm_action_blocked |= reject_action(
+                                from_state_machine,
+                                &mut local.sm,
+                                &mut local.manual_pulse,
+                            );
                         }
                     } else {
                         sm_action_blocked |= reject_action(
