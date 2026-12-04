@@ -233,7 +233,3 @@ Notable non-`MIT`-only / non-`MIT OR Apache-2.0` transitive crates:
 
 - **Simple DirectMedia Layer (SDL3)** (`zlib License`, https://github.com/libsdl-org/SDL) — Steam Controller 2 ("Triton") HID input report field offsets and button masks (`SDL_hidapi_steam_triton.c`, `steam/controller_structs.h`) referenced in `crates/core/src/triton.rs`.
 - **SoulsFormats & the Souls modding community** (https://github.com/JKAnderson/SoulsFormats) — Public documentation of FromSoftware's BHD5, BHF4, DCX, and TPF container formats referenced in `crates/mod-dll/src/bhd.rs`.
-
-### Game Data ID Mapping
-
-- **SoulsMods/Paramdex** (https://github.com/soulsmods/Paramdex — repository carries no explicit `LICENSE` file) — Cross-referenced `ER/Names/Magic.txt` for the factual mapping from numeric `MAGIC_PARAM_ST` row IDs to Elden Ring's in-game English spell titles in `crates/mod-dll/src/spells.rs`. No Paramdex XML param definitions or source code are included in this repository.

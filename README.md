@@ -85,4 +85,4 @@ Copyright © 2026 brpjerry.
 
 This project is licensed under the **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)**—see [LICENSE](LICENSE)—with an explicit GPLv3 Section 7 linking exception for `fromsoftware-rs`—see [LICENSE-EXCEPTION](LICENSE-EXCEPTION).
 
-Third-party library licenses, upstream credits (`fromsoftware-rs`, `hudhook`, Dear ImGui, MinHook, Rust crate dependencies), and protocol/data references (`SoulsMods/Paramdex`, `SDL3`, `SoulsFormats`) are documented in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). No FromSoftware or Bandai Namco game assets, icons, or encryption keys are distributed in this repository.
+Third-party library licenses, upstream credits (`fromsoftware-rs`, `hudhook`, Dear ImGui, MinHook, Rust crate dependencies), and protocol/format references (`SDL3`, `SoulsFormats`) are documented in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). No FromSoftware or Bandai Namco game assets, icons, or encryption keys are distributed in this repository.
