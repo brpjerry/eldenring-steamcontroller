@@ -2,13 +2,14 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, Receiver, SyncSender};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use er_sc_core::{
-    BackPaddles, CatalystCapabilities, HapticEvent, PadActionTarget, PadCategory, PadRuntimeState,
-    PadSide, PadWheel, ParsedReport, PerPad, SprintState, StateConfig, TouchpadState,
-    WeaponStance, encode_triton_haptic_command, haptic_strength_to_gain_db, is_triton_pid,
+    BackPaddles, CastIntent, CastStateMachine, CatalystCapabilities, HapticEvent, PadActionTarget,
+    PadCategory, PadRuntimeState, PadSide, PadWheel, ParsedReport, PerPad, SprintState,
+    StateConfig, TouchpadState, WeaponStance, encode_triton_haptic_command,
+    haptic_strength_to_gain_db, is_triton_pid,
 };
 
 use crate::config::ModConfig;
@@ -36,7 +37,13 @@ pub const HAPTIC_DOUBLE_PULSE_GAP: Duration = Duration::from_millis(45);
 /// How long the haptic writer keeps the write handle closed after a failed write.
 pub const HAPTIC_WRITE_RETRY_BACKOFF: Duration = Duration::from_secs(5);
 
+/// Haptic strengths up to this are treated as off: no cue is queued.
+const MIN_HAPTIC_STRENGTH: f32 = 0.001;
+
 const HAPTICS_IDLE: &str = "Idle (waiting for controller)";
+
+/// What a name table reads as before the FMG loader has published it.
+static NO_NAMES: BTreeMap<i32, String> = BTreeMap::new();
 
 /// How a controller HID interface was discovered and is read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,22 +95,61 @@ pub enum HapticMessage {
     Trigger(HapticRequest),
 }
 
+/// HID reader and haptic writer status for the settings panel: kept current in
+/// [`LiveHidState`] and copied into each [`HudSnapshot`]. The texts are shared or static, so a
+/// copy allocates nothing.
+#[derive(Debug, Clone, Default)]
+pub struct HidDiag {
+    /// The backend(s) the last device scan found controllers on.
+    pub backend: Arc<str>,
+    /// Controller interfaces with a running reader thread.
+    pub open_devices: usize,
+    /// Reports received from all readers.
+    pub reports_rx: u64,
+    pub last_report_id: Option<u8>,
+    /// Why the last reader stopped; cleared when a reader attaches.
+    pub last_error: Option<Arc<str>>,
+    /// A haptic write to the pad state's current owner succeeded.
+    pub haptics_ok: bool,
+    pub haptics_status: &'static str,
+}
+
+/// The virtual digital input index each button the mod presses currently resolves to in the
+/// game's key bindings (`None`: no usable binding). Only resolved while the settings panel is
+/// open, and until the first resolution has been logged.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct InputIndices {
+    pub attack: Option<i32>,
+    pub strong_attack: Option<i32>,
+    pub guard: Option<i32>,
+    pub skill: Option<i32>,
+    pub use_item: Option<i32>,
+    pub backstep: Option<i32>,
+}
+
+/// `FD4BaseKeyAssign::mouse_button_states_map` gives a virtual input bound to a mouse button
+/// the code `MOUSE_BUTTON_CODE_BASE + n`, where `n` in `1..=MOUSE_BUTTON_STATE_COUNT` indexes
+/// the pad device's mouse button states.
+pub const MOUSE_BUTTON_CODE_BASE: i32 = 1000;
+pub const MOUSE_BUTTON_STATE_COUNT: i32 = 80;
+
+/// The mouse button state a `mouse_button_states_map` code stands for, if it is one the game
+/// reads (`CSPad::index_digital_input` applies the same bounds).
+pub fn mouse_button_index(code: i32) -> Option<usize> {
+    let index = code.checked_sub(MOUSE_BUTTON_CODE_BASE)?;
+    (1..=MOUSE_BUTTON_STATE_COUNT).contains(&index).then_some(index as usize)
+}
+
 /// Diagnostics snapshot for the Page Up in-game settings panel.
 #[derive(Debug, Clone, Default)]
 pub struct DiagnosticsInfo {
-    pub in_game: bool,
     pub allow_polling: bool,
     pub stance: WeaponStance,
     pub right_weapon_id: i32,
     pub left_weapon_id: i32,
     pub right_catalyst: CatalystCapabilities,
     pub left_catalyst: CatalystCapabilities,
-    pub attack_vidx: Option<i32>,
-    pub strong_attack_vidx: Option<i32>,
-    pub guard_vidx: Option<i32>,
-    pub skill_vidx: Option<i32>,
-    pub use_item_vidx: Option<i32>,
-    pub backstep_vidx: Option<i32>,
+    pub vidx: InputIndices,
     pub back_paddles: BackPaddles,
     pub raw_buttons: u32,
     pub sprint_state: SprintState,
@@ -112,13 +158,7 @@ pub struct DiagnosticsInfo {
     pub hardswap_ready: bool,
     pub hardswap_status: String,
     pub last_cast_summary: String,
-    pub hid_backend: String,
-    pub hid_open_devices: usize,
-    pub hid_reports_rx: u64,
-    pub hid_last_report_id: Option<u8>,
-    pub hid_last_error: Option<String>,
-    pub hid_haptics_ok: bool,
-    pub hid_haptics_status: String,
+    pub hid: HidDiag,
 }
 
 /// One trackpad's part of [`HudSnapshot`].
@@ -181,7 +221,119 @@ pub struct HudSnapshot {
     pub diag: DiagnosticsInfo,
 }
 
+/// What a game tick puts in its [`HudSnapshot`] whether or not a player is loaded.
+#[derive(Debug)]
+pub struct TickHud {
+    /// The pad state the tick was stepped with (`LiveHidState::frame_input`).
+    pub input: TouchpadState,
+    pub hid: HidDiag,
+    pub wheels: PerPad<Option<PadWheel>>,
+    pub wheel_config: StateConfig,
+    pub peak_pressure: PerPad<f32>,
+    pub goods_names_loaded: usize,
+    pub weapon_names_loaded: usize,
+    pub hardswap_ready: bool,
+    pub hardswap_status: String,
+}
+
+/// What a game tick puts in its [`HudSnapshot`] only while a player is loaded. Fields without a
+/// comment are the snapshot's (or its `diag`'s) of the same name.
+#[derive(Debug, Default)]
+pub struct PlayerHud {
+    pub current_fp: u32,
+    pub max_fp: u32,
+    pub unlocked_magic_slots: u32,
+    pub active_raw_slot: i32,
+    pub active_quick_raw_slot: i32,
+    pub attuned_spells: Vec<AttunedSpellInfo>,
+    pub equipped_consumables: Vec<EquippedConsumableInfo>,
+    pub recent_weapons: Vec<HardswapWeaponInfo>,
+    /// The state machine's pad states after the tick's step.
+    pub pad_states: PerPad<PadRuntimeState>,
+    /// `CastStateMachine::charge_locked_pad`.
+    pub charge_locked_pad: Option<PadSide>,
+    pub last_touch: PerPad<Option<Instant>>,
+    pub slot2_reserved: bool,
+    pub active: Option<(PadSide, PadActionTarget)>,
+    pub hardswap_lockout: Option<&'static str>,
+    pub active_cast_charge_locked: bool,
+    /// `CastStateMachine::active_charge_progress`; shown only while `active_cast_charge_locked`.
+    pub charge_progress: f32,
+    pub allow_polling: bool,
+    pub stance: WeaponStance,
+    pub right_weapon_id: i32,
+    pub left_weapon_id: i32,
+    pub right_catalyst: CatalystCapabilities,
+    pub left_catalyst: CatalystCapabilities,
+    pub vidx: InputIndices,
+    pub sprint_state: SprintState,
+    pub last_cast_summary: String,
+}
+
 impl HudSnapshot {
+    /// Assembles the snapshot of one game tick. With no player loaded (`player` is `None`) the
+    /// loadout lists are empty, the player values are at their defaults and each pad shows only
+    /// its raw sample and peak pressure.
+    pub fn assemble(tick: TickHud, player: Option<PlayerHud>) -> Self {
+        let in_game = player.is_some();
+        let p = player.unwrap_or_default();
+        let pads = PerPad::from_fn(|side| {
+            let mut state = p.pad_states[side];
+            if !in_game {
+                state.sample = tick.input.pads[side];
+            }
+            PadHud {
+                state,
+                charge_locked: p.charge_locked_pad == Some(side),
+                peak_pressure: tick.peak_pressure[side],
+                last_touch: p.last_touch[side],
+            }
+        });
+        Self {
+            in_game,
+            hid_attached: tick.hid.open_devices > 0,
+            controller_connected: tick.input.connected,
+            current_fp: p.current_fp,
+            max_fp: p.max_fp,
+            unlocked_magic_slots: p.unlocked_magic_slots,
+            active_raw_slot: p.active_raw_slot,
+            attuned_spells: p.attuned_spells,
+            active_quick_raw_slot: p.active_quick_raw_slot,
+            equipped_consumables: p.equipped_consumables,
+            recent_weapons: p.recent_weapons,
+            pads,
+            wheels: tick.wheels,
+            wheel_config: tick.wheel_config,
+            slot2_reserved: p.slot2_reserved,
+            active: p.active,
+            hardswap_lockout: p.hardswap_lockout,
+            active_cast_charge_locked: p.active_cast_charge_locked,
+            active_cast_charge_progress: if p.active_cast_charge_locked {
+                p.charge_progress
+            } else {
+                0.0
+            },
+            diag: DiagnosticsInfo {
+                allow_polling: p.allow_polling,
+                stance: p.stance,
+                right_weapon_id: p.right_weapon_id,
+                left_weapon_id: p.left_weapon_id,
+                right_catalyst: p.right_catalyst,
+                left_catalyst: p.left_catalyst,
+                vidx: p.vidx,
+                back_paddles: tick.input.back_paddles,
+                raw_buttons: tick.input.raw_buttons,
+                sprint_state: p.sprint_state,
+                goods_names_loaded: tick.goods_names_loaded,
+                weapon_names_loaded: tick.weapon_names_loaded,
+                hardswap_ready: tick.hardswap_ready,
+                hardswap_status: tick.hardswap_status,
+                last_cast_summary: p.last_cast_summary,
+                hid: tick.hid,
+            },
+        }
+    }
+
     /// The compacted slot index `side`'s wheel of `category` is acting on (casting, using or
     /// swapping), if any.
     pub fn acting_slot(&self, side: PadSide, category: PadCategory) -> Option<usize> {
@@ -191,38 +343,98 @@ impl HudSnapshot {
     }
 }
 
+/// A test action queued from the settings panel's Diagnostics lists for the game task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManualTest {
+    /// Cast the attuned spell at this compacted index.
+    Cast(usize),
+    /// Use the Quick Item at this compacted index.
+    UseItem(usize),
+    /// Equip the weapon instance with this `GaitemHandle` in the given hand.
+    Hardswap { gaitem_handle: u32, is_right_hand: bool },
+}
+
+/// Fewest frames a Diagnostics test press is held, whatever `min_cast_pulse_frames` is.
+pub const MIN_MANUAL_PULSE_FRAMES: u8 = 4;
+
+/// A Diagnostics test cast or item use, replayed by the game task as a press held for a few
+/// frames. It does not go through the state machine, whose actions are off while the settings
+/// panel (where the test buttons are) is open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ManualPulse {
+    target: PadActionTarget,
+    frames_left: u8,
+    first: bool,
+}
+
+impl ManualPulse {
+    pub fn new(target: PadActionTarget, min_cast_pulse_frames: u8) -> Self {
+        Self {
+            target,
+            frames_left: min_cast_pulse_frames.max(MIN_MANUAL_PULSE_FRAMES),
+            first: true,
+        }
+    }
+
+    /// This frame's press of `pulse` while it has frames left: attributed to the Right pad, and
+    /// a new press on its first frame. A call with no frames left, or while the game is not
+    /// polling the pad, clears `pulse` and returns `None`.
+    pub fn next_frame(pulse: &mut Option<Self>, allow_polling: bool) -> Option<CastIntent> {
+        let Some(running) = pulse.as_mut().filter(|p| p.frames_left > 0 && allow_polling) else {
+            *pulse = None;
+            return None;
+        };
+        running.frames_left -= 1;
+        Some(CastIntent {
+            source_pad: PadSide::Right,
+            target: running.target,
+            is_new_press: std::mem::take(&mut running.first),
+            is_charge_locked: false,
+            charge_lock_engaged: false,
+        })
+    }
+}
+
+/// Drops the frame's action because it cannot run (no usable catalyst, an empty item, a refused
+/// hardswap). An action of the state machine cancels its cast; a manual test pulse ends. Returns
+/// whether it was the state machine's, which is when the "blocked" haptic cue plays.
+pub fn reject_action(
+    from_state_machine: bool,
+    sm: &mut CastStateMachine,
+    manual_pulse: &mut Option<ManualPulse>,
+) -> bool {
+    if from_state_machine {
+        sm.cancel_active_cast();
+    } else {
+        *manual_pulse = None;
+    }
+    from_state_machine
+}
+
 /// Live in-process HID reader state updated by the background HID reader threads.
 #[derive(Debug, Clone)]
 pub struct LiveHidState {
-    pub backend: String,
-    pub open_device_count: usize,
+    pub diag: HidDiag,
     pub state: TouchpadState,
     pub last_report_at: Option<Instant>,
-    pub total_reports: u64,
-    pub last_report_id: Option<u8>,
-    pub last_error: Option<String>,
     pub active_target: Option<ActiveHapticTarget>,
     /// Changes every time ownership is claimed or released, so a reader of `state` can tell
     /// one owner's samples from the next owner's (`frame_input`).
     pub owner_generation: u64,
-    pub haptics_ok: bool,
-    pub haptics_status: String,
 }
 
 impl Default for LiveHidState {
     fn default() -> Self {
         Self {
-            backend: "Scanning...".to_string(),
-            open_device_count: 0,
+            diag: HidDiag {
+                backend: "Scanning...".into(),
+                haptics_status: HAPTICS_IDLE,
+                ..HidDiag::default()
+            },
             state: TouchpadState::default(),
             last_report_at: None,
-            total_reports: 0,
-            last_report_id: None,
-            last_error: None,
             active_target: None,
             owner_generation: 0,
-            haptics_ok: false,
-            haptics_status: HAPTICS_IDLE.to_string(),
         }
     }
 }
@@ -285,7 +497,7 @@ impl LiveHidState {
     /// Records that the reader for `path` exited, leaving `remaining` readers open, and
     /// releases ownership if that reader was the owner's.
     pub fn reader_exited(&mut self, path: &str, remaining: usize) -> HidEffect {
-        self.open_device_count = remaining;
+        self.diag.open_devices = remaining;
         if self.owns(path) {
             self.release_owner()
         } else {
@@ -514,18 +726,17 @@ pub struct SharedState {
     pub config: Mutex<ModConfig>,
     pub hid: Mutex<LiveHidState>,
     pub hud: Mutex<HudSnapshot>,
-    /// Native localized `GoodsName` FMG entries loaded asynchronously on startup.
-    pub goods_names: RwLock<BTreeMap<i32, String>>,
-    /// Native localized `WeaponName` FMG entries loaded asynchronously on startup.
-    pub weapon_names: RwLock<BTreeMap<i32, String>>,
+    /// Native localized `GoodsName` FMG entries, set once by the startup loader thread. Read
+    /// them through [`SharedState::goods_names`].
+    pub goods_names: OnceLock<BTreeMap<i32, String>>,
+    /// Native localized `WeaponName` FMG entries, set once by the startup loader thread. Read
+    /// them through [`SharedState::weapon_names`].
+    pub weapon_names: OnceLock<BTreeMap<i32, String>>,
     /// True while the user has the interactive Page Up settings window open.
     pub settings_open: AtomicBool,
-    /// Optional manual test-cast triggered from the Page Up diagnostics panel (`compacted_spell_idx`).
-    pub manual_test_cast: Mutex<Option<usize>>,
-    /// Optional manual test Quick Item use triggered from the Page Up diagnostics panel (`compacted_item_idx`).
-    pub manual_test_item: Mutex<Option<usize>>,
-    /// Optional manual test Hardswap triggered from Diagnostics (`(gaitem_handle, is_right_hand)`).
-    pub manual_test_hardswap: Mutex<Option<(u32, bool)>>,
+    /// The test action last clicked in the Page Up diagnostics panel, until the game task takes
+    /// it.
+    pub manual_test: Mutex<Option<ManualTest>>,
     /// One-shot flag set from Page Up settings to clear peak pressure calibration readouts.
     pub reset_peak_pressure: AtomicBool,
     /// Set by `GameFlowStep` and consumed by `ChrIns_PreBehaviorSafe` to drive native sprinting
@@ -547,18 +758,26 @@ impl SharedState {
             config: Mutex::new(config),
             hid: Mutex::new(LiveHidState::default()),
             hud: Mutex::new(HudSnapshot::default()),
-            goods_names: RwLock::new(BTreeMap::new()),
-            weapon_names: RwLock::new(BTreeMap::new()),
+            goods_names: OnceLock::new(),
+            weapon_names: OnceLock::new(),
             settings_open: AtomicBool::new(false),
-            manual_test_cast: Mutex::new(None),
-            manual_test_item: Mutex::new(None),
-            manual_test_hardswap: Mutex::new(None),
+            manual_test: Mutex::new(None),
             reset_peak_pressure: AtomicBool::new(false),
             sprint_dash_active: AtomicBool::new(false),
             sprint_suppress_sp_move: AtomicBool::new(false),
             haptic_tx,
             haptic_rx: Mutex::new(Some(haptic_rx)),
         })
+    }
+
+    /// The native `GoodsName` table (items and spells); empty until the loader has published it.
+    pub fn goods_names(&self) -> &BTreeMap<i32, String> {
+        self.goods_names.get().unwrap_or(&NO_NAMES)
+    }
+
+    /// The native `WeaponName` table; empty until the loader has published it.
+    pub fn weapon_names(&self) -> &BTreeMap<i32, String> {
+        self.weapon_names.get().unwrap_or(&NO_NAMES)
     }
 
     /// Takes the receiving end of the non-blocking haptic queue (called once by the HID module).
@@ -575,7 +794,7 @@ impl SharedState {
         strength: f32,
         generation: Option<u64>,
     ) {
-        if !strength.is_finite() || strength <= 0.001 {
+        if !strength.is_finite() || strength <= MIN_HAPTIC_STRENGTH {
             return;
         }
         let _ = self.haptic_tx.try_send(HapticMessage::Trigger(HapticRequest {
@@ -606,9 +825,7 @@ impl SharedState {
 #[cfg(test)]
 mod tests {
     use er_sc_core::triton::{PID_STEAM_DECK, PID_TRITON_PUCK, PID_TRITON_WIRED};
-    use er_sc_core::{
-        CastStateMachine, PadSample, StepInput, TriggerMode, WheelCounts, plan_wheels,
-    };
+    use er_sc_core::{PadSample, StepInput, TriggerMode, WheelCounts, plan_wheels};
 
     use super::*;
 
@@ -757,12 +974,12 @@ mod tests {
         let _ = hid.apply_report(&a, held(1), t0);
 
         assert_eq!(hid.reader_exited("b", 4), HidEffect::None);
-        assert_eq!(hid.open_device_count, 4);
+        assert_eq!(hid.diag.open_devices, 4);
         assert_eq!(owner_path(&hid), Some("a"));
         assert!(hid.state.connected);
 
         assert_eq!(hid.reader_exited("a", 3), HidEffect::Disconnect);
-        assert_eq!(hid.open_device_count, 3);
+        assert_eq!(hid.diag.open_devices, 3);
         assert_eq!(hid.active_target, None);
         // Everything is cleared, paddles included.
         assert_eq!(hid.state, TouchpadState::default());
@@ -917,6 +1134,214 @@ mod tests {
         hud.active = Some((PadSide::Left, weapon));
         assert_eq!(hud.acting_slot(PadSide::Left, PadCategory::Hardswaps), Some(2));
         assert_eq!(hud.acting_slot(PadSide::Left, PadCategory::Spells), None);
+    }
+
+    /// A tick with a connected controller whose right pad is touched over a wheel zone.
+    fn hud_tick() -> TickHud {
+        let cfg = StateConfig::default();
+        let touching = PadSample { touched: true, y: -0.8, pressure: 0.3, ..PadSample::default() };
+        TickHud {
+            input: TouchpadState {
+                connected: true,
+                pads: PerPad { left: PadSample::default(), right: touching },
+                back_paddles: BackPaddles { r4: true, ..BackPaddles::default() },
+                raw_buttons: 0x40,
+            },
+            hid: HidDiag { backend: "Wine-hidraw".into(), open_devices: 2, ..HidDiag::default() },
+            wheels: plan_wheels(&cfg, WheelCounts { spells: 4, ..WheelCounts::default() }, false),
+            wheel_config: cfg,
+            peak_pressure: PerPad { left: 0.0, right: 0.7 },
+            goods_names_loaded: 11,
+            weapon_names_loaded: 22,
+            hardswap_ready: true,
+            hardswap_status: "Ready".to_string(),
+        }
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn snapshot_without_a_player_keeps_the_tick_data_and_only_the_raw_pad_samples() {
+        let tick = hud_tick();
+        let (input, wheels) = (tick.input, tick.wheels.clone());
+        let snap = HudSnapshot::assemble(tick, None);
+
+        assert!(!snap.in_game);
+        assert!(snap.hid_attached && snap.controller_connected);
+        assert!(snap.attuned_spells.is_empty());
+        assert!(snap.equipped_consumables.is_empty() && snap.recent_weapons.is_empty());
+        assert_eq!(snap.active, None);
+        assert_eq!(snap.wheels, wheels);
+        let right = &snap.pads.right;
+        assert_eq!(right.state.sample, input.pads.right);
+        assert_eq!((right.state.hovered_zone, right.last_touch), (None, None));
+        assert_eq!((right.peak_pressure, right.charge_locked), (0.7, false));
+        assert_eq!(snap.diag.back_paddles, input.back_paddles);
+        assert_eq!(snap.diag.raw_buttons, 0x40);
+        assert_eq!(&*snap.diag.hid.backend, "Wine-hidraw");
+        assert_eq!((snap.diag.goods_names_loaded, snap.diag.weapon_names_loaded), (11, 22));
+        assert!(snap.diag.hardswap_ready);
+        assert_eq!(snap.diag.hardswap_status, "Ready");
+        assert_eq!(snap.diag.last_cast_summary, "");
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn snapshot_with_a_player_shows_the_state_machine_pads_and_gates_charge_progress() {
+        let tick = hud_tick();
+        let mut sm = CastStateMachine::new();
+        let frame = StepInput {
+            touchpad: &tick.input,
+            cfg: &tick.wheel_config,
+            wheels: &tick.wheels,
+            actions_enabled: true,
+            dt_ms: 1000.0 / 60.0,
+        };
+        let _ = sm.step(frame, |_| false);
+        let touched_at = Instant::now();
+        let player = |active_cast_charge_locked| PlayerHud {
+            current_fp: 80,
+            max_fp: 120,
+            unlocked_magic_slots: 9,
+            active_raw_slot: 3,
+            active_quick_raw_slot: 7,
+            right_weapon_id: 33_000_000,
+            left_weapon_id: 34_000_000,
+            right_catalyst: CatalystCapabilities { can_sorcery: true, ..Default::default() },
+            pad_states: sm.pads,
+            charge_locked_pad: Some(PadSide::Right),
+            last_touch: PerPad { left: None, right: Some(touched_at) },
+            active: Some((PadSide::Right, PadActionTarget::Spell(0))),
+            active_cast_charge_locked,
+            charge_progress: 0.4,
+            allow_polling: true,
+            last_cast_summary: "Glintstone Pebble (slot 1, R1)".to_string(),
+            ..PlayerHud::default()
+        };
+
+        let snap = HudSnapshot::assemble(hud_tick(), Some(player(true)));
+        assert!(snap.in_game);
+        assert_eq!((snap.current_fp, snap.max_fp, snap.unlocked_magic_slots), (80, 120, 9));
+        assert_eq!((snap.active_raw_slot, snap.active_quick_raw_slot), (3, 7));
+        let diag = &snap.diag;
+        assert_eq!((diag.right_weapon_id, diag.left_weapon_id), (33_000_000, 34_000_000));
+        assert!(diag.right_catalyst.can_sorcery && !diag.left_catalyst.can_sorcery);
+        assert!(snap.pads.right.state.hovered_zone.is_some());
+        assert_eq!(snap.pads.right.last_touch, Some(touched_at));
+        assert!(snap.pads.right.charge_locked && !snap.pads.left.charge_locked);
+        assert_eq!(snap.acting_slot(PadSide::Right, PadCategory::Spells), Some(0));
+        assert_eq!(snap.active_cast_charge_progress, 0.4);
+        assert!(snap.diag.allow_polling);
+        assert_eq!(snap.diag.last_cast_summary, "Glintstone Pebble (slot 1, R1)");
+
+        // Progress of a charge that is not the active cast's is not shown.
+        let snap = HudSnapshot::assemble(hud_tick(), Some(player(false)));
+        assert_eq!(snap.active_cast_charge_progress, 0.0);
+
+        // No reader thread open: attached is derived from the HID status.
+        let no_reader = TickHud { hid: HidDiag::default(), ..hud_tick() };
+        assert!(!HudSnapshot::assemble(no_reader, Some(player(false))).hid_attached);
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn mouse_button_index_accepts_only_codes_of_the_button_states_the_game_reads() {
+        for (code, index) in [
+            (i32::MIN, None),
+            // The map's "unassigned" value.
+            (-1, None),
+            (0, None),
+            (80, None),
+            (1000, None),
+            (1001, Some(1)),
+            (1080, Some(80)),
+            (1081, None),
+            (i32::MAX, None),
+        ] {
+            assert_eq!(mouse_button_index(code), index, "code {code}");
+        }
+    }
+
+    /// Runs `pulse` with the game polling the pad until it ends; one intent per frame.
+    fn pulse_frames(mut pulse: Option<ManualPulse>) -> Vec<CastIntent> {
+        std::iter::from_fn(|| ManualPulse::next_frame(&mut pulse, true)).collect()
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn manual_pulse_is_one_new_press_held_for_the_configured_frames_but_at_least_the_minimum() {
+        let target = PadActionTarget::Consumable(3);
+        for (min_cast_pulse_frames, held) in [(0, 4), (4, 4), (9, 9)] {
+            let frames = pulse_frames(Some(ManualPulse::new(target, min_cast_pulse_frames)));
+            assert_eq!(frames.len(), held, "min_cast_pulse_frames {min_cast_pulse_frames}");
+            for (frame, intent) in frames.into_iter().enumerate() {
+                let expected = CastIntent {
+                    source_pad: PadSide::Right,
+                    target,
+                    is_new_press: frame == 0,
+                    is_charge_locked: false,
+                    charge_lock_engaged: false,
+                };
+                assert_eq!(intent, expected, "frame {frame}");
+            }
+        }
+        assert!(pulse_frames(None).is_empty());
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn manual_pulse_ends_for_good_once_the_game_stops_polling_the_pad() {
+        let armed = Some(ManualPulse::new(PadActionTarget::Spell(0), 4));
+
+        let mut pulse = armed;
+        assert!(ManualPulse::next_frame(&mut pulse, true).is_some());
+        assert_eq!(ManualPulse::next_frame(&mut pulse, false), None);
+        assert_eq!(pulse, None);
+        assert_eq!(ManualPulse::next_frame(&mut pulse, true), None);
+
+        // Queued while the game is not polling: dropped without ever pressing.
+        let mut pulse = armed;
+        assert_eq!(ManualPulse::next_frame(&mut pulse, false), None);
+        assert_eq!(pulse, None);
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn reject_action_stops_the_source_of_the_action_and_leaves_the_other_running() {
+        let cfg = StateConfig::default();
+        let wheels = plan_wheels(&cfg, WheelCounts { spells: 4, ..WheelCounts::default() }, false);
+        let clicking = TouchpadState {
+            connected: true,
+            pads: PerPad {
+                left: PadSample::default(),
+                right: PadSample { touched: true, clicked: true, y: -0.8, pressure: 1.0, x: 0.0 },
+            },
+            ..TouchpadState::default()
+        };
+        let step = |sm: &mut CastStateMachine| {
+            let frame = StepInput {
+                touchpad: &clicking,
+                cfg: &cfg,
+                wheels: &wheels,
+                actions_enabled: true,
+                dt_ms: 1000.0 / 60.0,
+            };
+            sm.step(frame, |_| false)
+        };
+        // A held click keeps its cast button held frame after frame.
+        let mut sm = CastStateMachine::new();
+        assert!(step(&mut sm).is_some());
+        assert!(step(&mut sm).is_some());
+        let armed = Some(ManualPulse::new(PadActionTarget::Spell(1), 4));
+
+        let mut pulse = armed;
+        assert!(!reject_action(false, &mut sm, &mut pulse));
+        assert_eq!(pulse, None);
+        assert!(step(&mut sm).is_some(), "a rejected test pulse must not cancel the pad's cast");
+
+        let mut pulse = armed;
+        assert!(reject_action(true, &mut sm, &mut pulse));
+        assert_eq!(pulse, armed, "a rejected pad cast must not end a queued test pulse");
+        assert_eq!(step(&mut sm), None, "the click still held must not cast again");
     }
 
     // Bugs caught: 0, False positives: 0

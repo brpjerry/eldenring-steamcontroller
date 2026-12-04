@@ -33,7 +33,7 @@ use crate::config::{ModConfig, should_flush_auto_save};
 use crate::icons::IconTextureManager;
 use crate::items::EquippedConsumableInfo;
 use crate::spells::{AttunedSpellInfo, SpellSchool};
-use crate::state::{HudSnapshot, SharedState};
+use crate::state::{HudSnapshot, ManualTest, SharedState};
 use crate::weapons::HardswapWeaponInfo;
 
 const NO_MOUSEMOVE_SENTINEL: u64 = u64::MAX;
@@ -718,12 +718,12 @@ impl SpellWheelOverlay {
                 ui.same_line();
             }
         }
-        let status_color = if snap.diag.hid_haptics_ok {
+        let status_color = if snap.diag.hid.haptics_ok {
             PANEL_OK
         } else {
             PANEL_WAITING
         };
-        ui.text_colored(status_color, &snap.diag.hid_haptics_status);
+        ui.text_colored(status_color, snap.diag.hid.haptics_status);
     }
 
     fn overlay_section(&mut self, p: &mut Panel<'_>, cfg: &mut ModConfig) {
@@ -845,16 +845,16 @@ impl SpellWheelOverlay {
         }
         ui.text(format!(
             "In-Game: {} | Polling: {} | HID Reports: {}",
-            snap.diag.in_game, snap.diag.allow_polling, snap.diag.hid_reports_rx
+            snap.in_game, snap.diag.allow_polling, snap.diag.hid.reports_rx
         ));
         ui.text(format!(
             "HID Backend: {} | Open: {} | Last Report ID: {:?}",
-            snap.diag.hid_backend,
-            snap.diag.hid_open_devices,
-            snap.diag.hid_last_report_id.map(|id| format!("0x{id:02x}")),
+            snap.diag.hid.backend,
+            snap.diag.hid.open_devices,
+            snap.diag.hid.last_report_id.map(|id| format!("0x{id:02x}")),
         ));
-        ui.text(format!("Haptics: {}", snap.diag.hid_haptics_status));
-        if let Some(ref err) = snap.diag.hid_last_error {
+        ui.text(format!("Haptics: {}", snap.diag.hid.haptics_status));
+        if let Some(ref err) = snap.diag.hid.last_error {
             ui.text_colored(PANEL_ERROR, format!("Last HID Err: {err}"));
         }
         ui.text(format!(
@@ -894,12 +894,12 @@ impl SpellWheelOverlay {
         };
         ui.text(format!(
             "Input Idx: R1={} R2={} L1={} L2={} Use={} Dodge={}",
-            fmt_vidx(snap.diag.attack_vidx),
-            fmt_vidx(snap.diag.strong_attack_vidx),
-            fmt_vidx(snap.diag.guard_vidx),
-            fmt_vidx(snap.diag.skill_vidx),
-            fmt_vidx(snap.diag.use_item_vidx),
-            fmt_vidx(snap.diag.backstep_vidx),
+            fmt_vidx(snap.diag.vidx.attack),
+            fmt_vidx(snap.diag.vidx.strong_attack),
+            fmt_vidx(snap.diag.vidx.guard),
+            fmt_vidx(snap.diag.vidx.skill),
+            fmt_vidx(snap.diag.vidx.use_item),
+            fmt_vidx(snap.diag.vidx.backstep),
         ));
         ui.text(format!(
             "Back Paddles: L4={} L5={} R4={} R5={} (raw 0x{:08x}) | Sprint: {}",
@@ -962,7 +962,8 @@ impl SpellWheelOverlay {
                 spell.fp_cost
             ));
             let index = spell.compact_index;
-            test_button(ui, format!("Cast##{index}"), &self.shared.manual_test_cast, index);
+            let queue = &self.shared.manual_test;
+            test_button(ui, format!("Cast##{index}"), queue, ManualTest::Cast(index));
         }
 
         if !snap.equipped_consumables.is_empty() {
@@ -1008,7 +1009,8 @@ impl SpellWheelOverlay {
                     fp_tag,
                 ));
                 let index = item.compact_index;
-                test_button(ui, format!("Use##item_{index}"), &self.shared.manual_test_item, index);
+                let queue = &self.shared.manual_test;
+                test_button(ui, format!("Use##item_{index}"), queue, ManualTest::UseItem(index));
             }
         }
 
@@ -1037,10 +1039,11 @@ impl SpellWheelOverlay {
                     wep.name,
                 ));
                 if snap.diag.hardswap_ready {
-                    let (index, handle) = (wep.compact_index, wep.gaitem_handle);
-                    let queue = &self.shared.manual_test_hardswap;
-                    test_button(ui, format!("Equip RH##wep_r_{index}"), queue, (handle, true));
-                    test_button(ui, format!("Equip LH##wep_l_{index}"), queue, (handle, false));
+                    let (index, gaitem_handle) = (wep.compact_index, wep.gaitem_handle);
+                    let queue = &self.shared.manual_test;
+                    let to = |is_right_hand| ManualTest::Hardswap { gaitem_handle, is_right_hand };
+                    test_button(ui, format!("Equip RH##wep_r_{index}"), queue, to(true));
+                    test_button(ui, format!("Equip LH##wep_l_{index}"), queue, to(false));
                 }
             }
         }
@@ -1196,15 +1199,15 @@ fn settings_status_header(ui: &Ui, snap: &HudSnapshot) {
     let status_text = if snap.controller_connected {
         format!(
             "HID: {} ({} iface) | Steam Controller: Active",
-            snap.diag.hid_backend, snap.diag.hid_open_devices
+            snap.diag.hid.backend, snap.diag.hid.open_devices
         )
     } else if snap.hid_attached {
         format!(
             "HID: {} ({} iface) | Waiting for controller state...",
-            snap.diag.hid_backend, snap.diag.hid_open_devices
+            snap.diag.hid.backend, snap.diag.hid.open_devices
         )
     } else {
-        format!("HID: {} (no Steam Controller open)", snap.diag.hid_backend)
+        format!("HID: {} (no Steam Controller open)", snap.diag.hid.backend)
     };
     ui.text_colored(status_col, status_text);
     ui.separator();
@@ -1251,8 +1254,8 @@ fn movement_section(p: &mut Panel<'_>, cfg: &mut ModConfig) {
     }
 }
 
-/// A small button on the current line that queues `action` as a manual test action.
-fn test_button<T>(ui: &Ui, label: String, queue: &Mutex<Option<T>>, action: T) {
+/// A small button on the current line that queues `action` as the manual test action.
+fn test_button(ui: &Ui, label: String, queue: &Mutex<Option<ManualTest>>, action: ManualTest) {
     ui.same_line();
     if ui.small_button(label)
         && let Ok(mut queued) = queue.lock()

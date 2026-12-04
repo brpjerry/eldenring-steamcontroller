@@ -14,8 +14,6 @@ pub struct AttunedSpellInfo {
     pub compact_index: usize,
     /// True index inside `EquipMagicData.entries[14]` (written to `selected_slot`).
     pub raw_slot_index: usize,
-    /// `MAGIC_PARAM_ST` / `EQUIP_PARAM_GOODS_ST` row ID.
-    pub param_id: i32,
     /// Native menu icon ID (`EQUIP_PARAM_GOODS_ST::icon_id`, matching `MENU_Knowledge_XXXXX`).
     pub icon_id: Option<u16>,
     /// Display name for the overlay.
@@ -26,8 +24,6 @@ pub struct AttunedSpellInfo {
     pub fp_cost: i16,
     /// Whether this spell has a charged cast cost (`mp_charge > 0`).
     pub chargeable: bool,
-    /// Memory slots occupied (1..=3).
-    pub slot_length: u8,
     /// Whether the player currently has enough FP to cast this spell.
     pub has_enough_fp: bool,
 }

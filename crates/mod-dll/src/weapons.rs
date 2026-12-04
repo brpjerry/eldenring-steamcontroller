@@ -45,10 +45,6 @@ pub struct HardswapWeaponInfo {
     pub inventory_slot: u32,
     /// Unique `GaitemHandle` preserving upgrade level, affinity, and Ash of War.
     pub gaitem_handle: u32,
-    /// Raw `ItemId` value.
-    pub item_id: u32,
-    /// Weapon parameter ID (`item_id & 0x0FFF_FFFF`, including affinity & upgrade offset).
-    pub param_id: u32,
     /// Acquisition order sort ID (`EquipInventoryDataListEntry.sort_id`; higher = more recent).
     pub sort_id: u32,
     /// Native `00_solo` icon ID (`EQUIP_PARAM_WEAPON_ST::icon_id`).

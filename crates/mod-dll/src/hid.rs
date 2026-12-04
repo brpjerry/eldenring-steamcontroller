@@ -163,8 +163,8 @@ pub fn spawn_hid_reader(shared: Arc<SharedState>) {
                     // Published under the slots lock (as reader exits are), so the count
                     // always reflects the latest slot change.
                     if let Ok(mut hid) = shared.hid.lock() {
-                        hid.backend = backend_name;
-                        hid.open_device_count = open_count;
+                        hid.diag.backend = backend_name.into();
+                        hid.diag.open_devices = open_count;
                     }
                     let next_retry = slots_guard
                         .values()
@@ -232,7 +232,7 @@ fn spawn_device_reader(
                 // for this path until the exit is published, so the exit never resets state
                 // the replacement wrote.
                 let effect = shared.hid.lock().map_or(HidEffect::None, |mut hid| {
-                    hid.last_error = Some(format!("{path}: {err}"));
+                    hid.diag.last_error = Some(format!("{path}: {err}").into());
                     hid.reader_exited(path, remaining)
                 });
                 (error_changed, effect)
@@ -270,7 +270,7 @@ fn run_device_read_loop(
     );
 
     if let Ok(mut hid) = shared.hid.lock() {
-        hid.last_error = None;
+        hid.diag.last_error = None;
     }
 
     // Unbuffered: each `read` returns exactly one report.
@@ -301,8 +301,8 @@ fn run_device_read_loop(
 
         let now = Instant::now();
         let effect = shared.hid.lock().map_or(HidEffect::None, |mut hid| {
-            hid.total_reports = hid.total_reports.saturating_add(1);
-            hid.last_report_id = report_id(&buf[..n]);
+            hid.diag.reports_rx = hid.diag.reports_rx.saturating_add(1);
+            hid.diag.last_report_id = report_id(&buf[..n]);
             hid.apply_report(&dev.target, parsed, now)
         });
         shared.send_hid_effect(effect);
@@ -563,8 +563,7 @@ fn spawn_haptic_worker(shared: Arc<SharedState>) {
                 if writer.status() != published {
                     published = writer.status();
                     if let Ok(mut hid) = shared.hid.lock() {
-                        hid.haptics_ok = published.0;
-                        hid.haptics_status = published.1.to_string();
+                        (hid.diag.haptics_ok, hid.diag.haptics_status) = published;
                     }
                 }
             }
