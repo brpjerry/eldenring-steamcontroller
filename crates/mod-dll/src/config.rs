@@ -136,13 +136,23 @@ impl Default for ModConfig {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
-struct LegacyPadProbe {
+struct LegacyOverlayProbe {
+    spell_anchor_x: Option<toml::Value>,
+    spell_anchor_y: Option<toml::Value>,
+    shared_anchor_x: Option<f32>,
+    shared_anchor_y: Option<f32>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct LegacyKeyProbe {
     right_pad_assignment: Option<toml::Value>,
     left_pad_assignment: Option<toml::Value>,
     split_order: Option<String>,
     secondary_pad_enabled: Option<bool>,
     rotate_spell_zones_half_step: Option<toml::Value>,
     rotate_zones_half_step: Option<bool>,
+    overlay: Option<LegacyOverlayProbe>,
 }
 
 impl ModConfig {
@@ -198,11 +208,11 @@ impl ModConfig {
     }
 
     /// Parses a TOML config string, automatically migrating legacy `split_order`,
-    /// `secondary_pad_enabled`, and `rotate_zones_half_step` keys when the newer
-    /// per-pad keys are not present.
+    /// `secondary_pad_enabled`, `rotate_zones_half_step`, and `overlay.shared_anchor_x/y`
+    /// keys when the newer keys are not present.
     pub fn from_toml_str(contents: &str) -> Result<Self, String> {
         let mut cfg: Self = toml::from_str(contents).map_err(|e| e.to_string())?;
-        if let Ok(probe) = toml::from_str::<LegacyPadProbe>(contents) {
+        if let Ok(probe) = toml::from_str::<LegacyKeyProbe>(contents) {
             if probe.right_pad_assignment.is_none()
                 && probe.left_pad_assignment.is_none()
                 && (probe.split_order.is_some() || probe.secondary_pad_enabled.is_some())
@@ -222,6 +232,18 @@ impl ModConfig {
                 && let Some(legacy_rot) = probe.rotate_zones_half_step
             {
                 cfg.rotate_spell_zones_half_step = legacy_rot;
+            }
+            if let Some(ov) = probe.overlay {
+                if ov.spell_anchor_x.is_none()
+                    && let Some(legacy_x) = ov.shared_anchor_x
+                {
+                    cfg.overlay.spell_anchor_x = legacy_x;
+                }
+                if ov.spell_anchor_y.is_none()
+                    && let Some(legacy_y) = ov.shared_anchor_y
+                {
+                    cfg.overlay.spell_anchor_y = legacy_y;
+                }
             }
         }
         Ok(cfg)
@@ -266,17 +288,21 @@ pub struct OverlayConfig {
     /// Center deadzone fill and `R`/`L` emblem alpha multiplier (`0.0..=1.0`, default `0.0`
     /// so Elden Ring's native active spell slot shows cleanly through the deadzone center).
     pub center_opacity: f32,
-    /// Shared normalized screen anchor `(x, y)` in `0.0..1.0` used when `always_show == false`.
+    /// Normalized screen anchor `(x, y)` in `0.0..1.0` for Spell wheels when `always_show == false`.
     /// Defaults to the center of Elden Ring's stock 16:9 bottom-left top spell slot.
-    pub shared_anchor_x: f32,
-    pub shared_anchor_y: f32,
+    pub spell_anchor_x: f32,
+    pub spell_anchor_y: f32,
+    /// Normalized screen anchor `(x, y)` in `0.0..1.0` for Consumable wheels when `always_show == false`.
+    /// Defaults to the center of Elden Ring's stock 16:9 bottom-left bottom Quick Item slot.
+    pub consumable_anchor_x: f32,
+    pub consumable_anchor_y: f32,
     /// Normalized screen anchor `(x, y)` in `0.0..1.0` for the Right pad when `always_show == true`.
     pub right_anchor_x: f32,
     pub right_anchor_y: f32,
     /// Normalized screen anchor `(x, y)` in `0.0..1.0` for the Left pad when `always_show == true`.
     pub left_anchor_x: f32,
     pub left_anchor_y: f32,
-    /// Show FP cost pill on each spell slice.
+    /// Show FP cost / item quantity pill on each slice.
     pub show_fp_cost: bool,
     /// Show slot numbers and direction labels (`#1`, etc.).
     pub show_slot_badges: bool,
@@ -292,8 +318,10 @@ impl Default for OverlayConfig {
             pad_corner_ratio: DEFAULT_TRACKPAD_CORNER_RATIO,
             opacity: 0.92,
             center_opacity: 0.0,
-            shared_anchor_x: 0.097,
-            shared_anchor_y: 0.791,
+            spell_anchor_x: 0.097,
+            spell_anchor_y: 0.791,
+            consumable_anchor_x: 0.097,
+            consumable_anchor_y: 0.900,
             right_anchor_x: 0.78,
             right_anchor_y: 0.62,
             left_anchor_x: 0.22,
@@ -377,14 +405,20 @@ mod tests {
         assert_eq!(cfg.settings_toggle_vk, 0x21);
         assert!((cfg.overlay.wheel_radius_px - 110.0).abs() < 1e-6);
         assert!((cfg.overlay.center_opacity - 0.0).abs() < 1e-6);
-        assert!((cfg.overlay.shared_anchor_x - 0.097).abs() < 1e-6);
-        assert!((cfg.overlay.shared_anchor_y - 0.791).abs() < 1e-6);
+        assert!((cfg.overlay.spell_anchor_x - 0.097).abs() < 1e-6);
+        assert!((cfg.overlay.spell_anchor_y - 0.791).abs() < 1e-6);
+        assert!((cfg.overlay.consumable_anchor_x - 0.097).abs() < 1e-6);
+        assert!((cfg.overlay.consumable_anchor_y - 0.900).abs() < 1e-6);
 
         cfg.right_pad_assignment = PadAssignment::Spells;
         cfg.left_pad_assignment = PadAssignment::Consumables;
         cfg.primary_pad_max_spells = 6;
         cfg.primary_pad_max_consumables = 5;
         cfg.overlay.center_opacity = 0.45;
+        cfg.overlay.spell_anchor_x = 0.111;
+        cfg.overlay.spell_anchor_y = 0.777;
+        cfg.overlay.consumable_anchor_x = 0.105;
+        cfg.overlay.consumable_anchor_y = 0.912;
         cfg.trigger_mode = TriggerMode::HoverOnly;
         cfg.lock_slot1_default_spell = false;
         cfg.lock_slot1_default_consumable = false;
@@ -425,6 +459,10 @@ mod tests {
         assert!(!parsed.haptic_hover_ticks);
         assert!((parsed.haptic_strength - 0.45).abs() < 1e-6);
         assert!((parsed.overlay.center_opacity - 0.45).abs() < 1e-6);
+        assert!((parsed.overlay.spell_anchor_x - 0.111).abs() < 1e-6);
+        assert!((parsed.overlay.spell_anchor_y - 0.777).abs() < 1e-6);
+        assert!((parsed.overlay.consumable_anchor_x - 0.105).abs() < 1e-6);
+        assert!((parsed.overlay.consumable_anchor_y - 0.912).abs() < 1e-6);
         let parsed_state = parsed.to_state_config();
         assert_eq!(parsed_state.trigger_mode, TriggerMode::HoverOnly);
         assert!(!parsed_state.hard_press_charge_enabled);
@@ -532,6 +570,24 @@ mod tests {
         .expect("single new key skips legacy pad migration");
         assert_eq!(m7.left_pad_assignment, PadAssignment::Consumables);
         assert_eq!(m7.right_pad_assignment, PadAssignment::Spells);
+
+        // Legacy overlay.shared_anchor_x/y migrate into spell_anchor_x/y when absent,
+        // while explicit spell_anchor_x/y take precedence.
+        let m8 = ModConfig::from_toml_str(
+            "[overlay]\nshared_anchor_x = 0.145\nshared_anchor_y = 0.805\n",
+        )
+        .expect("legacy shared_anchor should migrate");
+        assert!((m8.overlay.spell_anchor_x - 0.145).abs() < 1e-6);
+        assert!((m8.overlay.spell_anchor_y - 0.805).abs() < 1e-6);
+        assert!((m8.overlay.consumable_anchor_x - 0.097).abs() < 1e-6);
+        assert!((m8.overlay.consumable_anchor_y - 0.900).abs() < 1e-6);
+
+        let m9 = ModConfig::from_toml_str(
+            "[overlay]\nshared_anchor_x = 0.145\nspell_anchor_x = 0.222\nshared_anchor_y = 0.805\n",
+        )
+        .expect("explicit spell_anchor_x should override legacy shared_anchor_x");
+        assert!((m9.overlay.spell_anchor_x - 0.222).abs() < 1e-6);
+        assert!((m9.overlay.spell_anchor_y - 0.805).abs() < 1e-6);
     }
 
     // Bugs caught: 0, False positives: 0
