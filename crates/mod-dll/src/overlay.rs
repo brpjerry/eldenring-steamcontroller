@@ -2493,7 +2493,7 @@ fn draw_slot_content(
     if let Some(tex_id) = icons.texture_for(slot.icon_id()) {
         let usable = slot.can_use();
         let hover_boost = if is_acting {
-            1.06 + 0.03 * pulse
+            er_sc_core::layout::acting_icon_boost(pulse)
         } else if is_hovered {
             1.04
         } else {

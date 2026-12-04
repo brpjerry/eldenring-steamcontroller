@@ -38,8 +38,15 @@ pub const MAX_CENTER_DEADZONE: f32 = 0.75;
 /// deadzone, preventing boundary jitter from flickering between `None` and `Some(zone)`.
 const DEADZONE_RADIAL_HYSTERESIS: f32 = 0.03;
 
-/// Maximum hover/cast pulse scale factor applied to a spell icon (`1.06 + 0.03 * 1.0`).
+/// Maximum hover/cast pulse scale factor applied to a spell icon ([`acting_icon_boost`] at its
+/// peak); [`compute_icon_layout`] reserves room for it.
 pub const MAX_ICON_HOVER_BOOST: f32 = 1.09;
+
+/// Icon scale for an acting (casting / using) slot as `pulse` swings `0.0..=1.0`: from `1.06` up
+/// to [`MAX_ICON_HOVER_BOOST`].
+pub fn acting_icon_boost(pulse: f32) -> f32 {
+    MAX_ICON_HOVER_BOOST - 0.03 * (1.0 - pulse.clamp(0.0, 1.0))
+}
 
 /// Pure per-pad spell icon placement and size budget computed for a pad's zones.
 #[derive(Debug, Clone, PartialEq)]
@@ -278,6 +285,15 @@ impl PadAssignment {
     }
 }
 
+/// Pad that wins ties between the two pads: Left only when it is primary and Right is not.
+pub fn priority_pad(left_assignment: PadAssignment, right_assignment: PadAssignment) -> PadSide {
+    if left_assignment.is_primary() && !right_assignment.is_primary() {
+        PadSide::Left
+    } else {
+        PadSide::Right
+    }
+}
+
 /// Returns the preferred pad for `category` (Primary beats Overflow; ties favor Right),
 /// or `None` if neither pad is assigned to `category`.
 pub fn preferred_pad_for_category(
@@ -288,13 +304,7 @@ pub fn preferred_pad_for_category(
     let r_cat = right_assignment.category() == Some(category);
     let l_cat = left_assignment.category() == Some(category);
     match (r_cat, l_cat) {
-        (true, true) => {
-            if left_assignment.is_primary() && !right_assignment.is_primary() {
-                Some(PadSide::Left)
-            } else {
-                Some(PadSide::Right)
-            }
-        }
+        (true, true) => Some(priority_pad(left_assignment, right_assignment)),
         (true, false) => Some(PadSide::Right),
         (false, true) => Some(PadSide::Left),
         (false, false) => None,
@@ -806,7 +816,7 @@ pub fn select_shared_overlay_pad(
     let right_eligible = !right_assignment.is_disabled() && right.has_items;
     let left_eligible = !left_assignment.is_disabled() && left.has_items;
 
-    let left_first = left_assignment.is_primary() && !right_assignment.is_primary();
+    let left_first = priority_pad(left_assignment, right_assignment) == PadSide::Left;
     let (primary, secondary, p, s, p_elig, s_elig) = if left_first {
         (
             PadSide::Left,
@@ -2329,6 +2339,16 @@ mod tests {
             scale,
         );
         assert!(zero_dz.base_side >= 62.0, "zero-dz 4-zone icon was {}", zero_dz.base_side);
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn acting_icon_boost_never_exceeds_the_layout_reserve() {
+        assert!((acting_icon_boost(0.0) - 1.06).abs() < 1e-6);
+        assert_eq!(acting_icon_boost(1.0), MAX_ICON_HOVER_BOOST);
+        for i in 0..=20 {
+            assert!(acting_icon_boost(i as f32 / 10.0 - 0.5) <= MAX_ICON_HOVER_BOOST);
+        }
     }
 
     /// One line per (size, rotate, zone count) at the default deadzone and corner ratio:
