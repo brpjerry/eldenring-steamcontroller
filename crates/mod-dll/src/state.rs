@@ -287,6 +287,11 @@ impl ReaderRetry {
         self.retry_after.is_none_or(|at| now >= at)
     }
 
+    /// The earliest time another reader may start, when a failure is pending.
+    pub fn retry_after(&self) -> Option<Instant> {
+        self.retry_after
+    }
+
     /// Records that the reader started at `started_at` failed with `error`, and schedules the
     /// next attempt `READER_RETRY_MIN` after that start, doubling per consecutive failure up to
     /// `READER_RETRY_MAX`. Returns whether `error` differs from the previous failure's text,
@@ -626,10 +631,12 @@ mod tests {
         let t0 = Instant::now();
         let mut retry = ReaderRetry::default();
         assert!(retry.due(t0));
+        assert_eq!(retry.retry_after(), None);
 
         for secs in [2, 4, 8, 16, 32, 60, 60] {
             let _ = retry.record_failure("CreateFileW failed", t0);
             let delay = Duration::from_secs(secs);
+            assert_eq!(retry.retry_after(), Some(t0 + delay), "{secs} s");
             assert!(!retry.due(t0 + delay - Duration::from_millis(1)), "{secs} s");
             assert!(retry.due(t0 + delay), "{secs} s");
         }

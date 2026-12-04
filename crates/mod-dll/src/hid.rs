@@ -129,7 +129,7 @@ pub fn spawn_hid_reader(shared: Arc<SharedState>) {
                 }
 
                 let now = Instant::now();
-                let open_count = {
+                let (open_count, next_retry) = {
                     let mut slots_guard = lock_slots(&slots);
                     // Retry state only matters while the device stays present.
                     slots_guard.retain(|path, slot| {
@@ -151,20 +151,32 @@ pub fn spawn_hid_reader(shared: Arc<SharedState>) {
                             }
                         }
                     }
-                    slots_guard.values().filter(|slot| slot.open).count()
+                    let open_count = slots_guard.values().filter(|slot| slot.open).count();
+                    // Published under the slots lock (as reader exits are), so the count
+                    // always reflects the latest slot change.
+                    if let Ok(mut hid) = shared.hid.lock() {
+                        hid.backend = backend_name;
+                        hid.open_device_count = open_count;
+                    }
+                    let next_retry = slots_guard
+                        .values()
+                        .filter(|slot| !slot.open)
+                        .filter_map(|slot| slot.retry.retry_after())
+                        .min();
+                    (open_count, next_retry)
                 };
-                if let Ok(mut hid) = shared.hid.lock() {
-                    hid.backend = backend_name;
-                    hid.open_device_count = open_count;
-                }
 
                 // A reader that exits unparks this thread, so a disconnect is followed by an
-                // immediate rescan instead of waiting out the attached interval.
-                std::thread::park_timeout(if open_count > 0 {
+                // immediate rescan instead of waiting out the attached interval. A path in
+                // backoff shortens the wait to its retry deadline.
+                let interval = if open_count > 0 {
                     SCAN_INTERVAL_ATTACHED
                 } else {
                     SCAN_INTERVAL_IDLE
-                });
+                };
+                std::thread::park_timeout(next_retry.map_or(interval, |at| {
+                    interval.min(at.saturating_duration_since(Instant::now()))
+                }));
             }
         })
     {
@@ -186,12 +198,20 @@ fn spawn_device_reader(
             let started_at = Instant::now();
             let Err(err) = run_device_read_loop(&dev, &shared, &slots);
 
-            let (error_changed, remaining) = {
+            let (error_changed, effect) = {
                 let mut slots = lock_slots(&slots);
                 let slot = slots.entry(path.clone()).or_default();
                 slot.open = false;
                 let error_changed = slot.retry.record_failure(&err, started_at);
-                (error_changed, slots.values().filter(|slot| slot.open).count())
+                let remaining = slots.values().filter(|slot| slot.open).count();
+                // Still under the slots lock: the manager cannot start a replacement reader
+                // for this path until the exit is published, so the exit never resets state
+                // the replacement wrote.
+                let effect = shared.hid.lock().map_or(HidEffect::None, |mut hid| {
+                    hid.last_error = Some(format!("{path}: {err}"));
+                    hid.reader_exited(path, remaining)
+                });
+                (error_changed, effect)
             };
             if error_changed {
                 warn!(
@@ -201,11 +221,6 @@ fn spawn_device_reader(
                     "HID reader stopped; retrying with backoff while the device stays present"
                 );
             }
-
-            let effect = shared.hid.lock().map_or(HidEffect::None, |mut hid| {
-                hid.last_error = Some(format!("{path}: {err}"));
-                hid.reader_exited(path, remaining)
-            });
             shared.send_hid_effect(effect);
             manager.unpark();
         })
@@ -324,8 +339,8 @@ fn run_device_read_loop(
 }
 
 /// Discovers Valve vendor HID interfaces via native Windows SetupAPI + HidD. `known_paths`
-/// carries the Valve interface paths seen by the previous scan, so each interface is only
-/// logged when it appears.
+/// carries the interface paths already logged and still present as of the previous scan, so
+/// each interface is logged once per appearance.
 fn discover_win32_hid(known_paths: &mut HashSet<String>) -> Vec<DiscoveredHidDevice> {
     let mut found = Vec::new();
     let mut seen_paths = HashSet::new();
@@ -412,10 +427,13 @@ fn discover_win32_hid(known_paths: &mut HashSet<String>) -> Vec<DiscoveredHidDev
             continue;
         }
 
-        if let Some(dev) = probe_win32_hid_path(&path, !known_paths.contains(&path)) {
+        let mut logged = known_paths.contains(&path);
+        if let Some(dev) = probe_win32_hid_path(&path, &mut logged) {
             found.push(dev);
         }
-        seen_paths.insert(path);
+        if logged {
+            seen_paths.insert(path);
+        }
     }
 
     unsafe {
@@ -426,7 +444,7 @@ fn discover_win32_hid(known_paths: &mut HashSet<String>) -> Vec<DiscoveredHidDev
     found
 }
 
-fn probe_win32_hid_path(path: &str, log_interface: bool) -> Option<DiscoveredHidDevice> {
+fn probe_win32_hid_path(path: &str, logged: &mut bool) -> Option<DiscoveredHidDevice> {
     let wide = to_wide_null(path);
     // Open with dwDesiredAccess = 0 first to query attributes & caps safely (works even
     // for mouse/keyboard interfaces without triggering access-denied errors).
@@ -443,7 +461,7 @@ fn probe_win32_hid_path(path: &str, log_interface: bool) -> Option<DiscoveredHid
     }
     .ok()?;
 
-    let result = inspect_win32_hid_handle(handle, path, log_interface);
+    let result = inspect_win32_hid_handle(handle, path, logged);
     unsafe {
         let _ = CloseHandle(handle);
     }
@@ -453,7 +471,7 @@ fn probe_win32_hid_path(path: &str, log_interface: bool) -> Option<DiscoveredHid
 fn inspect_win32_hid_handle(
     handle: HANDLE,
     path: &str,
-    log_interface: bool,
+    logged: &mut bool,
 ) -> Option<DiscoveredHidDevice> {
     let mut attrs = HIDD_ATTRIBUTES {
         Size: std::mem::size_of::<HIDD_ATTRIBUTES>() as u32,
@@ -480,7 +498,7 @@ fn inspect_win32_hid_handle(
         return None;
     }
 
-    if log_interface {
+    if !std::mem::replace(logged, true) {
         debug!(
             path,
             pid = format_args!("0x{:04x}", attrs.ProductID),
@@ -614,11 +632,9 @@ fn spawn_haptic_worker(shared: Arc<SharedState>) {
                         );
                     }
                     HapticMessage::Trigger(req) => {
-                        if req.event == HapticEvent::HoverTick
-                            && req.created_at.elapsed() > STALE_HOVER_TICK_MAX_AGE
-                        {
-                            continue;
-                        }
+                        // Reconcile the handle with the current owner before dropping a stale
+                        // tick, so the pulses left in a full queue stand in for the
+                        // `Disconnect` or `ProbeTarget` that queue dropped.
                         let Some((target, handle)) = ensure_haptic_handle(
                             &shared,
                             &mut cached,
@@ -628,6 +644,11 @@ fn spawn_haptic_worker(shared: Arc<SharedState>) {
                         ) else {
                             continue;
                         };
+                        if req.event == HapticEvent::HoverTick
+                            && req.created_at.elapsed() > STALE_HOVER_TICK_MAX_AGE
+                        {
+                            continue;
+                        }
                         if let Err(err) = emit_triton_haptic(handle, &target, req) {
                             debug!(
                                 path = %target.path,
