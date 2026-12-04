@@ -611,7 +611,7 @@ mod tests {
         let mut right_click = legacy(1);
         right_click[8..12].copy_from_slice(&(1u32 << 18).to_le_bytes());
         match parse_report(PID_SC1_DONGLE, &right_click) {
-            ParsedReport::State { left, right, .. } => {
+            ParsedReport::State(TouchpadState { left, right, .. }) => {
                 assert!(right.clicked && !right.touched && !left.clicked && !left.touched);
             }
             other => panic!("expected SC1 State, got {other:?}"),
