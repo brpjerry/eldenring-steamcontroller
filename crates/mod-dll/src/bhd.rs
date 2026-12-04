@@ -1,14 +1,15 @@
-//! Pure-Rust parsers and decoders for Elden Ring's native spell icon archives:
+//! Pure-Rust parsers for Elden Ring's archive and container formats (no file I/O policy and no
+//! image decoding; see [`crate::icons`] and [`crate::names`] for the consumers):
 //! - RSA-encrypted `Data0.bhd` / `Data0.bdt` (BHD5) using the public keys already present
 //!   in `eldenring.exe` (zero copyrighted keys bundled in this repository)
 //! - `00_solo.tpfbhd` / `00_solo.tpfbdt` (BHF4) `MENU_Knowledge_XXXXX.tpf.dcx` index
-//! - `DCX` (`DFLT` zlib / `KRAK` Oodle framing), `TPF` container, `DDS` (BC1–BC7/RGBA),
-//!   and optional loose `PNG` overrides
-//! - Premultiplied-alpha area-average downscaling to icon display resolution.
+//! - `DCX` (`DFLT` zlib, or `KRAK` through a caller-supplied Oodle decompressor) and the `TPF`
+//!   texture container
 //! - `BND4` binders and `FMG` string tables (`item.msgbnd` / `GoodsName`).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
-use std::io::{Cursor, Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom};
 
 use aes::Aes128;
 use aes::cipher::{BlockDecrypt, KeyInit};
@@ -21,15 +22,6 @@ const PEM_BEGIN: &[u8] = b"-----BEGIN RSA PUBLIC KEY-----";
 const PEM_END: &[u8] = b"-----END RSA PUBLIC KEY-----";
 const MAX_BHD_ENTRY_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_DCX_UNCOMPRESSED_BYTES: usize = 16 * 1024 * 1024;
-const MAX_TEXTURE_DIM: u32 = 4096;
-
-/// Decoded tightly packed `RGBA8` (`width * height * 4`) icon image.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DecodedRgba {
-    pub width: u32,
-    pub height: u32,
-    pub rgba: Vec<u8>,
-}
 
 /// Textbook RSA public key extracted from `eldenring.exe` for `Data0.bhd` header decryption.
 #[derive(Debug, Clone)]
@@ -744,6 +736,25 @@ pub fn decompress_dcx_deflate(compressed: &[u8], expected_size: usize) -> Result
     Ok(out)
 }
 
+/// Unwraps a `DCX` container: input without `DCX` framing is returned as is, `DFLT` is inflated
+/// here, and a `KRAK` payload is handed to `kraken(compressed, uncompressed_size)`.
+pub fn decompress_dcx<'a>(
+    raw: &'a [u8],
+    kraken: impl FnOnce(&[u8], usize) -> Result<Vec<u8>, String>,
+) -> Result<Cow<'a, [u8]>, String> {
+    Ok(match parse_dcx(raw)? {
+        DcxPayload::Raw(slice) => Cow::Borrowed(slice),
+        DcxPayload::Deflate {
+            uncompressed_size,
+            compressed,
+        } => Cow::Owned(decompress_dcx_deflate(compressed, uncompressed_size)?),
+        DcxPayload::Kraken {
+            uncompressed_size,
+            compressed,
+        } => Cow::Owned(kraken(compressed, uncompressed_size)?),
+    })
+}
+
 /// Extracts the primary DDS payload from an uncompressed PC `TPF\0` texture package.
 pub fn extract_tpf_dds(tpf: &[u8]) -> Result<&[u8], String> {
     if tpf.len() < 36 || &tpf[..4] != b"TPF\0" {
@@ -770,156 +781,6 @@ pub fn extract_tpf_dds(tpf: &[u8]) -> Result<&[u8], String> {
         return Err("TPF payload does not start with DDS magic".to_string());
     }
     Ok(slice)
-}
-
-/// Decodes a DDS texture (`BC1`–`BC7`, `RGBA8`, `BGRA8`, etc.) to `RGBA8` and downscales to `max_dim`.
-pub fn decode_dds_rgba(dds_bytes: &[u8], max_dim: u32) -> Result<DecodedRgba, String> {
-    let mut decoder = dds::Decoder::new(Cursor::new(dds_bytes))
-        .map_err(|e| format!("DDS header parse failed: {e}"))?;
-    let size = decoder.main_size();
-    if size.width == 0
-        || size.height == 0
-        || size.width > MAX_TEXTURE_DIM
-        || size.height > MAX_TEXTURE_DIM
-    {
-        return Err(format!(
-            "DDS dimensions {}x{} out of bounds",
-            size.width, size.height
-        ));
-    }
-    let byte_len = (size.width as usize)
-        .checked_mul(size.height as usize)
-        .and_then(|p| p.checked_mul(4))
-        .ok_or_else(|| "DDS pixel buffer overflow".to_string())?;
-    let mut rgba = vec![0u8; byte_len];
-    let view = dds::ImageViewMut::new(&mut rgba, size, dds::ColorFormat::RGBA_U8)
-        .ok_or_else(|| "failed creating DDS image view".to_string())?;
-    decoder
-        .read_surface(view)
-        .map_err(|e| format!("DDS surface decode failed: {e}"))?;
-    Ok(downscale_rgba(rgba, size.width, size.height, max_dim))
-}
-
-/// Decodes a PNG override image into `RGBA8` and downscales to `max_dim`.
-pub fn decode_png_rgba(png_bytes: &[u8], max_dim: u32) -> Result<DecodedRgba, String> {
-    let mut decoder = png::Decoder::new(Cursor::new(png_bytes));
-    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
-    let mut reader = decoder
-        .read_info()
-        .map_err(|e| format!("PNG header decode failed: {e}"))?;
-    let info = reader.info();
-    if info.width == 0
-        || info.height == 0
-        || info.width > MAX_TEXTURE_DIM
-        || info.height > MAX_TEXTURE_DIM
-    {
-        return Err(format!(
-            "PNG dimensions {}x{} out of bounds",
-            info.width, info.height
-        ));
-    }
-    let mut raw = vec![0u8; reader.output_buffer_size()];
-    let out_info = reader
-        .next_frame(&mut raw)
-        .map_err(|e| format!("PNG frame decode failed: {e}"))?;
-    let pixels = &raw[..out_info.buffer_size()];
-
-    let rgba = match out_info.color_type {
-        png::ColorType::Rgba => pixels.to_vec(),
-        png::ColorType::Rgb => {
-            let mut out = Vec::with_capacity((out_info.width * out_info.height * 4) as usize);
-            for rgb in pixels.as_chunks::<3>().0 {
-                out.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
-            }
-            out
-        }
-        png::ColorType::GrayscaleAlpha => {
-            let mut out = Vec::with_capacity((out_info.width * out_info.height * 4) as usize);
-            for ga in pixels.as_chunks::<2>().0 {
-                out.extend_from_slice(&[ga[0], ga[0], ga[0], ga[1]]);
-            }
-            out
-        }
-        png::ColorType::Grayscale => {
-            let mut out = Vec::with_capacity((out_info.width * out_info.height * 4) as usize);
-            for &g in pixels {
-                out.extend_from_slice(&[g, g, g, 255]);
-            }
-            out
-        }
-        other => return Err(format!("unsupported PNG color type {other:?}")),
-    };
-
-    Ok(downscale_rgba(rgba, out_info.width, out_info.height, max_dim))
-}
-
-/// Area-average downscales an RGBA8 image in premultiplied-alpha space to prevent dark edge fringes.
-pub fn downscale_rgba(src: Vec<u8>, src_w: u32, src_h: u32, max_dim: u32) -> DecodedRgba {
-    if max_dim == 0 || (src_w <= max_dim && src_h <= max_dim) {
-        return DecodedRgba {
-            width: src_w,
-            height: src_h,
-            rgba: src,
-        };
-    }
-
-    let (dst_w, dst_h) = if src_w >= src_h {
-        let h = ((src_h as u64 * max_dim as u64) / src_w as u64).max(1) as u32;
-        (max_dim, h)
-    } else {
-        let w = ((src_w as u64 * max_dim as u64) / src_h as u64).max(1) as u32;
-        (w, max_dim)
-    };
-
-    let mut dst = vec![0u8; (dst_w * dst_h * 4) as usize];
-    for dy in 0..dst_h {
-        let y0 = (dy as u64 * src_h as u64 / dst_h as u64) as u32;
-        let y1 = (((dy + 1) as u64 * src_h as u64).div_ceil(dst_h as u64) as u32)
-            .min(src_h)
-            .max(y0 + 1);
-        for dx in 0..dst_w {
-            let x0 = (dx as u64 * src_w as u64 / dst_w as u64) as u32;
-            let x1 = (((dx + 1) as u64 * src_w as u64).div_ceil(dst_w as u64) as u32)
-                .min(src_w)
-                .max(x0 + 1);
-
-            let mut sum_r: u64 = 0;
-            let mut sum_g: u64 = 0;
-            let mut sum_b: u64 = 0;
-            let mut sum_a: u64 = 0;
-            let mut count: u64 = 0;
-
-            for sy in y0..y1 {
-                let row = (sy * src_w) as usize;
-                for sx in x0..x1 {
-                    let i = (row + sx as usize) * 4;
-                    let a = src[i + 3] as u64;
-                    sum_r += src[i] as u64 * a;
-                    sum_g += src[i + 1] as u64 * a;
-                    sum_b += src[i + 2] as u64 * a;
-                    sum_a += a;
-                    count += 1;
-                }
-            }
-
-            let out_i = ((dy * dst_w + dx) * 4) as usize;
-            let avg_a = ((sum_a + count / 2) / count).min(255) as u8;
-            if let Some(r) = (sum_r + sum_a / 2).checked_div(sum_a) {
-                dst[out_i] = r.min(255) as u8;
-                dst[out_i + 1] = ((sum_g + sum_a / 2) / sum_a).min(255) as u8;
-                dst[out_i + 2] = ((sum_b + sum_a / 2) / sum_a).min(255) as u8;
-                dst[out_i + 3] = avg_a;
-            } else {
-                dst[out_i..out_i + 4].copy_from_slice(&[0, 0, 0, 0]);
-            }
-        }
-    }
-
-    DecodedRgba {
-        width: dst_w,
-        height: dst_h,
-        rgba: dst,
-    }
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -980,7 +841,7 @@ mod tests {
     use aes::cipher::BlockEncrypt;
     use flate2::Compression;
     use flate2::write::ZlibEncoder;
-    use std::io::Write;
+    use std::io::{Cursor, Write};
 
     // Bugs caught: 0, False positives: 0
     #[test]
@@ -1110,79 +971,6 @@ mod tests {
 
     // Bugs caught: 0, False positives: 0
     #[test]
-    fn dcx_dflt_tpf_and_dds_pipeline_round_trips_with_downscale() {
-        // Synthesize a 4x4 RGBA8 DDS texture (2x2 quadrants of solid colors).
-        let mut pixels = Vec::with_capacity(4 * 4 * 4);
-        for y in 0..4 {
-            for x in 0..4 {
-                if x < 2 && y < 2 {
-                    pixels.extend_from_slice(&[200, 100, 50, 255]);
-                } else {
-                    pixels.extend_from_slice(&[0, 0, 0, 0]);
-                }
-            }
-        }
-        let mut dds_buf = Vec::new();
-        let format = dds::Format::R8G8B8A8_UNORM;
-        let header = dds::header::Header::new_image(4, 4, format);
-        let mut encoder =
-            dds::Encoder::new(&mut dds_buf, format, &header).expect("DDS encoder init");
-        let view = dds::ImageView::new(&pixels, dds::Size::new(4, 4), dds::ColorFormat::RGBA_U8)
-            .expect("valid view");
-        encoder.write_surface(view).expect("write DDS");
-        encoder.finish().expect("finish DDS");
-
-        // Wrap DDS in a minimal PC TPF container.
-        let data_offset = 48u32;
-        let mut tpf = vec![0u8; data_offset as usize];
-        tpf[0..4].copy_from_slice(b"TPF\0");
-        tpf[4..8].copy_from_slice(&(dds_buf.len() as u32).to_le_bytes());
-        tpf[8..12].copy_from_slice(&1u32.to_le_bytes());
-        tpf[12] = 0; // PC
-        tpf[16..20].copy_from_slice(&data_offset.to_le_bytes());
-        tpf[20..24].copy_from_slice(&(dds_buf.len() as u32).to_le_bytes());
-        tpf.extend_from_slice(&dds_buf);
-
-        // Wrap TPF in DCX DFLT.
-        let mut zenc = ZlibEncoder::new(Vec::new(), Compression::fast());
-        zenc.write_all(&tpf).expect("zlib write");
-        let compressed = zenc.finish().expect("zlib finish");
-
-        let mut dcx = vec![0u8; 76];
-        dcx[0..4].copy_from_slice(b"DCX\0");
-        dcx[8..12].copy_from_slice(&24u32.to_be_bytes());
-        dcx[12..16].copy_from_slice(&36u32.to_be_bytes());
-        dcx[16..20].copy_from_slice(&68u32.to_be_bytes());
-        dcx[24..28].copy_from_slice(b"DCS\0");
-        dcx[28..32].copy_from_slice(&(tpf.len() as u32).to_be_bytes());
-        dcx[32..36].copy_from_slice(&(compressed.len() as u32).to_be_bytes());
-        dcx[36..40].copy_from_slice(b"DCP\0");
-        dcx[40..44].copy_from_slice(b"DFLT");
-        dcx[68..72].copy_from_slice(b"DCA\0");
-        dcx[72..76].copy_from_slice(&8u32.to_be_bytes());
-        dcx.extend_from_slice(&compressed);
-
-        let payload = parse_dcx(&dcx).expect("DCX parse");
-        let uncompressed = match payload {
-            DcxPayload::Deflate {
-                uncompressed_size,
-                compressed,
-            } => decompress_dcx_deflate(compressed, uncompressed_size).expect("DFLT decompress"),
-            other => panic!("expected Deflate, got {other:?}"),
-        };
-        let extracted_dds = extract_tpf_dds(&uncompressed).expect("TPF extract");
-        let decoded = decode_dds_rgba(extracted_dds, 2).expect("DDS decode + downscale");
-        assert_eq!(decoded.width, 2);
-        assert_eq!(decoded.height, 2);
-        // Top-left 2x2 was opaque (200,100,50,255); other quadrants were transparent (0,0,0,0).
-        assert_eq!(&decoded.rgba[0..4], &[200, 100, 50, 255]);
-        assert_eq!(&decoded.rgba[4..8], &[0, 0, 0, 0]);
-        assert_eq!(&decoded.rgba[8..12], &[0, 0, 0, 0]);
-        assert_eq!(&decoded.rgba[12..16], &[0, 0, 0, 0]);
-    }
-
-    // Bugs caught: 0, False positives: 0
-    #[test]
     fn extract_rsa_keys_handles_chunk_boundary_and_decrypts_bhd5_block() {
         fn der_len(len: usize) -> Vec<u8> {
             if len < 0x80 {
@@ -1235,38 +1023,6 @@ mod tests {
         let decrypted = decrypt_bhd5(&cipher_block, &keys).expect("BHD5 block should decrypt");
         assert_eq!(decrypted.len(), 255);
         assert_eq!(&decrypted[0..5], b"BHD5\x42");
-    }
-
-    // Bugs caught: 0, False positives: 0
-    #[test]
-    fn decode_png_rgba_converts_rgb_and_grayscale_alpha_with_downscale() {
-        let mut rgb_png = Vec::new();
-        {
-            let mut enc = png::Encoder::new(&mut rgb_png, 2, 2);
-            enc.set_color(png::ColorType::Rgb);
-            enc.set_depth(png::BitDepth::Eight);
-            let mut w = enc.write_header().expect("png header");
-            w.write_image_data(&[
-                10, 20, 30, 10, 20, 30,
-                10, 20, 30, 10, 20, 30,
-            ])
-            .expect("png data");
-        }
-        let dec = decode_png_rgba(&rgb_png, 1).expect("RGB PNG should decode");
-        assert_eq!((dec.width, dec.height), (1, 1));
-        assert_eq!(dec.rgba, vec![10, 20, 30, 255]);
-
-        let mut ga_png = Vec::new();
-        {
-            let mut enc = png::Encoder::new(&mut ga_png, 1, 1);
-            enc.set_color(png::ColorType::GrayscaleAlpha);
-            enc.set_depth(png::BitDepth::Eight);
-            let mut w = enc.write_header().expect("png header");
-            w.write_image_data(&[180, 128]).expect("png data");
-        }
-        let dec_ga = decode_png_rgba(&ga_png, 128).expect("GA PNG should decode");
-        assert_eq!((dec_ga.width, dec_ga.height), (1, 1));
-        assert_eq!(dec_ga.rgba, vec![180, 180, 180, 128]);
     }
 
     // Bugs caught: 0, False positives: 0
@@ -1400,5 +1156,61 @@ mod tests {
         // Truncated/corrupt inputs return Err cleanly instead of panicking.
         assert!(parse_bnd4(&bnd4[..20]).is_err());
         assert!(parse_fmg(&fmg[..10]).is_err());
+    }
+
+    /// Wraps `payload` in `DCX` framing with the given codec tag and declared uncompressed size.
+    fn build_dcx(codec: &[u8; 4], uncompressed_size: usize, payload: &[u8]) -> Vec<u8> {
+        let mut dcx = vec![0u8; 76];
+        dcx[0..4].copy_from_slice(b"DCX\0");
+        dcx[8..12].copy_from_slice(&24u32.to_be_bytes());
+        dcx[12..16].copy_from_slice(&36u32.to_be_bytes());
+        dcx[16..20].copy_from_slice(&68u32.to_be_bytes());
+        dcx[24..28].copy_from_slice(b"DCS\0");
+        dcx[28..32].copy_from_slice(&(uncompressed_size as u32).to_be_bytes());
+        dcx[32..36].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+        dcx[36..40].copy_from_slice(b"DCP\0");
+        dcx[40..44].copy_from_slice(codec);
+        dcx[68..72].copy_from_slice(b"DCA\0");
+        dcx[72..76].copy_from_slice(&8u32.to_be_bytes());
+        dcx.extend_from_slice(payload);
+        dcx
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn decompress_dcx_borrows_raw_inflates_dflt_and_delegates_krak() {
+        let no_kraken = |_: &[u8], _: usize| -> Result<Vec<u8>, String> {
+            panic!("Kraken decompressor must only run for KRAK payloads")
+        };
+        let plain = b"BND4 payload without DCX framing";
+
+        // Input without DCX framing is passed through without a copy.
+        let raw = decompress_dcx(plain, no_kraken).expect("raw passthrough");
+        assert!(matches!(raw, Cow::Borrowed(_)));
+        assert_eq!(&*raw, plain);
+
+        // DFLT is inflated without touching the Kraken decompressor.
+        let mut zenc = ZlibEncoder::new(Vec::new(), Compression::fast());
+        zenc.write_all(plain).expect("zlib write");
+        let deflated = zenc.finish().expect("zlib finish");
+        let dflt = build_dcx(b"DFLT", plain.len(), &deflated);
+        assert_eq!(&*decompress_dcx(&dflt, no_kraken).expect("DFLT"), plain);
+
+        // KRAK hands the compressed slice and the declared size to the supplied decompressor.
+        let krak = build_dcx(b"KRAK", plain.len(), b"kraken-bytes");
+        let mut seen = None;
+        let out = decompress_dcx(&krak, |compressed, uncompressed_size| {
+            seen = Some((compressed.to_vec(), uncompressed_size));
+            Ok(plain.to_vec())
+        })
+        .expect("KRAK");
+        assert_eq!(&*out, plain);
+        assert_eq!(seen, Some((b"kraken-bytes".to_vec(), plain.len())));
+
+        // A decompressor failure and a malformed container both surface as errors.
+        let failed = decompress_dcx(&krak, |_, _| Err("no Oodle".to_string()));
+        assert_eq!(failed.unwrap_err(), "no Oodle");
+        assert!(decompress_dcx(&krak[..40], no_kraken).is_err());
+        assert!(decompress_dcx(&build_dcx(b"ZSTD", 4, b"zzzz"), no_kraken).is_err());
     }
 }
