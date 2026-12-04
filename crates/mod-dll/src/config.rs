@@ -662,6 +662,26 @@ mod tests {
 
     // Bugs caught: 0, False positives: 0
     #[test]
+    fn failed_rename_removes_temp_file() {
+        let dir = fresh_temp_dir("save_rename_fail");
+        // A directory at the target path lets the temp write succeed but makes the rename fail
+        // on every OS.
+        let path = dir.join("er-steamcontroller.toml");
+        fs::create_dir(&path).expect("should block target path");
+
+        let err = ModConfig::default()
+            .save(&path)
+            .expect_err("save must fail when the rename cannot replace the target");
+        assert!(err.starts_with("rename failed"), "{err}");
+        assert!(
+            !dir.join("er-steamcontroller.toml.tmp").exists(),
+            "temp file must be removed after a failed rename"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
     fn legacy_split_order_secondary_enabled_and_rotate_keys_migrate_cleanly() {
         // RightFirst + secondary disabled -> Right = Spells, Left = Disabled; rotate migrates.
         let m1 = ModConfig::from_toml_str(
