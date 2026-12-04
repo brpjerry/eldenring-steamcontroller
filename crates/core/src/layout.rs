@@ -654,9 +654,10 @@ fn min_dist_origin_to_square(cx: f32, cy: f32, half_side: f32) -> f32 {
 ///    Ring's stock spell slot remains unobstructed when centered behind the deadzone.
 /// 2. No two spell icons can ever overlap each other.
 ///
-/// Icons shrink below their per-zone-count target size only as far as their spacing requires,
-/// and never below the per-zone-count floor: when even floor-sized icons would overlap, every
-/// icon is pushed outward by the same factor instead.
+/// Icons are placed once for a per-zone-count target size (a fraction of `half`, never below a
+/// per-zone-count minimum) and then sized to the spacing that placement gives. The minimum is a
+/// target, not a guarantee: when neighbors sit too close (many zones on a small pad), icons come
+/// out smaller rather than being pushed farther from the pad.
 pub fn compute_icon_layout(
     zones: &[PadZoneSpec],
     half: f32,
@@ -681,16 +682,28 @@ pub fn compute_icon_layout(
         };
     }
 
-    let (desired_ratio, min_desired) = icon_size_targets(n);
-    let floor_side = min_desired * scale;
-    let target_side = (half * desired_ratio).max(floor_side).min(150.0 * scale);
+    // (Desired side as a fraction of `half`, minimum side at `scale = 1`) per zone count.
+    let (desired_ratio, min_desired) = match n {
+        2 => (0.66, 72.0),
+        3 => (0.74, 68.0),
+        4 => (0.70, 64.0),
+        5 => (0.62, 56.0),
+        6 => (0.56, 50.0),
+        7 => (0.50, 44.0),
+        8 => (0.46, 40.0),
+        _ => (0.38, 32.0),
+    };
+    let target_side = (half * desired_ratio)
+        .max(min_desired * scale)
+        .min(150.0 * scale);
     let peak_side = target_side * MAX_ICON_HOVER_BOOST;
 
-    // Place every icon so a target-sized icon clears the deadzone; a smaller one clears it too.
+    // Place every icon once so a target-sized icon clears the deadzone (a smaller one clears it
+    // too), then size icons to the spacing that placement gives.
     let dz_margin = 3.5 * scale;
     let pair_gap = 4.0 * scale;
     let inner_r = inner_r.max(0.0);
-    let mut offsets: Vec<[f32; 2]> = zones
+    let offsets: Vec<[f32; 2]> = zones
         .iter()
         .map(|spec| match spec.geometry {
             ZoneGeometry::FullPad => [0.0, 0.0],
@@ -703,43 +716,14 @@ pub fn compute_icon_layout(
             }
         })
         .collect();
-
-    // If neighbors sit too close for even a floor-sized icon, push every icon outward by the
-    // same factor until it fits; moving outward along its own ray only adds deadzone clearance.
-    let floor_peak = floor_side * MAX_ICON_HOVER_BOOST;
-    let floor_cheb = (floor_peak + pair_gap).min(floor_peak / 0.90);
-    let mut min_cheb = min_pairwise_chebyshev(&offsets);
-    // Coinciding centers (`min_cheb == 0`) cannot be spread by scaling; leave them finite.
-    if min_cheb > 0.0 && min_cheb < floor_cheb {
-        let k = floor_cheb / min_cheb;
-        for o in &mut offsets {
-            o[0] *= k;
-            o[1] *= k;
-        }
-        min_cheb = min_pairwise_chebyshev(&offsets);
-    }
-    let max_boosted_side = max_boosted_for_spacing(min_cheb, pair_gap).min(peak_side);
+    let max_boosted_side =
+        max_boosted_for_spacing(min_pairwise_chebyshev(&offsets), pair_gap).min(peak_side);
     let base_side = target_side.min(max_boosted_side / MAX_ICON_HOVER_BOOST);
 
     PadIconLayout {
         offsets,
         base_side,
         max_boosted_side,
-    }
-}
-
-/// (Desired icon side as a fraction of the pad half-size, minimum side at `scale = 1`) for a pad
-/// with `n >= 2` zones.
-fn icon_size_targets(n: usize) -> (f32, f32) {
-    match n {
-        2 => (0.66, 72.0),
-        3 => (0.74, 68.0),
-        4 => (0.70, 64.0),
-        5 => (0.62, 56.0),
-        6 => (0.56, 50.0),
-        7 => (0.50, 44.0),
-        8 => (0.46, 40.0),
-        _ => (0.38, 32.0),
     }
 }
 
@@ -1833,8 +1817,8 @@ mod tests {
 
         // Default Right Armament slot (0.146, 0.841) stays unshifted at default size, while the
         // Left Armament slot (0.047, 0.841) is clamped right just enough to keep the West icon
-        // inside the viewport without shifting Y (README quotes these numbers). Below size 110
-        // the four icons stay at their 64 px floor, which holds the wheel at x ~= 110 px.
+        // inside the viewport without shifting Y (README quotes these numbers, including the
+        // smaller sizes below; 70 is the smallest Overlay Size the settings slider allows).
         let layout4 = compute_icon_layout(
             &dynamic_zones(4, false),
             half,
@@ -1861,7 +1845,7 @@ mod tests {
             (clamped_lh[1] - left_wep_anchor[1]).abs() < 1e-4,
             "Left Armament default Y should stay unshifted: got {clamped_lh:?}"
         );
-        for small_half in [60.0_f32, 70.0, 85.0] {
+        for (small_half, expected_x) in [(85.0_f32, 107.75_f32), (70.0, 99.0)] {
             let layout4_small = compute_icon_layout(
                 &dynamic_zones(4, false),
                 small_half,
@@ -1878,8 +1862,8 @@ mod tests {
                 scale,
             );
             assert!(
-                (clamped_lh_small[0] - 110.0).abs() < 1.0,
-                "Left Armament at size {small_half} should clamp to x ~= 110 px (0.057): got {clamped_lh_small:?}"
+                (clamped_lh_small[0] - expected_x).abs() < 1.0,
+                "Left Armament at size {small_half} should clamp to x ~= {expected_x} px: got {clamped_lh_small:?}"
             );
         }
 
@@ -2047,14 +2031,6 @@ mod tests {
                                 );
                                 assert_eq!(layout.offsets.len(), n);
                                 assert!(layout.base_side > 0.0);
-                                if n >= 2 {
-                                    let floor = icon_size_targets(n).1 * scale;
-                                    assert!(
-                                        layout.base_side >= floor - 1e-3,
-                                        "icon below floor for n={n} rot={rotate} r={wheel_r} dz={dz} cr={corner_ratio} scale={scale}: {} < {floor}",
-                                        layout.base_side
-                                    );
-                                }
                                 assert!(layout.max_boosted_side >= layout.base_side - 1e-4);
 
                                 let peak_half = layout.max_boosted_side * 0.5;
@@ -2202,59 +2178,59 @@ mod tests {
             70 std  1: 75.60 82.40 0.00\n\
             70 std  2: 72.00 78.48 70.74\n\
             70 std  3: 68.00 74.12 75.56\n\
-            70 std  4: 64.00 69.76 73.76\n\
-            70 std  5: 56.00 61.04 71.15\n\
-            70 std  6: 50.00 54.50 64.75\n\
-            70 std  7: 44.00 47.96 73.38\n\
-            70 std  8: 40.00 43.60 62.08\n\
-            70 std  9: 32.00 34.88 68.77\n\
-            70 std 10: 32.00 34.88 66.92\n\
-            70 std 11: 32.00 34.88 81.29\n\
-            70 std 12: 32.00 34.88 102.10\n\
-            70 std 13: 32.00 34.88 94.13\n\
-            70 std 14: 32.00 34.88 92.58\n\
+            70 std  4: 57.23 62.38 66.38\n\
+            70 std  5: 53.23 58.02 67.85\n\
+            70 std  6: 49.65 54.11 64.32\n\
+            70 std  7: 35.51 38.70 60.31\n\
+            70 std  8: 37.28 40.63 58.21\n\
+            70 std  9: 26.41 28.79 56.76\n\
+            70 std 10: 27.18 29.63 56.85\n\
+            70 std 11: 22.35 24.36 56.77\n\
+            70 std 12: 17.72 19.32 56.55\n\
+            70 std 13: 19.30 21.04 56.77\n\
+            70 std 14: 19.62 21.39 56.77\n\
             70 rot  1: 75.60 82.40 0.00\n\
             70 rot  2: 72.00 78.48 70.74\n\
             70 rot  3: 68.00 74.12 75.56\n\
             70 rot  4: 64.00 69.76 80.83\n\
-            70 rot  5: 56.00 61.04 71.15\n\
-            70 rot  6: 50.00 54.50 64.75\n\
-            70 rot  7: 44.00 47.96 73.38\n\
-            70 rot  8: 40.00 43.60 87.95\n\
-            70 rot  9: 32.00 34.88 68.77\n\
-            70 rot 10: 32.00 34.88 66.92\n\
-            70 rot 11: 32.00 34.88 81.29\n\
-            70 rot 12: 32.00 34.88 79.20\n\
-            70 rot 13: 32.00 34.88 94.13\n\
-            70 rot 14: 32.00 34.88 92.58\n\
+            70 rot  5: 53.23 58.02 67.85\n\
+            70 rot  6: 49.65 54.11 64.32\n\
+            70 rot  7: 35.51 38.70 60.31\n\
+            70 rot  8: 25.78 28.10 57.69\n\
+            70 rot  9: 26.41 28.79 56.76\n\
+            70 rot 10: 27.18 29.63 56.85\n\
+            70 rot 11: 22.35 24.36 56.77\n\
+            70 rot 12: 22.99 25.06 56.90\n\
+            70 rot 13: 19.30 21.04 56.77\n\
+            70 rot 14: 19.62 21.39 56.77\n\
             85 std  1: 91.80 100.06 0.00\n\
             85 std  2: 72.00 78.48 76.74\n\
             85 std  3: 68.00 74.12 81.91\n\
-            85 std  4: 64.00 69.76 73.76\n\
+            85 std  4: 62.73 68.38 72.38\n\
             85 std  5: 56.00 61.04 74.02\n\
             85 std  6: 50.00 54.50 70.50\n\
-            85 std  7: 44.00 47.96 75.04\n\
+            85 std  7: 40.12 43.74 68.94\n\
             85 std  8: 40.00 43.60 70.11\n\
             85 std  9: 32.07 34.96 68.92\n\
             85 std 10: 32.30 35.21 69.03\n\
-            85 std 11: 32.00 34.88 81.29\n\
-            85 std 12: 32.00 34.88 102.10\n\
-            85 std 13: 32.00 34.88 94.13\n\
-            85 std 14: 32.00 34.88 92.58\n\
+            85 std 11: 27.14 29.58 68.94\n\
+            85 std 12: 21.52 23.46 68.66\n\
+            85 std 13: 23.44 25.54 68.94\n\
+            85 std 14: 23.83 25.97 68.94\n\
             85 rot  1: 91.80 100.06 0.00\n\
             85 rot  2: 72.00 78.48 76.74\n\
             85 rot  3: 68.00 74.12 81.91\n\
             85 rot  4: 64.00 69.76 86.83\n\
             85 rot  5: 56.00 61.04 74.02\n\
             85 rot  6: 50.00 54.50 70.50\n\
-            85 rot  7: 44.00 47.96 75.04\n\
-            85 rot  8: 40.00 43.60 87.95\n\
+            85 rot  7: 40.12 43.74 68.94\n\
+            85 rot  8: 30.23 32.95 67.64\n\
             85 rot  9: 32.07 34.96 68.92\n\
             85 rot 10: 32.30 35.21 69.03\n\
-            85 rot 11: 32.00 34.88 81.29\n\
-            85 rot 12: 32.00 34.88 79.20\n\
-            85 rot 13: 32.00 34.88 94.13\n\
-            85 rot 14: 32.00 34.88 92.58\n\
+            85 rot 11: 27.14 29.58 68.94\n\
+            85 rot 12: 27.92 30.43 69.10\n\
+            85 rot 13: 23.44 25.54 68.94\n\
+            85 rot 14: 23.83 25.97 68.94\n\
             110 std  1: 118.80 129.49 0.00\n\
             110 std  2: 72.60 79.13 87.07\n\
             110 std  3: 81.40 88.73 100.78\n\
@@ -2266,9 +2242,9 @@ mod tests {
             110 std  9: 41.80 45.56 89.19\n\
             110 std 10: 41.80 45.56 89.33\n\
             110 std 11: 35.35 38.53 89.21\n\
-            110 std 12: 32.00 34.88 102.10\n\
-            110 std 13: 32.00 34.88 94.13\n\
-            110 std 14: 32.00 34.88 92.58\n\
+            110 std 12: 27.85 30.36 88.86\n\
+            110 std 13: 30.33 33.06 89.22\n\
+            110 std 14: 30.84 33.61 89.22\n\
             110 rot  1: 118.80 129.49 0.00\n\
             110 rot  2: 72.60 79.13 87.07\n\
             110 rot  3: 81.40 88.73 100.78\n\
@@ -2276,13 +2252,13 @@ mod tests {
             110 rot  5: 68.20 74.34 92.02\n\
             110 rot  6: 61.60 67.14 88.86\n\
             110 rot  7: 53.01 57.78 89.22\n\
-            110 rot  8: 40.00 43.60 87.95\n\
+            110 rot  8: 39.79 43.37 87.54\n\
             110 rot  9: 41.80 45.56 89.19\n\
             110 rot 10: 41.80 45.56 89.33\n\
             110 rot 11: 35.35 38.53 89.21\n\
             110 rot 12: 36.47 39.76 89.42\n\
-            110 rot 13: 32.00 34.88 94.13\n\
-            110 rot 14: 32.00 34.88 92.58\n\
+            110 rot 13: 30.33 33.06 89.22\n\
+            110 rot 14: 30.84 33.61 89.22\n\
             160 std  1: 160.00 174.40 0.00\n\
             160 std  2: 105.60 115.10 125.05\n\
             160 std  3: 118.40 129.06 144.93\n\
@@ -2312,6 +2288,22 @@ mod tests {
             160 rot 13: 45.35 49.43 129.77\n\
             160 rot 14: 46.17 50.32 129.77\n";
         assert_eq!(icon_layout_table(), golden);
+
+        // Base sides from the layout before ticket 38, in the same row order: no row may shrink.
+        const PREVIOUS_BASE_SIDES: [f32; 112] = [
+            75.60, 72.00, 68.00, 51.31, 50.81, 49.30, 32.46, 37.28, 26.41, 27.18, 22.35, 17.72, 19.30, 19.62,
+            75.60, 72.00, 68.00, 64.00, 50.81, 49.30, 32.46, 24.89, 26.41, 27.18, 22.35, 22.99, 19.30, 19.62,
+            91.80, 72.00, 68.00, 61.63, 56.00, 50.00, 40.12, 40.00, 32.07, 32.30, 27.14, 21.52, 23.44, 23.83,
+            91.80, 72.00, 68.00, 64.00, 56.00, 50.00, 40.12, 30.23, 32.07, 32.30, 27.14, 27.92, 23.44, 23.83,
+            118.80, 72.60, 81.40, 77.00, 68.20, 61.60, 53.01, 50.60, 41.80, 41.80, 35.35, 27.85, 30.33, 30.84,
+            118.80, 72.60, 81.40, 77.00, 68.20, 61.60, 53.01, 39.79, 41.80, 41.80, 35.35, 36.47, 30.33, 30.84,
+            160.00, 105.60, 118.40, 112.00, 99.20, 89.60, 78.77, 73.60, 60.80, 60.80, 53.09, 41.34, 45.35, 46.17,
+            160.00, 105.60, 118.40, 112.00, 99.20, 89.60, 78.77, 59.55, 60.80, 60.80, 53.09, 54.72, 45.35, 46.17,
+        ];
+        for (line, previous) in golden.lines().zip(PREVIOUS_BASE_SIDES) {
+            let base: f32 = line.split_whitespace().nth(3).unwrap().parse().unwrap();
+            assert!(base >= previous, "icon shrank: {line} (was {previous})");
+        }
     }
 
     // Bugs caught: 0, False positives: 0
