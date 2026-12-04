@@ -894,12 +894,12 @@ impl SpellWheelOverlay {
         };
         ui.text(format!(
             "Input Idx: R1={} R2={} L1={} L2={} Use={} Dodge={}",
-            fmt_vidx(snap.diag.attack_vidx),
-            fmt_vidx(snap.diag.strong_attack_vidx),
-            fmt_vidx(snap.diag.guard_vidx),
-            fmt_vidx(snap.diag.skill_vidx),
-            fmt_vidx(snap.diag.use_item_vidx),
-            fmt_vidx(snap.diag.backstep_vidx),
+            fmt_vidx(snap.diag.vidx.attack),
+            fmt_vidx(snap.diag.vidx.strong_attack),
+            fmt_vidx(snap.diag.vidx.guard),
+            fmt_vidx(snap.diag.vidx.skill),
+            fmt_vidx(snap.diag.vidx.use_item),
+            fmt_vidx(snap.diag.vidx.backstep),
         ));
         ui.text(format!(
             "Back Paddles: L4={} L5={} R4={} R5={} (raw 0x{:08x}) | Sprint: {}",

@@ -34,7 +34,8 @@ use crate::hardswap::runtime::{
 use crate::items::{EquippedConsumableInfo, classify_goods_state, has_enough_fp, lookup_item_name};
 use crate::spells::{AttunedSpellInfo, SpellSchool, lookup_spell_name};
 use crate::state::{
-    DiagnosticsInfo, HidDiag, ManualPulse, ManualTest, PadHud, SharedState, reject_action,
+    DiagnosticsInfo, HidDiag, InputIndices, MOUSE_BUTTON_CODE_BASE, ManualPulse, ManualTest,
+    PadHud, SharedState, mouse_button_index, reject_action,
 };
 use crate::weapons::{
     HardswapWeaponInfo, UNARMED_WEAPON_PARAM_ID, lookup_weapon_name, unupgraded_id, weapon_row,
@@ -293,8 +294,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
     if let Some((target_handle, is_right_hand)) = pending_manual_hs {
         let pad_polling = unsafe { FD4PadManager::instance() }
             .ok()
-            .filter(|pm| !pm.is_back_ground_window)
-            .and_then(|pm| pm.get_in_game_pad())
+            .and_then(in_game_pad)
             .is_some_and(|pad| pad.allow_polling);
         if pad_polling
             && let Some(wep) = recent_weapons
@@ -401,70 +401,21 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
 
     let cast_buttons = active_cast_buttons(stance, right_catalyst, left_catalyst);
     let mut pad_man = unsafe { FD4PadManager::instance_mut() }.ok();
-    let (
-        allow_polling,
-        physical_cast_held,
-        physical_strong_attack,
-        physical_use_item_held,
-        physical_face_dodge_held,
-        physical_crouch_pressed,
-        pad_moving,
-        attack_vidx,
-        strong_attack_vidx,
-        guard_vidx,
-        skill_vidx,
-        use_item_vidx,
-        backstep_vidx,
-    ) = match pad_man.as_deref() {
-        Some(pm) if !pm.is_back_ground_window => match pm.get_in_game_pad() {
-            Some(pad) => (
-                pad.allow_polling,
-                cast_buttons
-                    .into_iter()
-                    .flatten()
-                    .any(|btn| pad.poll_digital_input(cast_button_to_user_input_key(btn))),
-                pad.poll_digital_input(UserInputKey::StrongAttack),
-                pad.poll_digital_input(UserInputKey::UseItem),
-                cfg.split_sprint_dodge && poll_raw_digital_key(pad, UserInputKey::Backstep),
-                cfg.split_sprint_dodge
-                    && cfg.toggle_sprint
-                    && pad.poll_digital_input(UserInputKey::Crouch),
-                cfg.split_sprint_dodge
-                    && (pad.poll_digital_input(UserInputKey::MoveForwards)
-                        || pad.poll_digital_input(UserInputKey::MoveBackwards)
-                        || pad.poll_digital_input(UserInputKey::MoveLeft)
-                        || pad.poll_digital_input(UserInputKey::MoveRight)),
-                resolve_digital_vidx(pad, UserInputKey::Attack),
-                resolve_digital_vidx(pad, UserInputKey::StrongAttack),
-                resolve_digital_vidx(pad, UserInputKey::Guard),
-                resolve_digital_vidx(pad, UserInputKey::Skill),
-                resolve_digital_vidx(pad, UserInputKey::UseItem),
-                resolve_digital_vidx(pad, UserInputKey::Backstep),
-            ),
-            None => (
-                false, false, false, false, false, false, false, None, None, None, None, None, None,
-            ),
-        },
-        _ => (
-            false, false, false, false, false, false, false, None, None, None, None, None, None,
-        ),
-    };
+    let pad = read_pad(
+        pad_man.as_deref().and_then(in_game_pad),
+        &cfg,
+        cast_buttons,
+        settings_open || !local.logged_vidx,
+    );
 
-    if !local.logged_vidx
-        && (attack_vidx.is_some()
-            || strong_attack_vidx.is_some()
-            || guard_vidx.is_some()
-            || skill_vidx.is_some()
-            || use_item_vidx.is_some()
-            || backstep_vidx.is_some())
-    {
+    if !local.logged_vidx && pad.vidx != InputIndices::default() {
         info!(
-            ?attack_vidx,
-            ?strong_attack_vidx,
-            ?guard_vidx,
-            ?skill_vidx,
-            ?use_item_vidx,
-            ?backstep_vidx,
+            attack_vidx = ?pad.vidx.attack,
+            strong_attack_vidx = ?pad.vidx.strong_attack,
+            guard_vidx = ?pad.vidx.guard,
+            skill_vidx = ?pad.vidx.skill,
+            use_item_vidx = ?pad.vidx.use_item,
+            backstep_vidx = ?pad.vidx.backstep,
             "Resolved CSInGamePad virtual digital input indices"
         );
         local.logged_vidx = true;
@@ -500,7 +451,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         touchpad: &input,
         cfg: &cfg.state,
         wheels: &wheels,
-        actions_enabled: allow_polling && !settings_open,
+        actions_enabled: pad.allow_polling && !settings_open,
         dt_ms,
     };
     let sm_intent = local.sm.step(frame, |idx| {
@@ -511,7 +462,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
 
     // The state machine's action, else a running manual test pulse; the flag tells which.
     let effective_action = sm_intent.map(|intent| (intent, true)).or_else(|| {
-        ManualPulse::next_frame(&mut local.manual_pulse, allow_polling)
+        ManualPulse::next_frame(&mut local.manual_pulse, pad.allow_polling)
             .map(|intent| (intent, false))
     });
 
@@ -741,7 +692,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
     // With no Steam Controller connected the mod is inert: the slot locks and the R2 -> Slot 2
     // intercept reset and leave `selected_slot`, `selected_quick_slot` and `R2` to the game
     // (same passthrough rule as sprint). Injection is per frame, so nothing stays held.
-    let slot_control_allowed = input.connected && allow_polling && !settings_open;
+    let slot_control_allowed = input.connected && pad.allow_polling && !settings_open;
     let slot2_raw_slot = attuned_spells
         .get(1)
         .map(|s| s.raw_slot_index as i32)
@@ -751,8 +702,8 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         allow_update: slot_control_allowed,
         attuned_spell_count: attuned_spells.len(),
         eligible: heavy_slot2_button.is_some(),
-        physical_strong_attack,
-        physical_cast_held,
+        physical_strong_attack: pad.strong_attack,
+        physical_cast_held: pad.cast_held,
         touchpad_cast_active: cast_injected,
         external_slot_override: local.sm.hover_select_spell().is_some(),
         lock_slot1_enabled: cfg.state.lock_slot1_default_spell && spells_assigned,
@@ -819,7 +770,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         cast_active: cast_injected || heavy_cast_injected,
         hovered_slot: local.sm.active_hover_spell(),
         hover_edge_slot: local.sm.hover_select_spell(),
-        physical_button_held: physical_cast_held,
+        physical_button_held: pad.cast_held,
         dt_ms,
     }) && let Some(spell) = attuned_spells.get(compact_idx)
     {
@@ -846,7 +797,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         cast_active: item_injected,
         hovered_slot: local.sm.active_hover_consumable(),
         hover_edge_slot: local.sm.hover_select_consumable(),
-        physical_button_held: physical_use_item_held,
+        physical_button_held: pad.use_item_held,
         dt_ms,
     }) && let Some(item) = equipped_consumables.get(compact_idx)
     {
@@ -864,7 +815,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         }
     }
 
-    if let Some((pad, event)) = select_frame_haptic(FrameHapticInput {
+    if let Some((side, event)) = select_frame_haptic(FrameHapticInput {
         intent: sm_intent,
         cast_succeeded: sm_action_succeeded,
         cast_blocked: sm_action_blocked,
@@ -873,7 +824,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         haptics_enabled: cfg.haptics_enabled,
         hover_ticks_enabled: cfg.haptic_hover_ticks,
     }) {
-        shared.send_haptic(pad, event, cfg.haptic_strength, Some(local.hid_generation));
+        shared.send_haptic(side, event, cfg.haptic_strength, Some(local.hid_generation));
     }
 
     let sprint_action = if cfg.split_sprint_dodge {
@@ -881,7 +832,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
             .ok()
             .is_some_and(|m| m.popup_menu.is_some());
         let player_modules = &*player_ins.chr_ins.modules;
-        let is_moving = pad_moving
+        let is_moving = pad.moving
             || player_modules
                 .action_request
                 .movement_request_flags
@@ -894,9 +845,9 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         local.sprint_dodge.step(SprintDodgeInput {
             enabled: input.connected,
             toggle_sprint: cfg.toggle_sprint,
-            allow_gameplay: allow_polling && !settings_open && !menu_popup_open,
-            physical_face_dodge_held,
-            crouch_pressed: physical_crouch_pressed,
+            allow_gameplay: pad.allow_polling && !settings_open && !menu_popup_open,
+            physical_face_dodge_held: pad.face_dodge_held,
+            crouch_pressed: pad.crouch_pressed,
             sprint_paddle_held,
             is_moving,
             is_mounted,
@@ -965,18 +916,13 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
 
         hud.diag = DiagnosticsInfo {
             in_game: true,
-            allow_polling,
+            allow_polling: pad.allow_polling,
             stance,
             right_weapon_id,
             left_weapon_id,
             right_catalyst,
             left_catalyst,
-            attack_vidx,
-            strong_attack_vidx,
-            guard_vidx,
-            skill_vidx,
-            use_item_vidx,
-            backstep_vidx,
+            vidx: pad.vidx,
             back_paddles: input.back_paddles,
             raw_buttons: input.raw_buttons,
             sprint_state: sprint_action.sprint_state,
@@ -1186,164 +1132,186 @@ fn cast_button_to_user_input_key(button: CastButton) -> UserInputKey {
     }
 }
 
-fn resolve_digital_vidx(pad: &CSInGamePad, key: UserInputKey) -> Option<i32> {
-    let group_map = unsafe { pad.input_type_group.as_ref() };
-    let group = group_map.find(&key)?;
+/// What the in-game pad reported at the start of the frame's input handling, before the mod
+/// presses or clears anything. `Default` is "no pad": the window is in the background or the
+/// game has no in-game pad.
+#[derive(Default)]
+struct PadReadout {
+    /// The game is polling the pad (false in menus, cutscenes and loading screens).
+    allow_polling: bool,
+    /// A button that casts with a currently active catalyst is held.
+    cast_held: bool,
+    strong_attack: bool,
+    use_item_held: bool,
+    /// Split Sprint / Dodge only: the dodge button is physically held, even in a menu.
+    face_dodge_held: bool,
+    /// Toggle Sprint only.
+    crouch_pressed: bool,
+    /// Split Sprint / Dodge only: a movement input is held.
+    moving: bool,
+    vidx: InputIndices,
+}
+
+/// The in-game pad, unless the game window is in the background.
+fn in_game_pad(pad_man: &FD4PadManager) -> Option<&CSInGamePad> {
+    if pad_man.is_back_ground_window {
+        return None;
+    }
+    pad_man.get_in_game_pad()
+}
+
+/// Polls everything the frame needs from the in-game pad. `cast_buttons` are the buttons that
+/// cast with the active catalysts; `resolve_vidx` asks for the Diagnostics indices.
+fn read_pad(
+    pad: Option<&CSInGamePad>,
+    cfg: &ModConfig,
+    cast_buttons: [Option<CastButton>; 2],
+    resolve_vidx: bool,
+) -> PadReadout {
+    let Some(pad) = pad else {
+        return PadReadout::default();
+    };
+    let held = |key| pad.poll_digital_input(key);
+    let vidx = |key| resolve_vidx.then(|| resolve_digital_vidx(pad, key)).flatten();
+    PadReadout {
+        allow_polling: pad.allow_polling,
+        cast_held: cast_buttons
+            .into_iter()
+            .flatten()
+            .any(|btn| held(cast_button_to_user_input_key(btn))),
+        strong_attack: held(UserInputKey::StrongAttack),
+        use_item_held: held(UserInputKey::UseItem),
+        face_dodge_held: cfg.split_sprint_dodge
+            && poll_raw_digital_key(pad, UserInputKey::Backstep),
+        crouch_pressed: cfg.split_sprint_dodge && cfg.toggle_sprint && held(UserInputKey::Crouch),
+        moving: cfg.split_sprint_dodge
+            && (held(UserInputKey::MoveForwards)
+                || held(UserInputKey::MoveBackwards)
+                || held(UserInputKey::MoveLeft)
+                || held(UserInputKey::MoveRight)),
+        vidx: InputIndices {
+            attack: vidx(UserInputKey::Attack),
+            strong_attack: vidx(UserInputKey::StrongAttack),
+            guard: vidx(UserInputKey::Guard),
+            skill: vidx(UserInputKey::Skill),
+            use_item: vidx(UserInputKey::UseItem),
+            backstep: vidx(UserInputKey::Backstep),
+        },
+    }
+}
+
+/// The bindings of `key` the game would poll right now, as `(virtual input index, type)`: the
+/// enabled ones (`state_1 && !state_2`) that have a non-negative virtual input index.
+fn active_bindings(pad: &CSPad, key: UserInputKey) -> impl Iterator<Item = (i32, InputType)> {
     let check_map = unsafe { pad.input_code_check.as_ref() };
     let key_assign = unsafe { pad.key_assign.as_ref() };
-    let multi_device = unsafe { pad.pad_device.as_ref().virtual_multi_device.as_ref() };
-    let bit_cap = multi_device.virtual_input_data.dynamic_bitset.integer_count * 32;
+    unsafe { pad.input_type_group.as_ref() }
+        .find(&key)
+        .into_iter()
+        .flat_map(|group| group.iter())
+        .filter_map(move |(mapped_input, input_type)| {
+            let check = check_map.find(&mapped_input)?;
+            let vidx = key_assign.get_virtual_input_index(mapped_input)?;
+            (check.state_1 && !check.state_2 && vidx >= 0).then_some((vidx, input_type))
+        })
+}
 
-    let mut fallback_vidx = None;
-    for (mapped_input, input_type) in group.iter() {
-        if input_type != InputType::AreKeysDown {
+/// How many digital inputs the pad's virtual multi device holds.
+fn digital_bit_capacity(pad: &CSPad) -> usize {
+    let multi_device = unsafe { pad.pad_device.as_ref().virtual_multi_device.as_ref() };
+    multi_device.virtual_input_data.dynamic_bitset.integer_count * 32
+}
+
+/// The mouse button state bound to the virtual input `vidx`, if any.
+fn mouse_button_of(pad: &CSPad, vidx: i32) -> Option<usize> {
+    let key_assign = unsafe { pad.key_assign.as_ref() };
+    key_assign
+        .mouse_button_states_map
+        .find(&vidx)
+        .copied()
+        .and_then(mouse_button_index)
+}
+
+/// The virtual digital input to press for `key`: its first active key-down binding, preferring
+/// one that is not bound to the mouse.
+fn resolve_digital_vidx(pad: &CSPad, key: UserInputKey) -> Option<i32> {
+    let key_assign = unsafe { pad.key_assign.as_ref() };
+    let bit_cap = digital_bit_capacity(pad);
+    let mut mouse_bound = None;
+    for (vidx, input_type) in active_bindings(pad, key) {
+        if input_type != InputType::AreKeysDown || vidx as usize >= bit_cap {
             continue;
         }
-        let Some(check) = check_map.find(&mapped_input) else {
-            continue;
-        };
-        if !(check.state_1 && !check.state_2) {
-            continue;
-        }
-        let Some(vidx) = key_assign.get_virtual_input_index(mapped_input) else {
-            continue;
-        };
-        if vidx < 0 || (vidx as usize) >= bit_cap {
-            continue;
-        }
-        let is_mouse_mapped = key_assign
+        // Any mouse code counts here, not only the button states `mouse_button_index` accepts.
+        let on_mouse = key_assign
             .mouse_button_states_map
             .find(&vidx)
-            .is_some_and(|&m| m > 1000);
-        if !is_mouse_mapped {
+            .is_some_and(|&code| code > MOUSE_BUTTON_CODE_BASE);
+        if !on_mouse {
             return Some(vidx);
         }
-        if fallback_vidx.is_none() {
-            fallback_vidx = Some(vidx);
-        }
+        mouse_bound = mouse_bound.or(Some(vidx));
     }
-
-    fallback_vidx
+    mouse_bound
 }
 
 /// Reads the live physical digital state of `key` directly from `virtual_multi_device`,
 /// ignoring `pad.allow_polling` so held buttons remain observable while menus are open.
-fn poll_raw_digital_key(pad: &CSInGamePad, key: UserInputKey) -> bool {
-    let group_map = unsafe { pad.input_type_group.as_ref() };
-    let Some(group) = group_map.find(&key) else {
-        return false;
-    };
-    let check_map = unsafe { pad.input_code_check.as_ref() };
-    let key_assign = unsafe { pad.key_assign.as_ref() };
+fn poll_raw_digital_key(pad: &CSPad, key: UserInputKey) -> bool {
     let pad_device = unsafe { pad.pad_device.as_ref() };
     let multi_device = unsafe { pad_device.virtual_multi_device.as_ref() };
-    let bit_cap = multi_device.virtual_input_data.dynamic_bitset.integer_count * 32;
-
-    group.iter().any(|(mapped_input, input_type)| {
-        let Some(check) = check_map.find(&mapped_input) else {
-            return false;
-        };
-        if !(check.state_1 && !check.state_2) {
-            return false;
-        }
-        let Some(vidx) = key_assign.get_virtual_input_index(mapped_input) else {
-            return false;
-        };
-        if vidx < 0 || (vidx as usize) >= bit_cap {
+    let bit_cap = digital_bit_capacity(pad);
+    active_bindings(pad, key).any(|(vidx, input_type)| {
+        let index = vidx as usize;
+        if index >= bit_cap {
             return false;
         }
         match input_type {
             InputType::AreKeysDown => {
-                if multi_device.get_virtual_digital_state(vidx as usize) {
-                    return true;
-                }
-                key_assign
-                    .mouse_button_states_map
-                    .find(&vidx)
-                    .copied()
-                    .filter(|&m| m != -1)
-                    .map(|m| m - 1000)
-                    .filter(|&m| m > 0 && m <= 80)
-                    .is_some_and(|m| pad_device.unk78.mouse_button_states[m as usize])
+                multi_device.get_virtual_digital_state(index)
+                    || mouse_button_of(pad, vidx)
+                        .is_some_and(|m| pad_device.unk78.mouse_button_states[m])
             }
-            InputType::AreKeysUp => !multi_device.get_virtual_digital_state(vidx as usize),
-            InputType::IsStickMoving => multi_device.get_virtual_analog_state(vidx as usize) != 0.0,
+            InputType::AreKeysUp => !multi_device.get_virtual_digital_state(index),
+            InputType::IsStickMoving => multi_device.get_virtual_analog_state(index) != 0.0,
         }
     })
 }
 
-fn inject_digital_key(pad: &mut CSInGamePad, key: UserInputKey) -> bool {
+/// Presses `key` on `pad` for this frame. False when the key has no usable binding.
+fn inject_digital_key(pad: &mut CSPad, key: UserInputKey) -> bool {
     let Some(vidx) = resolve_digital_vidx(pad, key) else {
         return false;
     };
-    let pad_device = unsafe { pad.pad_device.as_mut() };
-    let multi_device = unsafe { pad_device.virtual_multi_device.as_mut() };
-    let bit_cap = multi_device.virtual_input_data.dynamic_bitset.integer_count * 32;
-    if vidx >= 0 && (vidx as usize) < bit_cap {
-        multi_device.set_virtual_digital_state(vidx as usize, true);
-        true
-    } else {
-        false
-    }
+    let multi_device = unsafe { pad.pad_device.as_mut().virtual_multi_device.as_mut() };
+    multi_device.set_virtual_digital_state(vidx as usize, true);
+    true
 }
 
+/// Releases every active key-down and stick binding of `key` on `pad`, including the mouse
+/// button state behind a key-down binding.
 fn clear_digital_key(pad: &mut CSPad, key: UserInputKey) {
-    let mut targets: [Option<(usize, InputType, Option<usize>)>; 4] = [None; 4];
-    let mut target_count = 0usize;
-    {
-        let group_map = unsafe { pad.input_type_group.as_ref() };
-        let Some(group) = group_map.find(&key) else {
-            return;
-        };
-        let check_map = unsafe { pad.input_code_check.as_ref() };
-        let key_assign = unsafe { pad.key_assign.as_ref() };
-        for (mapped_input, input_type) in group.iter() {
-            if !matches!(input_type, InputType::AreKeysDown | InputType::IsStickMoving) {
-                continue;
-            }
-            let Some(check) = check_map.find(&mapped_input) else {
-                continue;
-            };
-            if !(check.state_1 && !check.state_2) {
-                continue;
-            }
-            let Some(vidx) = key_assign.get_virtual_input_index(mapped_input) else {
-                continue;
-            };
-            if vidx < 0 {
-                continue;
-            }
-            let mouse_idx = if input_type == InputType::AreKeysDown {
-                key_assign
-                    .mouse_button_states_map
-                    .find(&vidx)
-                    .copied()
-                    .filter(|&m| m != -1)
-                    .map(|m| m - 1000)
-                    .filter(|&m| m > 0 && m <= 80)
-                    .map(|m| m as usize)
-            } else {
-                None
-            };
-            if target_count < targets.len() {
-                targets[target_count] = Some((vidx as usize, input_type, mouse_idx));
-                target_count += 1;
-            }
-        }
+    // Collected first: the walk borrows the pad the writes below mutate. A key has at most
+    // four bindings.
+    let mut targets = [None; 4];
+    let bindings = active_bindings(pad, key).filter(|&(_, ty)| ty != InputType::AreKeysUp);
+    for (target, (vidx, input_type)) in targets.iter_mut().zip(bindings) {
+        let mouse_button = (input_type == InputType::AreKeysDown)
+            .then(|| mouse_button_of(pad, vidx))
+            .flatten();
+        *target = Some((vidx as usize, input_type, mouse_button));
     }
 
+    let bit_cap = digital_bit_capacity(pad);
     let pad_device = unsafe { pad.pad_device.as_mut() };
     let multi_device = unsafe { pad_device.virtual_multi_device.as_mut() };
-    let bit_cap = multi_device.virtual_input_data.dynamic_bitset.integer_count * 32;
-    for (vidx, input_type, mouse_idx) in targets.into_iter().take(target_count).flatten() {
+    for (vidx, input_type, mouse_button) in targets.into_iter().flatten() {
         match input_type {
             InputType::AreKeysDown => {
                 if vidx < bit_cap {
                     multi_device.set_virtual_digital_state(vidx, false);
                 }
-                if let Some(m) = mouse_idx
-                    && m < pad_device.unk78.mouse_button_states.len()
-                {
+                if let Some(m) = mouse_button {
                     pad_device.unk78.mouse_button_states[m] = false;
                 }
             }
@@ -1458,12 +1426,10 @@ fn clear_pad_mouse_bindings(pad: &mut CSPad) {
     clear_digital_key(pad, UserInputKey::MouseMovementX);
     clear_digital_key(pad, UserInputKey::MouseMovementY);
     let key_assign = unsafe { pad.key_assign.as_ref() };
-    let pad_device = unsafe { pad.pad_device.as_mut() };
-    let multi_device = unsafe { pad_device.virtual_multi_device.as_mut() };
-    let bit_cap = multi_device.virtual_input_data.dynamic_bitset.integer_count * 32;
+    let bit_cap = digital_bit_capacity(pad);
+    let multi_device = unsafe { pad.pad_device.as_mut().virtual_multi_device.as_mut() };
     for pair in key_assign.mouse_button_states_map.iter() {
-        if pair.second > 1000
-            && pair.second <= 1080
+        if mouse_button_index(pair.second).is_some()
             && pair.first >= 0
             && (pair.first as usize) < bit_cap
         {

@@ -111,6 +111,32 @@ pub struct HidDiag {
     pub haptics_status: &'static str,
 }
 
+/// The virtual digital input index each button the mod presses currently resolves to in the
+/// game's key bindings (`None`: no usable binding). Only resolved while the settings panel is
+/// open, and until the first resolution has been logged.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct InputIndices {
+    pub attack: Option<i32>,
+    pub strong_attack: Option<i32>,
+    pub guard: Option<i32>,
+    pub skill: Option<i32>,
+    pub use_item: Option<i32>,
+    pub backstep: Option<i32>,
+}
+
+/// `FD4BaseKeyAssign::mouse_button_states_map` gives a virtual input bound to a mouse button
+/// the code `MOUSE_BUTTON_CODE_BASE + n`, where `n` in `1..=MOUSE_BUTTON_STATE_COUNT` indexes
+/// the pad device's mouse button states.
+pub const MOUSE_BUTTON_CODE_BASE: i32 = 1000;
+pub const MOUSE_BUTTON_STATE_COUNT: i32 = 80;
+
+/// The mouse button state a `mouse_button_states_map` code stands for, if it is one the game
+/// reads (`CSPad::index_digital_input` applies the same bounds).
+pub fn mouse_button_index(code: i32) -> Option<usize> {
+    let index = code.checked_sub(MOUSE_BUTTON_CODE_BASE)?;
+    (1..=MOUSE_BUTTON_STATE_COUNT).contains(&index).then_some(index as usize)
+}
+
 /// Diagnostics snapshot for the Page Up in-game settings panel.
 #[derive(Debug, Clone, Default)]
 pub struct DiagnosticsInfo {
@@ -121,12 +147,7 @@ pub struct DiagnosticsInfo {
     pub left_weapon_id: i32,
     pub right_catalyst: CatalystCapabilities,
     pub left_catalyst: CatalystCapabilities,
-    pub attack_vidx: Option<i32>,
-    pub strong_attack_vidx: Option<i32>,
-    pub guard_vidx: Option<i32>,
-    pub skill_vidx: Option<i32>,
-    pub use_item_vidx: Option<i32>,
-    pub backstep_vidx: Option<i32>,
+    pub vidx: InputIndices,
     pub back_paddles: BackPaddles,
     pub raw_buttons: u32,
     pub sprint_state: SprintState,
@@ -999,6 +1020,25 @@ mod tests {
         hud.active = Some((PadSide::Left, weapon));
         assert_eq!(hud.acting_slot(PadSide::Left, PadCategory::Hardswaps), Some(2));
         assert_eq!(hud.acting_slot(PadSide::Left, PadCategory::Spells), None);
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn mouse_button_index_accepts_only_codes_of_the_button_states_the_game_reads() {
+        for (code, index) in [
+            (i32::MIN, None),
+            // The map's "unassigned" value.
+            (-1, None),
+            (0, None),
+            (80, None),
+            (1000, None),
+            (1001, Some(1)),
+            (1080, Some(80)),
+            (1081, None),
+            (i32::MAX, None),
+        ] {
+            assert_eq!(mouse_button_index(code), index, "code {code}");
+        }
     }
 
     /// Runs `pulse` with the game polling the pad until it ends; one intent per frame.
