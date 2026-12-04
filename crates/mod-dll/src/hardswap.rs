@@ -316,7 +316,7 @@ mod tests {
 
     // Bugs caught: 0, False positives: 0
     #[test]
-    fn hardswap_summary_names_the_hand_and_weapon_for_every_outcome() {
+    fn hardswap_summary_gives_each_outcome_its_diagnostics_text() {
         let summary = |outcome: HardswapOutcome| outcome.summary("LH", "Claymore +3");
         assert_eq!(summary(HardswapOutcome::Swapped), "Hardswap LH: Claymore +3");
         assert_eq!(summary(HardswapOutcome::AlreadyEquipped), "Already in LH: Claymore +3");

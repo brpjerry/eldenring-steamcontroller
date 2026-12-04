@@ -376,9 +376,9 @@ impl ManualPulse {
         }
     }
 
-    /// This frame's press of `pulse` while it runs: attributed to the Right pad, and a new press
-    /// on its first frame. The pulse ends, clearing `pulse`, once its frames are used up or the
-    /// game stops polling the pad.
+    /// This frame's press of `pulse` while it has frames left: attributed to the Right pad, and
+    /// a new press on its first frame. A call with no frames left, or while the game is not
+    /// polling the pad, clears `pulse` and returns `None`.
     pub fn next_frame(pulse: &mut Option<Self>, allow_polling: bool) -> Option<CastIntent> {
         let Some(running) = pulse.as_mut().filter(|p| p.frames_left > 0 && allow_polling) else {
             *pulse = None;
@@ -1201,6 +1201,12 @@ mod tests {
         let player = |active_cast_charge_locked| PlayerHud {
             current_fp: 80,
             max_fp: 120,
+            unlocked_magic_slots: 9,
+            active_raw_slot: 3,
+            active_quick_raw_slot: 7,
+            right_weapon_id: 33_000_000,
+            left_weapon_id: 34_000_000,
+            right_catalyst: CatalystCapabilities { can_sorcery: true, ..Default::default() },
             pad_states: sm.pads,
             charge_locked_pad: Some(PadSide::Right),
             last_touch: PerPad { left: None, right: Some(touched_at) },
@@ -1214,7 +1220,11 @@ mod tests {
 
         let snap = HudSnapshot::assemble(hud_tick(), Some(player(true)));
         assert!(snap.in_game);
-        assert_eq!((snap.current_fp, snap.max_fp), (80, 120));
+        assert_eq!((snap.current_fp, snap.max_fp, snap.unlocked_magic_slots), (80, 120, 9));
+        assert_eq!((snap.active_raw_slot, snap.active_quick_raw_slot), (3, 7));
+        let diag = &snap.diag;
+        assert_eq!((diag.right_weapon_id, diag.left_weapon_id), (33_000_000, 34_000_000));
+        assert!(diag.right_catalyst.can_sorcery && !diag.left_catalyst.can_sorcery);
         assert!(snap.pads.right.state.hovered_zone.is_some());
         assert_eq!(snap.pads.right.last_touch, Some(touched_at));
         assert!(snap.pads.right.charge_locked && !snap.pads.left.charge_locked);

@@ -19,8 +19,11 @@ fn active_bindings(pad: &CSPad, key: UserInputKey) -> impl Iterator<Item = (i32,
         .flat_map(|group| group.iter())
         .filter_map(move |(mapped_input, input_type)| {
             let check = check_map.find(&mapped_input)?;
+            if !check.state_1 || check.state_2 {
+                return None;
+            }
             let vidx = key_assign.get_virtual_input_index(mapped_input)?;
-            (check.state_1 && !check.state_2 && vidx >= 0).then_some((vidx, input_type))
+            (vidx >= 0).then_some((vidx, input_type))
         })
 }
 

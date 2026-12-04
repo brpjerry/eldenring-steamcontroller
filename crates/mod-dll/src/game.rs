@@ -82,6 +82,10 @@ struct GameTickState {
 /// timing.
 struct Frame<'a> {
     shared: &'a SharedState,
+    /// The native name tables as of the start of the frame: the display lists and the
+    /// Diagnostics counts of one frame come from the same tables.
+    goods_names: &'a BTreeMap<i32, String>,
+    weapon_names: &'a BTreeMap<i32, String>,
     cfg: ModConfig,
     /// The pad state this frame is stepped with (`LiveHidState::frame_input`).
     input: TouchpadState,
@@ -101,7 +105,13 @@ struct Game {
 
 impl Game {
     /// `None` while no player, or no `GameDataMan` yet, is loaded.
-    fn acquire() -> Option<Self> {
+    ///
+    /// # Safety
+    /// Call on the game thread, from a task of the frame. The references are only valid for
+    /// that task run and are exclusive only while no other `Game` (or other reference to the
+    /// player data or the pad manager) is alive, so hold at most one and drop it before
+    /// returning.
+    unsafe fn acquire() -> Option<Self> {
         let player = unsafe { WorldChrMan::instance() }.ok()?.main_player.as_deref()?;
         let game_data_man = unsafe { GameDataMan::instance_mut() }.ok()?;
         Some(Self {
@@ -233,7 +243,16 @@ impl GameTickState {
             }
         }
         let settings_open = shared.settings_open.load(Ordering::Acquire);
-        Frame { shared, cfg, input, hid, dt_ms, settings_open }
+        Frame {
+            shared,
+            goods_names: shared.goods_names(),
+            weapon_names: shared.weapon_names(),
+            cfg,
+            input,
+            hid,
+            dt_ms,
+            settings_open,
+        }
     }
 
     /// A frame with no player (or no `GameDataMan` yet): resets every controller and the sprint
@@ -688,8 +707,8 @@ impl GameTickState {
             wheels,
             wheel_config: frame.cfg.state,
             peak_pressure: self.peak_pressure,
-            goods_names_loaded: shared.goods_names().len(),
-            weapon_names_loaded: shared.weapon_names().len(),
+            goods_names_loaded: frame.goods_names.len(),
+            weapon_names_loaded: frame.weapon_names.len(),
             hardswap_ready: self.equip_gear_fn.is_some(),
             hardswap_status: self.hardswap_status.clone(),
         };
@@ -780,7 +799,9 @@ pub fn register_game_task(cs_task: &CSTaskImp, shared: Arc<SharedState>) {
 fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
     let frame = local.begin_frame(shared);
     local.settings_cursor.sync(frame.settings_open);
-    let Some(mut game) = Game::acquire() else {
+    // SAFETY: the frame's only `Game`, dropped when this `GameFlowStep` task run returns. The
+    // cursor sync above has released the pad manager, and only owned data leaves the frame.
+    let Some(mut game) = (unsafe { Game::acquire() }) else {
         return local.idle_frame(frame);
     };
     let cfg = &frame.cfg;
@@ -903,7 +924,7 @@ fn read_loadout(frame: &Frame<'_>, game: &Game, want_weapons: bool) -> Loadout {
     let hands = &data.equipment.chr_asm.equipment;
     let right_slot = hands.active_right_weapon_slot();
     let left_slot = hands.active_left_weapon_slot();
-    let goods_names = frame.shared.goods_names();
+    let goods_names = frame.goods_names;
     Loadout {
         current_fp: data.current_fp,
         max_fp: data.current_max_fp,
@@ -956,7 +977,7 @@ fn read_armaments(
                 game.params,
                 right_slot,
                 left_slot,
-                frame.shared.weapon_names(),
+                frame.weapon_names,
                 &frame.cfg.custom_weapon_names,
             )
         } else {
