@@ -2,8 +2,11 @@
 //! banner, caption and label strings. Nothing here draws, so it compiles and is tested on every
 //! platform; `overlay.rs` renders it.
 
+use std::borrow::Cow;
+use std::fmt::{self, Write};
+
 use er_sc_core::{
-    CastHand, HardswapHand, PadCategory, PadSide, PadWheel, StateConfig, TriggerMode,
+    CastButton, CastHand, HardswapHand, PadCategory, PadSide, PadWheel, StateConfig, TriggerMode,
     preferred_pad_for_category, resolve_cast_button,
 };
 
@@ -60,15 +63,19 @@ impl<'a> WheelSlot<'a> {
                 info,
                 target_is_right,
                 ..
-            } => {
-                if target_is_right {
-                    info.equipped_right_active
-                } else {
-                    info.equipped_left_active
-                }
-            }
+            } => info.equipped_in_active_hand(target_is_right),
         }
     }
+}
+
+/// `"RH"` or `"LH"`.
+fn hand_tag(right_hand: bool) -> &'static str {
+    if right_hand { "RH" } else { "LH" }
+}
+
+/// True when a Hardswap can run right now: the swap routine was found and no lockout is active.
+fn hardswap_available(snap: &HudSnapshot) -> bool {
+    snap.diag.hardswap_ready && snap.hardswap_lockout.is_none()
 }
 
 /// One zone of a wheel: its item and what the frame's pad state says about it.
@@ -99,7 +106,7 @@ impl<'a> WheelView<'a> {
         let category = wheel.category;
         let hovered_zone = snap.pads[side].state.hovered_zone;
         let hardswap_target_is_right = cfg.state.hardswap_hand.resolve_is_right_hand(side);
-        let hardswap_available = snap.diag.hardswap_ready && snap.hardswap_lockout.is_none();
+        let hardswap_available = hardswap_available(snap);
         let acting_slot = snap.acting_slot(side, category);
 
         // The wheel's indices were planned from the lengths of the snapshot lists, so every
@@ -187,201 +194,182 @@ pub struct BannerText {
 /// Builds the banner for `view`: it names the hovered slot, else the wheel slot selected in
 /// game, else (Spells and Consumables) a slot kept off the wheel that is selected in game.
 pub fn banner_text(cfg: &ModConfig, snap: &HudSnapshot, view: &WheelView<'_>) -> BannerText {
-    let side = view.side;
-    let role_badge = role_badge(side, &cfg.state);
-    let banner_slot = view.banner_slot();
-
-    let (title, subtitle, title_unusable) = match view.category {
-        PadCategory::Spells => {
-            let banner_spell = match banner_slot {
-                Some(WheelSlot::Spell(s)) => Some(s),
-                _ => snap
-                    .attuned_spells
-                    .first()
-                    .filter(|s| {
-                        cfg.state.lock_slot1_default_spell
-                            && s.raw_slot_index as i32 == snap.active_raw_slot
-                    })
-                    .or_else(|| {
-                        snap.attuned_spells.get(1).filter(|s| {
-                            cfg.state.catalyst_heavy_casts_slot2
-                                && s.raw_slot_index as i32 == snap.active_raw_slot
-                        })
-                    }),
-            };
-            let hand_hint: String = if snap.slot2_reserved
-                && banner_spell.is_some_and(|s| s.compact_index == 1)
-            {
-                "R2".to_string()
-            } else if !cfg.state.trigger_mode.casts_from_touchpad() {
-                "HOVER SELECT".to_string()
-            } else {
-                match cfg.cast_hand {
-                    CastHand::Auto => match banner_spell {
-                        Some(spell) => match resolve_cast_button(
-                            cfg.cast_hand,
-                            side,
-                            spell.school,
-                            snap.diag.stance,
-                            snap.diag.right_catalyst,
-                            snap.diag.left_catalyst,
-                        ) {
-                            Some(btn) => format!("AUTO {}", btn.label()),
-                            None => "NO CATALYST".to_string(),
-                        },
-                        None => "AUTO".to_string(),
-                    },
-                    _ => {
-                        let school = banner_spell.map(|s| s.school).unwrap_or(SpellSchool::Other);
-                        resolve_cast_button(
-                            cfg.cast_hand,
-                            side,
-                            school,
-                            snap.diag.stance,
-                            snap.diag.right_catalyst,
-                            snap.diag.left_catalyst,
-                        )
-                        .map(|b| b.label().to_string())
-                        .unwrap_or_else(|| "--".to_string())
-                    }
-                }
-            };
-            let sub = if view.charge_locked {
-                format!(
-                    "{role_badge}  |  {hand_hint}  |  CHARGING  |  FP {}/{}",
-                    snap.current_fp, snap.max_fp
-                )
-            } else {
-                format!(
-                    "{role_badge}  |  {hand_hint}  |  FP {}/{}",
-                    snap.current_fp, snap.max_fp
-                )
-            };
-            let title = banner_spell.map(|sp| {
-                if sp.fp_cost > 0 {
-                    format!("{}   ({} FP)", sp.name, sp.fp_cost)
-                } else {
-                    sp.name.clone()
-                }
-            });
-            let unusable = banner_spell.is_some_and(|sp| !sp.has_enough_fp);
-            (title, sub, unusable)
-        }
-        PadCategory::Consumables => {
-            let banner_item = match banner_slot {
-                Some(WheelSlot::Consumable(c)) => Some(c),
-                _ => snap.equipped_consumables.first().filter(|c| {
-                    cfg.state.lock_slot1_default_consumable
-                        && c.raw_slot_index as i32 == snap.active_quick_raw_slot
-                }),
-            };
-            let action_hint = if banner_item.is_some_and(|it| it.is_consumable && it.quantity == 0)
-            {
-                "EMPTY"
-            } else if banner_item.is_some_and(|it| !it.has_enough_fp) {
-                "LOW FP"
-            } else if !cfg.state.trigger_mode.casts_from_touchpad() {
-                "HOVER SELECT"
-            } else {
-                "USE ITEM (X)"
-            };
-            let sub = format!("{role_badge}  |  {action_hint}");
-            let title = banner_item.map(|it| {
-                if it.is_consumable {
-                    if it.quantity == 0 {
-                        format!("{}   (EMPTY)", it.name)
-                    } else if it.fp_cost > 0 {
-                        format!("{}   (x{}, {} FP)", it.name, it.quantity, it.fp_cost)
-                    } else {
-                        format!("{}   (x{})", it.name, it.quantity)
-                    }
-                } else if it.fp_cost > 0 {
-                    format!("{}   ({} FP)", it.name, it.fp_cost)
-                } else {
-                    it.name.clone()
-                }
-            });
-            let unusable = banner_item.is_some_and(|it| !it.can_use);
-            (title, sub, unusable)
-        }
-        PadCategory::Hardswaps => {
-            let hardswap_target_is_right = cfg.state.hardswap_hand.resolve_is_right_hand(side);
-            let hardswap_available = snap.diag.hardswap_ready && snap.hardswap_lockout.is_none();
-            let banner_wep = match banner_slot {
-                Some(WheelSlot::Weapon { info, .. }) => Some(info),
-                _ => None,
-            };
-            let already_in_target = banner_wep.is_some_and(|w| {
-                if hardswap_target_is_right {
-                    w.equipped_right_active
-                } else {
-                    w.equipped_left_active
-                }
-            });
-            let hand_str = if hardswap_target_is_right { "RH" } else { "LH" };
-            let action_hint = if !snap.diag.hardswap_ready {
-                "UNAVAILABLE".to_string()
-            } else if snap.hardswap_lockout.is_some() {
-                "LOCKED".to_string()
-            } else if already_in_target {
-                format!("EQUIPPED {hand_str}")
-            } else if cfg.state.trigger_mode == TriggerMode::HoverOnly {
-                format!("SWAP {hand_str} (CLICK)")
-            } else {
-                format!("SWAP {hand_str}")
-            };
-            let sub = format!("{role_badge}  |  {action_hint}");
-            let title = banner_wep.map(|w| w.name.clone());
-            let unusable = !hardswap_available;
-            (title, sub, unusable)
-        }
+    let slot = view.banner_slot();
+    let (title, hint, title_unusable) = match view.category {
+        PadCategory::Spells => spell_banner(cfg, snap, view, slot),
+        PadCategory::Consumables => consumable_banner(cfg, snap, slot),
+        PadCategory::Hardswaps => hardswap_banner(cfg, snap, view.side, slot),
     };
-
     BannerText {
         title,
-        subtitle,
+        subtitle: format!("{}  |  {hint}", role_badge(view.side, &cfg.state)),
         title_is_hovered: view.hovered_slot().is_some(),
         title_unusable,
     }
+}
+
+/// A banner's `(title, hint after the role badge, title unusable)`.
+type BannerParts = (Option<String>, String, bool);
+
+fn spell_banner(
+    cfg: &ModConfig,
+    snap: &HudSnapshot,
+    view: &WheelView<'_>,
+    slot: Option<WheelSlot<'_>>,
+) -> BannerParts {
+    let selected = |s: &&AttunedSpellInfo| s.raw_slot_index as i32 == snap.active_raw_slot;
+    // Slot 1 and Slot 2 are named while their setting keeps them off the wheel.
+    let spell = match slot {
+        Some(WheelSlot::Spell(s)) => Some(s),
+        _ => snap
+            .attuned_spells
+            .first()
+            .filter(|s| cfg.state.lock_slot1_default_spell && selected(s))
+            .or_else(|| {
+                let slot2 = snap.attuned_spells.get(1);
+                slot2.filter(|s| cfg.state.catalyst_heavy_casts_slot2 && selected(s))
+            }),
+    };
+    let cast_button = |school| {
+        resolve_cast_button(
+            cfg.cast_hand,
+            view.side,
+            school,
+            snap.diag.stance,
+            snap.diag.right_catalyst,
+            snap.diag.left_catalyst,
+        )
+    };
+    let hand_hint: Cow<'_, str> = if snap.slot2_reserved
+        && spell.is_some_and(|s| s.compact_index == 1)
+    {
+        "R2".into()
+    } else if !cfg.state.trigger_mode.casts_from_touchpad() {
+        "HOVER SELECT".into()
+    } else if cfg.cast_hand == CastHand::Auto {
+        match spell.map(|s| cast_button(s.school)) {
+            Some(Some(button)) => format!("AUTO {}", button.label()).into(),
+            Some(None) => "NO CATALYST".into(),
+            None => "AUTO".into(),
+        }
+    } else {
+        let school = spell.map_or(SpellSchool::Other, |s| s.school);
+        cast_button(school).map_or("--", CastButton::label).into()
+    };
+    let charging = if view.charge_locked { "  |  CHARGING" } else { "" };
+    let hint = format!("{hand_hint}{charging}  |  FP {}/{}", snap.current_fp, snap.max_fp);
+    let title = spell.map(|sp| {
+        if sp.fp_cost > 0 {
+            format!("{}   ({} FP)", sp.name, sp.fp_cost)
+        } else {
+            sp.name.clone()
+        }
+    });
+    (title, hint, spell.is_some_and(|sp| !sp.has_enough_fp))
+}
+
+fn consumable_banner(
+    cfg: &ModConfig,
+    snap: &HudSnapshot,
+    slot: Option<WheelSlot<'_>>,
+) -> BannerParts {
+    // Quick Slot 1 is named while its setting keeps it off the wheel.
+    let item = match slot {
+        Some(WheelSlot::Consumable(c)) => Some(c),
+        _ => snap.equipped_consumables.first().filter(|c| {
+            cfg.state.lock_slot1_default_consumable
+                && c.raw_slot_index as i32 == snap.active_quick_raw_slot
+        }),
+    };
+    let hint = if item.is_some_and(|it| it.is_consumable && it.quantity == 0) {
+        "EMPTY"
+    } else if item.is_some_and(|it| !it.has_enough_fp) {
+        "LOW FP"
+    } else if !cfg.state.trigger_mode.casts_from_touchpad() {
+        "HOVER SELECT"
+    } else {
+        "USE ITEM (X)"
+    };
+    let title = item.map(|it| {
+        if it.is_consumable {
+            if it.quantity == 0 {
+                format!("{}   (EMPTY)", it.name)
+            } else if it.fp_cost > 0 {
+                format!("{}   (x{}, {} FP)", it.name, it.quantity, it.fp_cost)
+            } else {
+                format!("{}   (x{})", it.name, it.quantity)
+            }
+        } else if it.fp_cost > 0 {
+            format!("{}   ({} FP)", it.name, it.fp_cost)
+        } else {
+            it.name.clone()
+        }
+    });
+    (title, hint.to_string(), item.is_some_and(|it| !it.can_use))
+}
+
+fn hardswap_banner(
+    cfg: &ModConfig,
+    snap: &HudSnapshot,
+    side: PadSide,
+    slot: Option<WheelSlot<'_>>,
+) -> BannerParts {
+    let target_is_right = cfg.state.hardswap_hand.resolve_is_right_hand(side);
+    let hand = hand_tag(target_is_right);
+    let weapon = match slot {
+        Some(WheelSlot::Weapon { info, .. }) => Some(info),
+        _ => None,
+    };
+    let hint = if !snap.diag.hardswap_ready {
+        "UNAVAILABLE".to_string()
+    } else if snap.hardswap_lockout.is_some() {
+        "LOCKED".to_string()
+    } else if weapon.is_some_and(|w| w.equipped_in_active_hand(target_is_right)) {
+        format!("EQUIPPED {hand}")
+    } else if cfg.state.trigger_mode == TriggerMode::HoverOnly {
+        format!("SWAP {hand} (CLICK)")
+    } else {
+        format!("SWAP {hand}")
+    };
+    (weapon.map(|w| w.name.clone()), hint, !hardswap_available(snap))
 }
 
 /// The compact pill under a slot: `#N` badge (Show Slot Badges), FP cost / quantity / `+N`
 /// (Show Cost / Qty / +Lvl), and, independent of both toggles, the `RH`/`LH` tag on a weapon
 /// equipped in the opposite hand. Empty when there is nothing to show.
 pub fn slot_caption(slot: WheelSlot<'_>, overlay: &OverlayConfig) -> String {
-    let mut sub = String::new();
+    let (compact_index, separator) = match slot {
+        WheelSlot::Spell(spell) => (spell.compact_index, "  "),
+        WheelSlot::Consumable(item) => (item.compact_index, "  "),
+        WheelSlot::Weapon { info, .. } => (info.compact_index, " "),
+    };
+    let mut caption = String::new();
+    // Writing to a `String` cannot fail.
+    let mut piece = |piece: fmt::Arguments<'_>| {
+        if !caption.is_empty() {
+            caption.push_str(separator);
+        }
+        let _ = caption.write_fmt(piece);
+    };
+    if overlay.show_slot_badges {
+        piece(format_args!("#{}", compact_index + 1));
+    }
     match slot {
         WheelSlot::Spell(spell) => {
-            if overlay.show_slot_badges {
-                sub.push_str(&format!("#{}", spell.compact_index + 1));
-            }
             if overlay.show_fp_cost && spell.fp_cost > 0 {
-                if !sub.is_empty() {
-                    sub.push_str("  ");
-                }
-                sub.push_str(&format!("{} FP", spell.fp_cost));
+                piece(format_args!("{} FP", spell.fp_cost));
             }
         }
         WheelSlot::Consumable(item) => {
-            if overlay.show_slot_badges {
-                sub.push_str(&format!("#{}", item.compact_index + 1));
-            }
-            if overlay.show_fp_cost {
-                if item.is_consumable {
-                    if !sub.is_empty() {
-                        sub.push_str("  ");
-                    }
-                    if item.quantity == 0 {
-                        sub.push('0');
-                    } else {
-                        sub.push_str(&format!("x{}", item.quantity));
-                    }
-                } else if item.fp_cost > 0 {
-                    if !sub.is_empty() {
-                        sub.push_str("  ");
-                    }
-                    sub.push_str(&format!("{} FP", item.fp_cost));
+            // A stack shows its count, a reusable tool its FP cost if it has one.
+            if overlay.show_fp_cost && item.is_consumable {
+                if item.quantity == 0 {
+                    piece(format_args!("0"));
+                } else {
+                    piece(format_args!("x{}", item.quantity));
                 }
+            } else if overlay.show_fp_cost && item.fp_cost > 0 {
+                piece(format_args!("{} FP", item.fp_cost));
             }
         }
         WheelSlot::Weapon {
@@ -389,42 +377,28 @@ pub fn slot_caption(slot: WheelSlot<'_>, overlay: &OverlayConfig) -> String {
             target_is_right,
             ..
         } => {
-            if overlay.show_slot_badges {
-                sub.push_str(&format!("#{}", info.compact_index + 1));
-            }
             if overlay.show_fp_cost && info.upgrade_level > 0 {
-                if !sub.is_empty() {
-                    sub.push(' ');
-                }
-                sub.push_str(&format!("+{}", info.upgrade_level));
+                piece(format_args!("+{}", info.upgrade_level));
             }
-            let opposite_tag = if target_is_right && info.equipped_left_active {
-                Some("LH")
-            } else if !target_is_right && info.equipped_right_active {
-                Some("RH")
-            } else {
-                None
-            };
-            if let Some(tag) = opposite_tag {
-                if !sub.is_empty() {
-                    sub.push(' ');
-                }
-                sub.push_str(tag);
+            if info.equipped_in_active_hand(!target_is_right) {
+                piece(format_args!("{}", hand_tag(!target_is_right)));
             }
         }
     }
-    sub
+    caption
 }
 
-/// Shortens `name` to at most `max_chars` characters, ending a cut name with `.`.
-pub fn abbreviate_name(name: &str, max_chars: usize) -> String {
-    let count = name.chars().count();
-    if count <= max_chars {
-        return name.to_string();
+/// Longest slot name drawn in place of a missing icon, in characters.
+const SLOT_LABEL_MAX_CHARS: usize = 14;
+
+/// `name` cut to [`SLOT_LABEL_MAX_CHARS`] characters; a cut name ends in `.`.
+pub fn abbreviate_name(name: &str) -> Cow<'_, str> {
+    if name.chars().count() <= SLOT_LABEL_MAX_CHARS {
+        return Cow::Borrowed(name);
     }
-    let mut s: String = name.chars().take(max_chars.saturating_sub(1)).collect();
-    s.push('.');
-    s
+    let mut short: String = name.chars().take(SLOT_LABEL_MAX_CHARS - 1).collect();
+    short.push('.');
+    Cow::Owned(short)
 }
 
 /// The pad whose wheel the settings panel previews in tap-to-show mode when no pad is active:
@@ -845,12 +819,12 @@ mod tests {
     // Bugs caught: 0, False positives: 0
     #[test]
     fn abbreviate_name_cuts_past_the_limit_by_characters() {
-        assert_eq!(abbreviate_name("Comet", 14), "Comet");
-        assert_eq!(abbreviate_name("Carian Slicer!", 14), "Carian Slicer!");
-        assert_eq!(abbreviate_name("Glintstone Pebble", 14), "Glintstone Pe.");
+        assert_eq!(abbreviate_name("Comet"), "Comet");
+        assert_eq!(abbreviate_name("Carian Slicer!"), "Carian Slicer!");
+        assert_eq!(abbreviate_name("Glintstone Pebble"), "Glintstone Pe.");
         // Counted in characters, not bytes: 14 two-byte characters fit, 15 are cut to 13.
-        assert_eq!(abbreviate_name(&"é".repeat(14), 14), "é".repeat(14));
-        assert_eq!(abbreviate_name(&"é".repeat(15), 14), format!("{}.", "é".repeat(13)));
+        assert_eq!(abbreviate_name(&"é".repeat(14)), "é".repeat(14));
+        assert_eq!(abbreviate_name(&"é".repeat(15)), format!("{}.", "é".repeat(13)));
     }
 
     // Bugs caught: 0, False positives: 0

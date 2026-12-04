@@ -1993,7 +1993,7 @@ fn draw_slot_content(c: &WheelCtx<'_>, w: &Wheel<'_>, z: &SlotView<'_>) {
 
 fn draw_slot_label(c: &WheelCtx<'_>, anchor: [f32; 2], slot: WheelSlot<'_>, is_hovered: bool) {
     let &WheelCtx { scale, alpha, .. } = c;
-    let short_name = abbreviate_name(slot.name(), 14);
+    let short_name = abbreviate_name(slot.name());
     let name_col = if !slot.can_use() {
         rgb_a(COL_LOW_FP, 0.92 * alpha)
     } else if is_hovered {
