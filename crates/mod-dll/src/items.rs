@@ -159,43 +159,52 @@ pub mod runtime {
         "item_dlc02.msgbnd.dcx",
     ];
 
-    /// Spawns a one-shot background worker thread to load native localized `GoodsName` FMG
-    /// strings from loose/me3 `msg/` overrides or `Data0.bhd`/`Data0.bdt` without ever
-    /// blocking `GameFlowStep` or DX12 `Present`.
+    /// Spawns a one-shot background worker thread to load native localized `GoodsName` and
+    /// `WeaponName` FMG strings in a single pass over loose/me3 `msg/` overrides or
+    /// `Data0.bhd`/`Data0.bdt` without ever blocking `GameFlowStep` or DX12 `Present`.
     pub fn spawn_goods_name_loader(shared: Arc<SharedState>) {
         let spawn = std::thread::Builder::new()
             .name("er-sc-fmg".to_string())
             .spawn(move || {
                 let Some(exe_path) = resolve_exe_path() else {
-                    warn!("Could not resolve eldenring.exe path for GoodsName FMG loader");
+                    warn!("Could not resolve eldenring.exe path for FMG name loader");
                     return;
                 };
                 let Some(game_dir) = exe_path.parent() else {
                     return;
                 };
-                let names = load_fmg_tables_from_game(game_dir, &exe_path, "goodsname");
-                let count = names.len();
-                if count > 0 {
+                let (goods, weapons) = load_goods_and_weapon_names_from_game(game_dir, &exe_path);
+                let goods_count = goods.len();
+                let weapons_count = weapons.len();
+                if goods_count > 0 {
                     if let Ok(mut guard) = shared.goods_names.write() {
-                        *guard = names;
+                        *guard = goods;
                     }
-                    info!(count, "Loaded native Elden Ring GoodsName FMG entries");
+                    info!(count = goods_count, "Loaded native Elden Ring GoodsName FMG entries");
                 } else {
                     warn!("No native GoodsName FMG entries loaded; using fallback item names");
                 }
+                if weapons_count > 0 {
+                    if let Ok(mut guard) = shared.weapon_names.write() {
+                        *guard = weapons;
+                    }
+                    info!(count = weapons_count, "Loaded native Elden Ring WeaponName FMG entries");
+                } else {
+                    warn!("No native WeaponName FMG entries loaded; using fallback weapon names");
+                }
             });
         if let Err(e) = spawn {
-            warn!("Failed to spawn GoodsName FMG loader thread: {e}");
+            warn!("Failed to spawn FMG name loader thread: {e}");
         }
     }
 
-    pub(crate) fn load_fmg_tables_from_game(
+    pub(crate) fn load_goods_and_weapon_names_from_game(
         game_dir: &Path,
         exe_path: &Path,
-        stem_prefix: &str,
-    ) -> BTreeMap<i32, String> {
+    ) -> (BTreeMap<i32, String>, BTreeMap<i32, String>) {
         let oodle = OodleDecompressor::load(Some(game_dir));
-        let mut names = BTreeMap::new();
+        let mut loose_goods = BTreeMap::new();
+        let mut loose_weapons = BTreeMap::new();
 
         // 1. Prefer loose / me3-redirected `msg/engus/item*.msgbnd.dcx`.
         let loose_dir = game_dir.join("msg").join("engus");
@@ -203,20 +212,28 @@ pub mod runtime {
         for (idx, filename) in MSGBND_FILES.iter().enumerate() {
             let path = loose_dir.join(filename);
             if let Ok(raw) = fs::read(&path) {
-                match decompress_dcx_payload(&raw, oodle.as_ref())
-                    .and_then(|bnd| merge_fmg_from_bnd4(&bnd, stem_prefix, &mut names))
-                {
-                    Ok(n) if n > 0 => {
-                        loaded_loose[idx] = true;
-                        debug!(file = filename, entries = n, stem_prefix, "Loaded loose FMG entries");
+                match decompress_dcx_payload(&raw, oodle.as_ref()) {
+                    Ok(bnd) => {
+                        let g = merge_fmg_from_bnd4(&bnd, "goodsname", &mut loose_goods)
+                            .unwrap_or(0);
+                        let w = merge_fmg_from_bnd4(&bnd, "weaponname", &mut loose_weapons)
+                            .unwrap_or(0);
+                        if g > 0 || w > 0 {
+                            loaded_loose[idx] = true;
+                            debug!(
+                                file = filename,
+                                goods = g,
+                                weapons = w,
+                                "Loaded loose FMG entries"
+                            );
+                        }
                     }
-                    Ok(_) => {}
                     Err(e) => warn!(path = %path.display(), "Failed parsing loose msgbnd: {e}"),
                 }
             }
         }
         if loaded_loose.iter().all(|&ok| ok) {
-            return names;
+            return (loose_goods, loose_weapons);
         }
 
         // 2. Load any missing base/DLC msgbnd files from packed `Data0.bhd` / `Data0.bdt`.
@@ -224,11 +241,12 @@ pub mod runtime {
             Ok(opened) => opened,
             Err(e) => {
                 warn!("Data0 archive unavailable for FMG names: {e}");
-                return names;
+                return (loose_goods, loose_weapons);
             }
         };
 
-        let mut packed_names = BTreeMap::new();
+        let mut packed_goods = BTreeMap::new();
+        let mut packed_weapons = BTreeMap::new();
         for (idx, filename) in MSGBND_FILES.iter().enumerate() {
             if loaded_loose[idx] {
                 continue;
@@ -240,16 +258,30 @@ pub mod runtime {
             match archive
                 .read_entry(&mut bdt_file, &entry)
                 .and_then(|raw| decompress_dcx_payload(&raw, oodle.as_ref()))
-                .and_then(|bnd| merge_fmg_from_bnd4(&bnd, stem_prefix, &mut packed_names))
             {
-                Ok(n) => debug!(file = filename, entries = n, stem_prefix, "Loaded Data0 FMG entries"),
+                Ok(bnd) => {
+                    let g = merge_fmg_from_bnd4(&bnd, "goodsname", &mut packed_goods);
+                    let w = merge_fmg_from_bnd4(&bnd, "weaponname", &mut packed_weapons);
+                    match (g, w) {
+                        (Ok(gc), Ok(wc)) => debug!(
+                            file = filename,
+                            goods = gc,
+                            weapons = wc,
+                            "Loaded Data0 FMG entries"
+                        ),
+                        (Err(e), _) | (_, Err(e)) => {
+                            warn!(vpath, "Failed parsing packed FMG tables: {e}")
+                        }
+                    }
+                }
                 Err(e) => warn!(vpath, "Failed loading packed msgbnd: {e}"),
             }
         }
 
         // Keep loose/me3 overrides higher priority than packed Data0 entries.
-        packed_names.extend(names);
-        packed_names
+        packed_goods.extend(loose_goods);
+        packed_weapons.extend(loose_weapons);
+        (packed_goods, packed_weapons)
     }
 
     fn open_data0(game_dir: &Path, exe_path: &Path) -> Result<(Bhd5Archive, File), String> {
@@ -476,15 +508,24 @@ mod tests {
             std::env::var("ER_GAME_DIR").expect("set ER_GAME_DIR to Elden Ring Game directory"),
         );
         let exe_path = game_dir.join("eldenring.exe");
-        let names = runtime::load_fmg_tables_from_game(&game_dir, &exe_path, "goodsname");
+        let (goods, weapons) = runtime::load_goods_and_weapon_names_from_game(&game_dir, &exe_path);
         assert!(
-            names.len() > 500,
+            goods.len() > 500,
             "expected >500 native GoodsName entries, got {}",
-            names.len()
+            goods.len()
         );
         assert!(
-            names.values().any(|v| v.contains("Flask of Crimson Tears")),
+            goods.values().any(|v| v.contains("Flask of Crimson Tears")),
             "expected Flask of Crimson Tears in loaded GoodsName entries"
+        );
+        assert!(
+            weapons.len() > 200,
+            "expected >200 native WeaponName entries, got {}",
+            weapons.len()
+        );
+        assert!(
+            weapons.values().any(|v| v == "Claymore"),
+            "expected Claymore in loaded WeaponName entries"
         );
     }
 }

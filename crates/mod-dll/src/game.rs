@@ -11,24 +11,31 @@ use std::time::{Duration, Instant};
 
 use eldenring::cs::{
     CSInGamePad, CSMenuManImp, CSMouseMan, CSPad, CSTaskGroupIndex, CSTaskImp, ChrAsmArmStyle,
-    EquipGameData, EquipParamGoods, EquipParamWeapon, GameDataMan, ItemCategory, ItemId, Magic,
-    SoloParamRepository, UserInputKey, WorldChrMan,
+    ChrAsmSlot, EquipGameData, EquipParamGoods, EquipParamWeapon, GaitemHandle, GameDataMan,
+    ItemCategory, ItemId, Magic, SoloParamRepository, UserInputKey, WorldChrMan,
 };
 use eldenring::fd4::{FD4PadManager, FD4TaskData, InputType};
 use er_sc_core::{
     CastAction, CastButton, CastStateMachine, CatalystCapabilities, FrameHapticInput,
-    HeavySlot2Controller, HeavySlot2Input, PadActionTarget, PadCategory, PadSide,
-    Slot1LockController, Slot1LockInput, TouchpadState, WeaponStance, active_cast_buttons,
-    compact_attuned_spells, compact_equipped_items, resolve_cast_button,
-    resolve_heavy_slot2_cast_button, select_frame_haptic,
+    HeavySlot2Controller, HeavySlot2Input, MAX_HARDSWAP_WEAPONS, PadActionTarget, PadCategory,
+    PadSide, Slot1LockController, Slot1LockInput, TouchpadState, WeaponInventoryCandidate,
+    WeaponStance, active_cast_buttons, compact_attuned_spells, compact_equipped_items,
+    resolve_cast_button, resolve_heavy_slot2_cast_button, select_frame_haptic,
+    select_recent_weapons,
 };
 use fromsoftware_shared::{FromStatic, SharedTaskImpExt};
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use crate::config::ModConfig;
 use crate::items::{EquippedConsumableInfo, classify_goods_state, lookup_item_name};
 use crate::spells::{AttunedSpellInfo, SpellSchool, lookup_spell_name};
 use crate::state::{DiagnosticsInfo, SharedState};
+use crate::weapons::runtime::{
+    EquipGearFn, HardswapOutcome, execute_hardswap, resolve_equip_gear_fn,
+};
+use crate::weapons::{
+    HardswapWeaponInfo, UNARMED_WEAPON_PARAM_ID, lookup_weapon_name, weapon_upgrade_level,
+};
 
 const STALE_HID_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -47,6 +54,9 @@ struct GameTickState {
     manual_pulse_first: bool,
     last_cast_summary: String,
     logged_vidx: bool,
+    equip_gear_resolved: bool,
+    equip_gear_fn: Option<EquipGearFn>,
+    hardswap_status: String,
     saved_show_cursor: Option<bool>,
     saved_disable_mouse_cursor: Option<bool>,
 }
@@ -68,6 +78,9 @@ impl Default for GameTickState {
             manual_pulse_first: false,
             last_cast_summary: "None yet".to_string(),
             logged_vidx: false,
+            equip_gear_resolved: false,
+            equip_gear_fn: None,
+            hardswap_status: "Pending AOB scan...".to_string(),
             saved_show_cursor: None,
             saved_disable_mouse_cursor: None,
         }
@@ -165,14 +178,29 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         }
     }
 
+    if !local.equip_gear_resolved {
+        local.equip_gear_resolved = true;
+        match resolve_equip_gear_fn() {
+            Ok(func) => {
+                local.equip_gear_fn = Some(func);
+                local.hardswap_status = "Ready (EquipGear resolved)".to_string();
+            }
+            Err(err) => {
+                warn!(error = %err, "Failed to resolve EquipGear AOB; Hardswaps disabled");
+                local.equip_gear_fn = None;
+                local.hardswap_status = format!("Disabled ({err})");
+            }
+        }
+    }
+
     let settings_open = shared.settings_open.load(Ordering::Acquire);
     sync_settings_cursor_and_mouse_block(settings_open, local);
 
-    let in_game = unsafe { WorldChrMan::instance() }
+    let main_player = unsafe { WorldChrMan::instance() }
         .ok()
-        .is_some_and(|w| w.main_player.is_some());
+        .and_then(|w| w.main_player.as_deref());
 
-    if !in_game {
+    let Some(player_ins) = main_player else {
         let _ = local
             .sm
             .step_with_timing(&input, &cfg.to_state_config(), 0, false, dt_ms, |_| false);
@@ -190,6 +218,9 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         }
         if let Ok(mut manual_item) = shared.manual_test_item.lock() {
             *manual_item = None;
+        }
+        if let Ok(mut manual_hs) = shared.manual_test_hardswap.lock() {
+            *manual_hs = None;
         }
         if let Ok(mut hud) = shared.hud.lock() {
             *hud = Default::default();
@@ -211,9 +242,16 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
                 .try_read()
                 .map(|g| g.len())
                 .unwrap_or(0);
+            hud.diag.weapon_names_loaded = shared
+                .weapon_names
+                .try_read()
+                .map(|w| w.len())
+                .unwrap_or(0);
+            hud.diag.hardswap_ready = local.equip_gear_fn.is_some();
+            hud.diag.hardswap_status = local.hardswap_status.clone();
         }
         return;
-    }
+    };
 
     let Ok(game_data_man) = (unsafe { GameDataMan::instance_mut() }) else {
         return;
@@ -233,11 +271,11 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
     };
     let right_slot = chr_asm.equipment.active_right_weapon_slot();
     let left_slot = chr_asm.equipment.active_left_weapon_slot();
-    let right_weapon_id = chr_asm.equipment_param_ids[right_slot as usize];
-    let left_weapon_id = chr_asm.equipment_param_ids[left_slot as usize];
+    let mut right_weapon_id = chr_asm.equipment_param_ids[right_slot as usize];
+    let mut left_weapon_id = chr_asm.equipment_param_ids[left_slot as usize];
 
-    let right_catalyst = inspect_catalyst(solo_param, right_weapon_id);
-    let left_catalyst = inspect_catalyst(solo_param, left_weapon_id);
+    let mut right_catalyst = inspect_catalyst(solo_param, right_weapon_id);
+    let mut left_catalyst = inspect_catalyst(solo_param, left_weapon_id);
 
     let (equipped_consumables, goods_names_loaded) = {
         let goods_guard = shared.goods_names.try_read().ok();
@@ -252,6 +290,82 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         );
         (items, goods_names.len())
     };
+
+    let (mut recent_weapons, weapon_names_loaded) = {
+        let weapon_guard = shared.weapon_names.try_read().ok();
+        let empty_names = BTreeMap::new();
+        let weapon_names = weapon_guard.as_deref().unwrap_or(&empty_names);
+        let weapons = extract_recent_weapons(
+            &player_data.equipment,
+            solo_param,
+            right_slot,
+            left_slot,
+            weapon_names,
+            &cfg.custom_weapon_names,
+        );
+        (weapons, weapon_names.len())
+    };
+
+    if let Ok(mut manual_hs) = shared.manual_test_hardswap.lock()
+        && let Some((compact_idx, is_right_hand)) = manual_hs.take()
+    {
+        let pad_polling = unsafe { FD4PadManager::instance() }
+            .ok()
+            .filter(|pm| !pm.is_back_ground_window)
+            .and_then(|pm| pm.get_in_game_pad())
+            .is_some_and(|pad| pad.allow_polling);
+        if pad_polling && let Some(wep) = recent_weapons.get(compact_idx).cloned() {
+            let target_slot = if is_right_hand { right_slot } else { left_slot };
+            let hand_label = if is_right_hand { "RH" } else { "LH" };
+            match execute_hardswap(
+                local.equip_gear_fn,
+                player_ins,
+                &mut player_data.equipment,
+                target_slot,
+                wep.inventory_slot,
+                GaitemHandle(wep.gaitem_handle),
+            ) {
+                HardswapOutcome::Swapped => {
+                    local.last_cast_summary = format!("Hardswap {hand_label}: {}", wep.name);
+                    info!(
+                        weapon = %wep.name,
+                        hand = hand_label,
+                        inv_slot = wep.inventory_slot,
+                        "Executed manual Diagnostics hardswap"
+                    );
+                    let refreshed_asm = &player_data.equipment.chr_asm;
+                    right_weapon_id = refreshed_asm.equipment_param_ids[right_slot as usize];
+                    left_weapon_id = refreshed_asm.equipment_param_ids[left_slot as usize];
+                    right_catalyst = inspect_catalyst(solo_param, right_weapon_id);
+                    left_catalyst = inspect_catalyst(solo_param, left_weapon_id);
+                    let w_guard = shared.weapon_names.try_read().ok();
+                    let empty_names = BTreeMap::new();
+                    let w_names = w_guard.as_deref().unwrap_or(&empty_names);
+                    recent_weapons = extract_recent_weapons(
+                        &player_data.equipment,
+                        solo_param,
+                        right_slot,
+                        left_slot,
+                        w_names,
+                        &cfg.custom_weapon_names,
+                    );
+                }
+                HardswapOutcome::AlreadyEquipped => {
+                    local.last_cast_summary = format!("Already in {hand_label}: {}", wep.name);
+                }
+                HardswapOutcome::LockedOut(reason) => {
+                    local.last_cast_summary = format!("Hardswap blocked ({reason}): {}", wep.name);
+                }
+                HardswapOutcome::Unavailable => {
+                    local.last_cast_summary =
+                        "Hardswap unavailable (EquipGear not resolved)".to_string();
+                }
+                HardswapOutcome::InvalidSlot => {
+                    local.last_cast_summary = format!("Hardswap stale slot: {}", wep.name);
+                }
+            }
+        }
+    }
 
     let equip_magic = &mut *player_data.equipment.equip_magic_data;
     let equip_item = &mut player_data.equipment.equip_item_data;
@@ -730,6 +844,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         hud.attuned_spells = attuned_spells;
         hud.active_quick_raw_slot = active_quick_raw_slot;
         hud.equipped_consumables = equipped_consumables;
+        hud.recent_weapons = recent_weapons;
 
         hud.left_sample = local.sm.left.sample;
         hud.right_sample = local.sm.right.sample;
@@ -768,6 +883,9 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
             skill_vidx,
             use_item_vidx,
             goods_names_loaded,
+            weapon_names_loaded,
+            hardswap_ready: local.equip_gear_fn.is_some(),
+            hardswap_status: local.hardswap_status.clone(),
             last_cast_summary: local.last_cast_summary.clone(),
             hid_backend,
             hid_open_devices,
@@ -846,6 +964,109 @@ fn extract_equipped_consumables(
                 is_consumable: usage.is_consumable,
                 has_enough_fp: usage.has_enough_fp,
                 can_use: usage.can_use,
+            }
+        })
+        .collect()
+}
+
+fn extract_recent_weapons(
+    equipment: &EquipGameData,
+    solo_param: Option<&SoloParamRepository>,
+    active_right_slot: ChrAsmSlot,
+    active_left_slot: ChrAsmSlot,
+    fmg_names: &BTreeMap<i32, String>,
+    custom_names: &BTreeMap<i32, String>,
+) -> Vec<HardswapWeaponInfo> {
+    let items_data = &equipment.equip_inventory_data.items_data;
+    let key_cap = items_data.key_items_capacity;
+    let mut candidates = Vec::new();
+
+    for (idx, raw_entry) in items_data.normal_entries().iter().enumerate() {
+        let Some(entry) = raw_entry.as_option() else {
+            continue;
+        };
+        if entry.item_id.category() != ItemCategory::Weapon {
+            continue;
+        }
+        let param_id = entry.item_id.param_id();
+        let unupgraded_id = (param_id / 100) * 100;
+        if unupgraded_id == UNARMED_WEAPON_PARAM_ID {
+            continue;
+        }
+
+        // Filter strictly to hand-equippable Armaments (melee, staves, seals, shields, bows,
+        // crossbows, torches), excluding arrows and bolts which share `ItemCategory::Weapon`.
+        if let Some(sp) = solo_param {
+            let base_id = (param_id / 10_000) * 10_000;
+            let wep = sp
+                .get::<EquipParamWeapon>(unupgraded_id)
+                .or_else(|| sp.get::<EquipParamWeapon>(base_id));
+            let Some(wep) = wep else {
+                continue;
+            };
+            if (!wep.right_hand_equipable() && !wep.left_hand_equipable())
+                || wep.arrow_slot_equipable()
+                || wep.bolt_slot_equipable()
+            {
+                continue;
+            }
+        }
+
+        candidates.push(WeaponInventoryCandidate {
+            inventory_slot: key_cap.saturating_add(idx as u32),
+            gaitem_handle: entry.gaitem_handle.0,
+            item_id: entry.item_id.into_inner(),
+            sort_id: entry.sort_id,
+        });
+    }
+
+    let selected = select_recent_weapons(&candidates, MAX_HARDSWAP_WEAPONS);
+    const ARMAMENT_SLOTS: [ChrAsmSlot; 6] = [
+        ChrAsmSlot::WeaponLeft1,
+        ChrAsmSlot::WeaponRight1,
+        ChrAsmSlot::WeaponLeft2,
+        ChrAsmSlot::WeaponRight2,
+        ChrAsmSlot::WeaponLeft3,
+        ChrAsmSlot::WeaponRight3,
+    ];
+    let active_rh_handle = equipment.chr_asm.gaitem_handles[active_right_slot].0;
+    let active_lh_handle = equipment.chr_asm.gaitem_handles[active_left_slot].0;
+
+    selected
+        .into_iter()
+        .enumerate()
+        .map(|(compact_index, cand)| {
+            let param_id = cand.param_id();
+            let unupgraded_id = (param_id / 100) * 100;
+            let base_id = (param_id / 10_000) * 10_000;
+            let icon_id = solo_param
+                .and_then(|sp| {
+                    sp.get::<EquipParamWeapon>(unupgraded_id)
+                        .or_else(|| sp.get::<EquipParamWeapon>(base_id))
+                })
+                .map(|w| w.icon_id())
+                .filter(|&id| id != u16::MAX);
+            let name = lookup_weapon_name(param_id, fmg_names, custom_names);
+            let equipped_slot = ARMAMENT_SLOTS
+                .into_iter()
+                .find(|&s| equipment.chr_asm.gaitem_handles[s].0 == cand.gaitem_handle)
+                .map(|s| s as u32);
+
+            HardswapWeaponInfo {
+                compact_index,
+                inventory_slot: cand.inventory_slot,
+                gaitem_handle: cand.gaitem_handle,
+                item_id: cand.item_id,
+                param_id,
+                sort_id: cand.sort_id,
+                icon_id,
+                name,
+                upgrade_level: weapon_upgrade_level(param_id),
+                equipped_right_active: cand.gaitem_handle != 0
+                    && cand.gaitem_handle == active_rh_handle,
+                equipped_left_active: cand.gaitem_handle != 0
+                    && cand.gaitem_handle == active_lh_handle,
+                equipped_slot,
             }
         })
         .collect()

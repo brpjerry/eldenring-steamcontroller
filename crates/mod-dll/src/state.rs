@@ -12,6 +12,7 @@ use er_sc_core::{
 use crate::config::ModConfig;
 use crate::items::EquippedConsumableInfo;
 use crate::spells::AttunedSpellInfo;
+use crate::weapons::HardswapWeaponInfo;
 
 /// Active controller HID interface currently delivering live reports (targeted by haptic output).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,6 +60,9 @@ pub struct DiagnosticsInfo {
     pub skill_vidx: Option<i32>,
     pub use_item_vidx: Option<i32>,
     pub goods_names_loaded: usize,
+    pub weapon_names_loaded: usize,
+    pub hardswap_ready: bool,
+    pub hardswap_status: String,
     pub last_cast_summary: String,
     pub hid_backend: String,
     pub hid_open_devices: usize,
@@ -88,6 +92,8 @@ pub struct HudSnapshot {
     pub active_quick_raw_slot: i32,
     /// Compacted list of currently equipped Quick Items (belt slots).
     pub equipped_consumables: Vec<EquippedConsumableInfo>,
+    /// Top recent-acquisition equippable weapons (`sort_id` descending, up to 10) for Hardswaps.
+    pub recent_weapons: Vec<HardswapWeaponInfo>,
 
     pub left_sample: PadSample,
     pub right_sample: PadSample,
@@ -160,12 +166,16 @@ pub struct SharedState {
     pub hud: Mutex<HudSnapshot>,
     /// Native localized `GoodsName` FMG entries loaded asynchronously on startup.
     pub goods_names: RwLock<BTreeMap<i32, String>>,
+    /// Native localized `WeaponName` FMG entries loaded asynchronously on startup.
+    pub weapon_names: RwLock<BTreeMap<i32, String>>,
     /// True while the user has the interactive Page Up settings window open.
     pub settings_open: AtomicBool,
     /// Optional manual test-cast triggered from the Page Up diagnostics panel (`compacted_spell_idx`).
     pub manual_test_cast: Mutex<Option<usize>>,
     /// Optional manual test Quick Item use triggered from the Page Up diagnostics panel (`compacted_item_idx`).
     pub manual_test_item: Mutex<Option<usize>>,
+    /// Optional manual test Hardswap triggered from Diagnostics (`(compact_weapon_idx, is_right_hand)`).
+    pub manual_test_hardswap: Mutex<Option<(usize, bool)>>,
     /// One-shot flag set from Page Up settings to clear peak pressure calibration readouts.
     pub reset_peak_pressure: AtomicBool,
     haptic_tx: SyncSender<HapticMessage>,
@@ -181,9 +191,11 @@ impl SharedState {
             hid: Mutex::new(LiveHidState::default()),
             hud: Mutex::new(HudSnapshot::default()),
             goods_names: RwLock::new(BTreeMap::new()),
+            weapon_names: RwLock::new(BTreeMap::new()),
             settings_open: AtomicBool::new(false),
             manual_test_cast: Mutex::new(None),
             manual_test_item: Mutex::new(None),
+            manual_test_hardswap: Mutex::new(None),
             reset_peak_pressure: AtomicBool::new(false),
             haptic_tx,
             haptic_rx: Mutex::new(Some(haptic_rx)),

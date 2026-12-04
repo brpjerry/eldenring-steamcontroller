@@ -100,6 +100,9 @@ pub struct ModConfig {
     /// Optional custom Quick Item names keyed by `EQUIP_PARAM_GOODS_ST` ID (for overhaul mods).
     #[serde(with = "i32_key_map")]
     pub custom_item_names: Arc<BTreeMap<i32, String>>,
+    /// Optional custom weapon names keyed by `EQUIP_PARAM_WEAPON_ST` ID (for overhaul mods).
+    #[serde(with = "i32_key_map")]
+    pub custom_weapon_names: Arc<BTreeMap<i32, String>>,
 }
 
 impl Default for ModConfig {
@@ -130,6 +133,7 @@ impl Default for ModConfig {
             overlay: OverlayConfig::default(),
             custom_spell_names: Arc::default(),
             custom_item_names: Arc::default(),
+            custom_weapon_names: Arc::default(),
         }
     }
 }
@@ -433,6 +437,7 @@ mod tests {
         cfg.haptic_strength = 0.45;
         Arc::make_mut(&mut cfg.custom_spell_names).insert(4000, "Custom Pebble".to_string());
         Arc::make_mut(&mut cfg.custom_item_names).insert(1014, "Crimson Estus".to_string());
+        Arc::make_mut(&mut cfg.custom_weapon_names).insert(3_000_000, "Baemore".to_string());
         let serialized = toml::to_string_pretty(&cfg).expect("config should serialize");
         let parsed = ModConfig::from_toml_str(&serialized).expect("serialized config should parse");
         assert_eq!(parsed.right_pad_assignment, PadAssignment::Spells);
@@ -475,6 +480,10 @@ mod tests {
         assert_eq!(
             parsed.custom_item_names.get(&1014).map(String::as_str),
             Some("Crimson Estus")
+        );
+        assert_eq!(
+            parsed.custom_weapon_names.get(&3_000_000).map(String::as_str),
+            Some("Baemore")
         );
 
         // Legacy config files containing removed keys still load cleanly.

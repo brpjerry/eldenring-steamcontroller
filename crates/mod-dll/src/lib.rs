@@ -4,6 +4,7 @@ pub mod icons;
 pub mod items;
 pub mod spells;
 pub mod state;
+pub mod weapons;
 
 #[cfg(windows)]
 mod game;
@@ -112,7 +113,7 @@ mod entrypoint {
             });
             let settings_toggle_vk = config.settings_toggle_vk;
             let shared = SharedState::new(config_path, config);
-            // Begin loading native GoodsName FMG tables asynchronously on startup.
+            // Begin loading native GoodsName & WeaponName FMG tables asynchronously on startup.
             spawn_goods_name_loader(shared.clone());
 
             // Wait for Elden Ring's core engine singletons and task scheduler.
