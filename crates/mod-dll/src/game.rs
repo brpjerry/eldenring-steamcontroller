@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Instant;
 
 use eldenring::cs::{
@@ -59,15 +59,23 @@ struct GameTickState {
     manual_pulse_first: bool,
     last_cast_summary: String,
     logged_vidx: bool,
-    equip_gear_resolved: bool,
     equip_gear_fn: Option<EquipGearFn>,
     hardswap_status: String,
     saved_show_cursor: Option<bool>,
     saved_disable_mouse_cursor: Option<bool>,
 }
 
-impl Default for GameTickState {
-    fn default() -> Self {
+impl GameTickState {
+    /// Resolves `EquipGear` by scanning the executable's code sections, so this is called on the
+    /// init thread instead of a game frame.
+    fn new() -> Self {
+        let (equip_gear_fn, hardswap_status) = match resolve_equip_gear_fn() {
+            Ok(func) => (Some(func), "Ready (EquipGear resolved)".to_string()),
+            Err(err) => {
+                warn!(error = %err, "Failed to resolve EquipGear AOB; Hardswaps disabled");
+                (None, format!("Disabled ({err})"))
+            }
+        };
         Self {
             sm: CastStateMachine::new(),
             slot1_lock: Slot1LockController::new(),
@@ -83,29 +91,24 @@ impl Default for GameTickState {
             manual_pulse_first: false,
             last_cast_summary: "None yet".to_string(),
             logged_vidx: false,
-            equip_gear_resolved: false,
-            equip_gear_fn: None,
-            hardswap_status: "Pending AOB scan...".to_string(),
+            equip_gear_fn,
+            hardswap_status,
             saved_show_cursor: None,
             saved_disable_mouse_cursor: None,
         }
     }
 }
 
-/// Registers the recurring game-thread spell-casting, sprint/dodge & HUD-snapshot tasks.
+/// Registers the recurring game-thread spell-casting, sprint/dodge & HUD-snapshot tasks. Call it
+/// on the init thread: it resolves `EquipGear` first.
 pub fn register_game_task(cs_task: &CSTaskImp, shared: Arc<SharedState>) {
-    let tick_state = Mutex::new(GameTickState::default());
+    let mut local = GameTickState::new();
     let shared_main = shared.clone();
 
     // Dropping a `RecurringTaskHandle` cancels its task, so both handles are leaked: the tasks
     // must run for the life of the process.
     std::mem::forget(cs_task.run_recurring(
-        move |_: &FD4TaskData| {
-            let Ok(mut local) = tick_state.lock() else {
-                return;
-            };
-            step_game_frame(&shared_main, &mut local);
-        },
+        move |_: &FD4TaskData| step_game_frame(&shared_main, &mut local),
         CSTaskGroupIndex::GameFlowStep,
     ));
 
@@ -175,21 +178,6 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         if input.connected && sample.touched {
             local.last_touch[side] = Some(now);
             local.peak_pressure[side] = local.peak_pressure[side].max(sample.pressure);
-        }
-    }
-
-    if !local.equip_gear_resolved {
-        local.equip_gear_resolved = true;
-        match resolve_equip_gear_fn() {
-            Ok(func) => {
-                local.equip_gear_fn = Some(func);
-                local.hardswap_status = "Ready (EquipGear resolved)".to_string();
-            }
-            Err(err) => {
-                warn!(error = %err, "Failed to resolve EquipGear AOB; Hardswaps disabled");
-                local.equip_gear_fn = None;
-                local.hardswap_status = format!("Disabled ({err})");
-            }
         }
     }
 

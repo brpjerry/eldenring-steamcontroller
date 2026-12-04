@@ -21,7 +21,7 @@ mod overlay;
 mod entrypoint {
     use std::ffi::{OsString, c_void};
     use std::os::windows::ffi::OsStringExt;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
 
     use eldenring::cs::CSTaskImp;
@@ -62,108 +62,122 @@ mod entrypoint {
 
         let module_raw = hmodule.0 as usize;
 
-        std::thread::spawn(move || {
-            let dll_dir = resolve_dll_dir(HMODULE(module_raw as *mut c_void))
-                .unwrap_or_else(|| PathBuf::from("."));
-
-            std::panic::set_hook(Box::new(panic_hook));
-            let (env_filter, invalid_log_env) = match std::env::var("ER_STEAMCONTROLLER_LOG") {
-                Ok(raw) if !raw.trim().is_empty() => match EnvFilter::try_new(&raw) {
-                    Ok(filter) => (filter, None),
-                    Err(err) => (EnvFilter::new("info"), Some((raw, err.to_string()))),
-                },
-                _ => (EnvFilter::new("info"), None),
-            };
-            let log_rotate_result =
-                crate::rotate_oversized_log(&dll_dir.join("er-steamcontroller.log"), MAX_LOG_BYTES);
-            let logger = tracing_subscriber::fmt()
-                .with_env_filter(env_filter)
-                .with_ansi(false);
-            match tracing_appender::rolling::RollingFileAppender::builder()
-                .rotation(tracing_appender::rolling::Rotation::NEVER)
-                .filename_prefix("er-steamcontroller.log")
-                .build(&dll_dir)
-            {
-                Ok(appender) => {
-                    let _ = logger.with_writer(appender).try_init();
-                }
-                Err(e) => {
-                    let _ = logger.try_init();
-                    error!(dir = %dll_dir.display(), "Could not open mod log file: {e}");
-                }
-            }
-            if let Err(e) = log_rotate_result {
-                warn!(dir = %dll_dir.display(), "Could not rotate oversized mod log: {e}");
-            }
-            if let Some((raw, err)) = invalid_log_env {
-                warn!(
-                    env = %raw,
-                    error = %err,
-                    "Invalid ER_STEAMCONTROLLER_LOG filter; falling back to info"
-                );
-            }
-
-            info!(dir = %dll_dir.display(), "er_steamcontroller.dll attached");
-
-            let config_path = dll_dir.join("er-steamcontroller.toml");
-            let config = ModConfig::load_or_create(&config_path).unwrap_or_else(|e| {
-                let bak_path = config_path.with_extension("toml.bak");
-                if !config_path.exists() {
-                    error!(
-                        path = %config_path.display(),
-                        "Using default settings (could not create config file): {e}"
-                    );
-                } else if let Err(copy_err) = std::fs::copy(&config_path, &bak_path) {
-                    error!(
-                        path = %config_path.display(),
-                        backup = %bak_path.display(),
-                        "Using default settings (backing up the unreadable config failed: {copy_err}): {e}"
-                    );
-                } else {
-                    error!(
-                        path = %config_path.display(),
-                        backup = %bak_path.display(),
-                        "Using default settings (previous file backed up): {e}"
-                    );
-                }
-                ModConfig::default()
-            });
-            let settings_toggle_vk = config.settings_toggle_vk;
-            let shared = SharedState::new(config_path, config);
-            // Begin loading native GoodsName & WeaponName FMG tables asynchronously on startup.
-            spawn_fmg_name_loader(shared.clone());
-
-            // Wait for Elden Ring's core engine singletons and task scheduler.
-            let cs_task = match wait_for_cs_task(Duration::from_secs(60)) {
-                Ok(t) => t,
-                Err(e) => {
-                    error!("{e}");
-                    return;
-                }
-            };
-
-            // Start the in-process read-only HID reader once the game scheduler is live.
-            spawn_hid_reader(shared.clone());
-            register_game_task(cs_task, shared.clone());
-
-            // Attach DX12 ImGui overlay via hudhook.
-            let overlay = SpellWheelOverlay::new(shared, dll_dir);
-            if let Err(e) = Hudhook::builder()
-                .with::<ImguiDx12Hooks>(overlay)
-                .with_hmodule(HudHinstance(module_raw as *mut c_void))
-                .build()
-                .apply()
-            {
-                error!("Failed to attach DX12 overlay hook (casting still active): {e:?}");
-            } else {
-                info!(
-                    settings_toggle_vk,
-                    "DX12 spell wheel overlay attached cleanly (default settings hotkey: 33 = Page Up)"
-                );
-            }
-        });
+        std::thread::spawn(move || start(module_raw));
 
         1
+    }
+
+    /// The mod's start sequence, on its own thread: logging, config, name loader, then (once the
+    /// game's task scheduler is up) the HID reader, the game tasks and the overlay.
+    fn start(module_raw: usize) {
+        let dll_dir = resolve_dll_dir(HMODULE(module_raw as *mut c_void))
+            .unwrap_or_else(|| PathBuf::from("."));
+        init_logging(&dll_dir);
+        info!(dir = %dll_dir.display(), "er_steamcontroller.dll attached");
+
+        let config_path = dll_dir.join("er-steamcontroller.toml");
+        let config = load_config(&config_path);
+        let settings_toggle_vk = config.settings_toggle_vk;
+        let shared = SharedState::new(config_path, config);
+        // Begin loading native GoodsName & WeaponName FMG tables asynchronously on startup.
+        spawn_fmg_name_loader(shared.clone());
+
+        // Wait for Elden Ring's core engine singletons and task scheduler.
+        let cs_task = match wait_for_cs_task(Duration::from_secs(60)) {
+            Ok(t) => t,
+            Err(e) => {
+                error!("{e}");
+                return;
+            }
+        };
+
+        // Start the in-process read-only HID reader once the game scheduler is live.
+        spawn_hid_reader(shared.clone());
+        register_game_task(cs_task, shared.clone());
+
+        // Attach DX12 ImGui overlay via hudhook.
+        let overlay = SpellWheelOverlay::new(shared, dll_dir);
+        if let Err(e) = Hudhook::builder()
+            .with::<ImguiDx12Hooks>(overlay)
+            .with_hmodule(HudHinstance(module_raw as *mut c_void))
+            .build()
+            .apply()
+        {
+            error!("Failed to attach DX12 overlay hook (casting still active): {e:?}");
+        } else {
+            info!(
+                settings_toggle_vk,
+                "DX12 spell wheel overlay attached cleanly (default settings hotkey: 33 = Page Up)"
+            );
+        }
+    }
+
+    /// Installs the panic hook and the file logger in `dll_dir`, filtered by
+    /// `ER_STEAMCONTROLLER_LOG` (default `info`), moving an oversized log aside first.
+    fn init_logging(dll_dir: &Path) {
+        std::panic::set_hook(Box::new(panic_hook));
+        let (env_filter, invalid_log_env) = match std::env::var("ER_STEAMCONTROLLER_LOG") {
+            Ok(raw) if !raw.trim().is_empty() => match EnvFilter::try_new(&raw) {
+                Ok(filter) => (filter, None),
+                Err(err) => (EnvFilter::new("info"), Some((raw, err.to_string()))),
+            },
+            _ => (EnvFilter::new("info"), None),
+        };
+        let log_rotate_result =
+            crate::rotate_oversized_log(&dll_dir.join("er-steamcontroller.log"), MAX_LOG_BYTES);
+        let logger = tracing_subscriber::fmt()
+            .with_env_filter(env_filter)
+            .with_ansi(false);
+        match tracing_appender::rolling::RollingFileAppender::builder()
+            .rotation(tracing_appender::rolling::Rotation::NEVER)
+            .filename_prefix("er-steamcontroller.log")
+            .build(dll_dir)
+        {
+            Ok(appender) => {
+                let _ = logger.with_writer(appender).try_init();
+            }
+            Err(e) => {
+                let _ = logger.try_init();
+                error!(dir = %dll_dir.display(), "Could not open mod log file: {e}");
+            }
+        }
+        if let Err(e) = log_rotate_result {
+            warn!(dir = %dll_dir.display(), "Could not rotate oversized mod log: {e}");
+        }
+        if let Some((raw, err)) = invalid_log_env {
+            warn!(
+                env = %raw,
+                error = %err,
+                "Invalid ER_STEAMCONTROLLER_LOG filter; falling back to info"
+            );
+        }
+    }
+
+    /// Loads the config at `config_path`, creating it when missing. An unreadable file is backed
+    /// up next to it and the defaults are used.
+    fn load_config(config_path: &Path) -> ModConfig {
+        ModConfig::load_or_create(config_path).unwrap_or_else(|e| {
+            let bak_path = config_path.with_extension("toml.bak");
+            if !config_path.exists() {
+                error!(
+                    path = %config_path.display(),
+                    "Using default settings (could not create config file): {e}"
+                );
+            } else if let Err(copy_err) = std::fs::copy(config_path, &bak_path) {
+                error!(
+                    path = %config_path.display(),
+                    backup = %bak_path.display(),
+                    "Using default settings (backing up the unreadable config failed: {copy_err}): {e}"
+                );
+            } else {
+                error!(
+                    path = %config_path.display(),
+                    backup = %bak_path.display(),
+                    "Using default settings (previous file backed up): {e}"
+                );
+            }
+            ModConfig::default()
+        })
     }
 
     fn wait_for_cs_task(timeout: Duration) -> Result<&'static CSTaskImp, String> {
