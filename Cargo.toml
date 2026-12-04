@@ -4,9 +4,6 @@ members = [
     "crates/core",
     "crates/mod-dll",
 ]
-default-members = [
-    "crates/core",
-]
 
 [workspace.package]
 version = "0.1.0"
