@@ -860,7 +860,8 @@ mod tests {
             let mut seen_generation = 0;
             let mut frame = |hid: &LiveHidState, now| {
                 let input = hid.frame_input(now, &mut seen_generation);
-                sm.step(&input, &cfg, 4, true)
+                // 4 spells, no Quick Items or Hardswap weapons, actions enabled, 60 fps.
+                sm.step_all_categories(&input, &cfg, 4, 0, 0, true, 1000.0 / 60.0, |_| true)
             };
             let _ = hid.apply_report(&deck, hovering, t0);
             for _ in 0..2 {

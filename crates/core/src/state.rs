@@ -863,77 +863,6 @@ impl CastStateMachine {
         }
     }
 
-    pub fn step(
-        &mut self,
-        input: &TouchpadState,
-        cfg: &StateConfig,
-        attuned_spell_count: usize,
-        casting_enabled: bool,
-    ) -> CastAction {
-        self.step_with_slots(
-            input,
-            cfg,
-            attuned_spell_count,
-            0,
-            casting_enabled,
-            1000.0 / 60.0,
-            |_| true,
-        )
-    }
-
-    /// Advances the state machine for spells using real elapsed frame time (`dt_ms`) and
-    /// per-spell chargeability metadata (`is_chargeable(compact_spell_index)`).
-    pub fn step_with_timing<F>(
-        &mut self,
-        input: &TouchpadState,
-        cfg: &StateConfig,
-        attuned_spell_count: usize,
-        casting_enabled: bool,
-        dt_ms: f32,
-        is_chargeable: F,
-    ) -> CastAction
-    where
-        F: Fn(usize) -> bool,
-    {
-        self.step_with_slots(
-            input,
-            cfg,
-            attuned_spell_count,
-            0,
-            casting_enabled,
-            dt_ms,
-            is_chargeable,
-        )
-    }
-
-    /// Advances the dual-category (Spells + Consumables) state machine using real elapsed
-    /// frame time (`dt_ms`) and per-spell chargeability metadata.
-    #[allow(clippy::too_many_arguments)]
-    pub fn step_with_slots<F>(
-        &mut self,
-        input: &TouchpadState,
-        cfg: &StateConfig,
-        attuned_spell_count: usize,
-        equipped_consumable_count: usize,
-        actions_enabled: bool,
-        dt_ms: f32,
-        is_chargeable: F,
-    ) -> CastAction
-    where
-        F: Fn(usize) -> bool,
-    {
-        self.step_all_categories(
-            input,
-            cfg,
-            attuned_spell_count,
-            equipped_consumable_count,
-            0,
-            actions_enabled,
-            dt_ms,
-            is_chargeable,
-        )
-    }
-
     /// Advances the unified multi-category (Spells, Consumables, and Hardswaps) state machine
     /// using real elapsed frame time (`dt_ms`) and per-spell chargeability metadata.
     #[allow(clippy::too_many_arguments)]
@@ -1720,6 +1649,16 @@ impl SprintDodgeController {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use CastAction::Inject;
+    use PadActionTarget::{Consumable, Hardswap, Spell};
+    use PadSide::{Left, Right};
+
+    /// Pad positions as `(x, y)` in screen space (Y down), well outside any center deadzone.
+    const NORTH: (f32, f32) = (0.0, -0.8);
+    const EAST: (f32, f32) = (0.8, 0.0);
+    const SOUTH: (f32, f32) = (0.0, 0.8);
+    const WEST: (f32, f32) = (-0.8, 0.0);
+    const CENTER: (f32, f32) = (0.0, 0.0);
 
     /// Baseline isolated config with optional slot-lock and pressure-threshold features off,
     /// used by unit tests exercising individual state-machine behaviors independently.
@@ -1746,51 +1685,180 @@ mod tests {
         }
     }
 
-    fn state_right(touched: bool, clicked: bool, x: f32, y: f32) -> TouchpadState {
-        state_right_p(touched, clicked, x, y, if clicked { 1.0 } else { 0.4 })
+    /// [`test_base_cfg`] in `trigger_mode` with a `min_cast_pulse_frames`-frame cast pulse.
+    fn mode_cfg(trigger_mode: TriggerMode, min_cast_pulse_frames: u8) -> StateConfig {
+        StateConfig { trigger_mode, min_cast_pulse_frames, ..test_base_cfg() }
     }
 
-    fn state_right_p(
-        touched: bool,
-        clicked: bool,
-        x: f32,
-        y: f32,
-        pressure: f32,
-    ) -> TouchpadState {
-        TouchpadState {
-            connected: true,
-            right: PadSample {
-                touched,
-                clicked,
-                x,
-                y,
-                pressure,
-            },
-            ..Default::default()
+    /// [`test_base_cfg`] with Stage 2 hard-press charging on and a 2-frame cast pulse.
+    fn charge_cfg(charge_pressure_threshold: f32, full_charge_hold_ms: u32) -> StateConfig {
+        StateConfig {
+            hard_press_charge_enabled: true,
+            charge_pressure_threshold,
+            full_charge_hold_ms,
+            min_cast_pulse_frames: 2,
+            ..test_base_cfg()
         }
     }
 
-    fn plain_intent(source_pad: PadSide, spell_index: usize, is_new_press: bool) -> CastIntent {
+    /// Thumb resting at `at` without clicking, at pressure 0.4. Tests whose config has a pressure
+    /// threshold in play state the pressure with [`PadSample::p`].
+    fn touch(at: (f32, f32)) -> PadSample {
+        PadSample { touched: true, clicked: false, x: at.0, y: at.1, pressure: 0.4 }
+    }
+
+    /// Hardware click at `at`, at pressure 1.0.
+    fn click(at: (f32, f32)) -> PadSample {
+        PadSample { clicked: true, pressure: 1.0, ..touch(at) }
+    }
+
+    impl PadSample {
+        /// The same sample at another pressure.
+        fn p(self, pressure: f32) -> Self {
+            Self { pressure, ..self }
+        }
+    }
+
+    /// Connected controller with the given pad samples (`PadSample::default()` = thumb lifted).
+    fn pads(left: PadSample, right: PadSample) -> TouchpadState {
+        TouchpadState { connected: true, left, right, ..Default::default() }
+    }
+
+    fn right(sample: PadSample) -> TouchpadState {
+        pads(PadSample::default(), sample)
+    }
+
+    fn left(sample: PadSample) -> TouchpadState {
+        pads(sample, PadSample::default())
+    }
+
+    /// Connected controller with both thumbs off the pads.
+    fn lifted() -> TouchpadState {
+        pads(PadSample::default(), PadSample::default())
+    }
+
+    /// First frame of an action that is not charge-locked.
+    fn press(source_pad: PadSide, target: PadActionTarget) -> CastIntent {
         CastIntent {
             source_pad,
-            target: PadActionTarget::Spell(spell_index),
-            is_new_press,
+            target,
+            is_new_press: true,
             is_charge_locked: false,
             charge_lock_engaged: false,
         }
     }
 
-    fn state_left(touched: bool, clicked: bool, x: f32, y: f32) -> TouchpadState {
-        TouchpadState {
-            connected: true,
-            left: PadSample {
-                touched,
-                clicked,
-                x,
-                y,
-                pressure: if clicked { 1.0 } else { 0.4 },
-            },
+    /// Any later frame of an action that is not charge-locked.
+    fn hold(source_pad: PadSide, target: PadActionTarget) -> CastIntent {
+        CastIntent { is_new_press: false, ..press(source_pad, target) }
+    }
+
+    impl CastIntent {
+        /// The same frame while latched into a Stage 2 full-charge hold.
+        fn locked(self) -> Self {
+            Self { is_charge_locked: true, ..self }
+        }
+
+        /// The same frame as the one on which the Stage 2 lock engages.
+        fn lock_engaged(self) -> Self {
+            Self { is_charge_locked: true, charge_lock_engaged: true, ..self }
+        }
+    }
+
+    /// `select_frame_haptic` input with haptics and hover ticks on and Right as the primary pad.
+    fn haptics_on() -> FrameHapticInput {
+        FrameHapticInput {
+            primary_pad: Some(Right),
+            haptics_enabled: true,
+            hover_ticks_enabled: true,
             ..Default::default()
+        }
+    }
+
+    /// One `CastStateMachine` with everything its entry point takes besides the pad state. Every
+    /// state-machine step in this module goes through [`Rig::step`], so a change to the
+    /// entry-point signature is made there and nowhere else.
+    struct Rig {
+        sm: CastStateMachine,
+        cfg: StateConfig,
+        spells: usize,
+        consumables: usize,
+        weapons: usize,
+        dt_ms: f32,
+        is_chargeable: fn(usize) -> bool,
+    }
+
+    impl Rig {
+        /// Fresh machine with `spells` attuned spells (all chargeable), no Quick Items or
+        /// Hardswap weapons, at 60 fps.
+        fn new(cfg: StateConfig, spells: usize) -> Self {
+            Self {
+                sm: CastStateMachine::new(),
+                cfg,
+                spells,
+                consumables: 0,
+                weapons: 0,
+                dt_ms: 1000.0 / 60.0,
+                is_chargeable: |_| true,
+            }
+        }
+
+        fn consumables(mut self, count: usize) -> Self {
+            self.consumables = count;
+            self
+        }
+
+        fn weapons(mut self, count: usize) -> Self {
+            self.weapons = count;
+            self
+        }
+
+        fn dt(mut self, dt_ms: f32) -> Self {
+            self.dt_ms = dt_ms;
+            self
+        }
+
+        fn non_chargeable(mut self) -> Self {
+            self.is_chargeable = |_| false;
+            self
+        }
+
+        /// One game frame with actions enabled.
+        fn frame(&mut self, input: TouchpadState) -> CastAction {
+            self.step(input, true)
+        }
+
+        /// One game frame while a menu or the settings panel has actions disabled.
+        fn frame_disabled(&mut self, input: TouchpadState) -> CastAction {
+            self.step(input, false)
+        }
+
+        fn step(&mut self, input: TouchpadState, actions_enabled: bool) -> CastAction {
+            self.sm.step_all_categories(
+                &input,
+                &self.cfg,
+                self.spells,
+                self.consumables,
+                self.weapons,
+                actions_enabled,
+                self.dt_ms,
+                self.is_chargeable,
+            )
+        }
+
+        /// [`haptics_on`] for the frame just stepped: `action`'s intent and this frame's zone
+        /// crossings. The cast outcome flags stay false for the test to set.
+        fn haptic_input(&self, action: CastAction, primary_pad: PadSide) -> FrameHapticInput {
+            FrameHapticInput {
+                intent: match action {
+                    Inject(intent) => Some(intent),
+                    CastAction::None => None,
+                },
+                primary_pad: Some(primary_pad),
+                left_zone_crossed: self.sm.left.zone_crossed,
+                right_zone_crossed: self.sm.right.zone_crossed,
+                ..haptics_on()
+            }
         }
     }
 
@@ -1811,297 +1879,184 @@ mod tests {
     // Bugs caught: 1, False positives: 0
     #[test]
     fn click_mode_previews_on_touch_casts_on_click_and_holds_for_charge() {
-        let mut sm = CastStateMachine::new();
-        let cfg = StateConfig {
-            min_cast_pulse_frames: 2,
-            ..test_base_cfg()
-        };
+        let mut rig = Rig::new(mode_cfg(TriggerMode::Click, 2), 10);
 
-        let s_hover = state_right(true, false, 0.0, -0.8);
-        assert_eq!(sm.step(&s_hover, &cfg, 10, true), CastAction::None);
-        assert_eq!(sm.right.hovered_spell_index(), Some(0));
+        assert_eq!(rig.frame(right(touch(NORTH))), CastAction::None);
+        assert_eq!(rig.sm.right.hovered_spell_index(), Some(0));
 
-        let s_click = state_right(true, true, 0.0, -0.8);
-        assert_eq!(
-            sm.step(&s_click, &cfg, 10, true),
-            CastAction::Inject(plain_intent(PadSide::Right, 0, true))
-        );
+        assert_eq!(rig.frame(right(click(NORTH))), Inject(press(Right, Spell(0))));
         for _ in 0..5 {
-            assert_eq!(
-                sm.step(&s_click, &cfg, 10, true),
-                CastAction::Inject(plain_intent(PadSide::Right, 0, false))
-            );
+            assert_eq!(rig.frame(right(click(NORTH))), Inject(hold(Right, Spell(0))));
         }
 
-        assert_eq!(sm.step(&s_hover, &cfg, 10, true), CastAction::None);
+        assert_eq!(rig.frame(right(touch(NORTH))), CastAction::None);
     }
 
     // Bugs caught: 0, False positives: 0
     #[test]
     fn quick_tap_still_emits_minimum_pulse_frames() {
-        let mut sm = CastStateMachine::new();
-        let cfg = StateConfig {
-            min_cast_pulse_frames: 3,
-            ..test_base_cfg()
-        };
+        let mut rig = Rig::new(mode_cfg(TriggerMode::Click, 3), 10);
 
-        let s_click = state_right(true, true, 0.8, 0.0);
-        let s_release = state_right(false, false, 0.0, 0.0);
-
-        assert_eq!(
-            sm.step(&s_click, &cfg, 10, true),
-            CastAction::Inject(plain_intent(PadSide::Right, 2, true))
-        );
-        assert!(matches!(
-            sm.step(&s_release, &cfg, 10, true),
-            CastAction::Inject(i) if i.target == PadActionTarget::Spell(2) && !i.is_new_press
-        ));
-        assert!(matches!(
-            sm.step(&s_release, &cfg, 10, true),
-            CastAction::Inject(i) if i.target == PadActionTarget::Spell(2) && !i.is_new_press
-        ));
-        assert_eq!(sm.step(&s_release, &cfg, 10, true), CastAction::None);
+        assert_eq!(rig.frame(right(click(EAST))), Inject(press(Right, Spell(2))));
+        assert_eq!(rig.frame(lifted()), Inject(hold(Right, Spell(2))));
+        assert_eq!(rig.frame(lifted()), Inject(hold(Right, Spell(2))));
+        assert_eq!(rig.frame(lifted()), CastAction::None);
     }
 
     // Bugs caught: 0, False positives: 0
     #[test]
-    fn touch_release_mode_casts_on_lift_and_cancels_in_center() {
-        let mut sm = CastStateMachine::new();
-        let cfg = StateConfig {
-            trigger_mode: TriggerMode::TouchRelease,
-            min_cast_pulse_frames: 2,
-            ..test_base_cfg()
-        };
+    fn touch_release_mode_casts_on_lift() {
+        let mut rig = Rig::new(mode_cfg(TriggerMode::TouchRelease, 2), 10);
 
-        assert_eq!(
-            sm.step(&state_right(true, false, 0.6, 0.6), &cfg, 10, true),
-            CastAction::None
-        );
-        assert_eq!(
-            sm.step(&state_right(false, false, 0.0, 0.0), &cfg, 10, true),
-            CastAction::Inject(plain_intent(PadSide::Right, 3, true))
-        );
-        assert!(matches!(
-            sm.step(&state_right(false, false, 0.0, 0.0), &cfg, 10, true),
-            CastAction::Inject(_)
-        ));
-        assert_eq!(
-            sm.step(&state_right(false, false, 0.0, 0.0), &cfg, 10, true),
-            CastAction::None
-        );
+        assert_eq!(rig.frame(right(touch((0.6, 0.6)))), CastAction::None);
+        assert_eq!(rig.frame(lifted()), Inject(press(Right, Spell(3))));
+        assert_eq!(rig.frame(lifted()), Inject(hold(Right, Spell(3))));
+        assert_eq!(rig.frame(lifted()), CastAction::None);
 
-        assert_eq!(
-            sm.step(&state_right(true, false, 0.6, 0.6), &cfg, 10, true),
-            CastAction::None
-        );
-        assert_eq!(
-            sm.step(&state_right(true, false, 0.0, 0.0), &cfg, 10, true),
-            CastAction::None
-        );
-        assert_eq!(
-            sm.step(&state_right(false, false, 0.0, 0.0), &cfg, 10, true),
-            CastAction::None
-        );
+        // The next contact arms a release of its own.
+        assert_eq!(rig.frame(right(touch(NORTH))), CastAction::None);
+        assert_eq!(rig.frame(lifted()), Inject(press(Right, Spell(0))));
     }
 
     // Bugs caught: 0, False positives: 0
     #[test]
-    fn rapid_spell_switch_inserts_one_frame_release_gap() {
-        let mut sm = CastStateMachine::new();
-        let cfg = StateConfig {
-            trigger_mode: TriggerMode::TouchImmediate,
-            min_cast_pulse_frames: 4,
-            ..test_base_cfg()
+    fn touch_release_mode_cancels_when_lifted_from_center() {
+        let mut rig = Rig::new(mode_cfg(TriggerMode::TouchRelease, 2), 10);
+
+        assert_eq!(rig.frame(right(touch((0.6, 0.6)))), CastAction::None);
+        assert_eq!(rig.frame(right(touch(CENTER))), CastAction::None);
+        assert_eq!(rig.frame(lifted()), CastAction::None);
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn touch_immediate_rapid_switch_inserts_one_silent_release_gap_frame() {
+        let mut rig = Rig::new(mode_cfg(TriggerMode::TouchImmediate, 4), 10);
+        let succeeded = |rig: &Rig, action| {
+            select_frame_haptic(FrameHapticInput {
+                cast_succeeded: true,
+                ..rig.haptic_input(action, Right)
+            })
         };
 
-        assert_eq!(
-            sm.step(&state_right(true, false, 0.0, -0.8), &cfg, 10, true),
-            CastAction::Inject(plain_intent(PadSide::Right, 0, true))
-        );
-        assert_eq!(
-            sm.step(&state_right(true, false, 0.8, 0.0), &cfg, 10, true),
-            CastAction::None
-        );
-        assert_eq!(
-            sm.step(&state_right(true, false, 0.8, 0.0), &cfg, 10, true),
-            CastAction::Inject(plain_intent(PadSide::Right, 2, true))
-        );
+        let first = rig.frame(right(touch(NORTH)));
+        assert_eq!(first, Inject(press(Right, Spell(0))));
+        assert_eq!(succeeded(&rig, first), Some((Right, HapticEvent::CastClick)));
+
+        // Slide immediately into East during the active pulse -> 1-frame release gap with zero
+        // haptic (never a HoverTick followed by the requeued spell's CastClick).
+        let gap = rig.frame(right(touch(EAST)));
+        assert_eq!(gap, CastAction::None);
+        assert!(!rig.sm.right.zone_crossed);
+        assert_eq!(select_frame_haptic(rig.haptic_input(gap, Right)), None);
+
+        // Next frame fires the requeued spell with a single CastClick.
+        let second = rig.frame(right(touch(EAST)));
+        assert_eq!(second, Inject(press(Right, Spell(2))));
+        assert_eq!(succeeded(&rig, second), Some((Right, HapticEvent::CastClick)));
     }
 
     // Bugs caught: 0, False positives: 0
     #[test]
     fn rapid_three_zone_sweep_does_not_replay_superseded_pending_spell() {
-        let mut sm = CastStateMachine::new();
-        let cfg = StateConfig {
-            trigger_mode: TriggerMode::TouchImmediate,
-            min_cast_pulse_frames: 1,
-            ..test_base_cfg()
-        };
+        let mut rig = Rig::new(mode_cfg(TriggerMode::TouchImmediate, 1), 10);
 
         // Zone 0 (North) starts immediately.
-        assert_eq!(
-            sm.step(&state_right(true, false, 0.0, -0.8), &cfg, 10, true),
-            CastAction::Inject(plain_intent(PadSide::Right, 0, true))
-        );
+        assert_eq!(rig.frame(right(touch(NORTH))), Inject(press(Right, Spell(0))));
         // Zone 2 (East) arrives right after final pulse frame -> 1-frame release gap, queues 2.
-        assert_eq!(
-            sm.step(&state_right(true, false, 0.8, 0.0), &cfg, 10, true),
-            CastAction::None
-        );
+        assert_eq!(rig.frame(right(touch(EAST))), CastAction::None);
         // Zone 4 (South) arrives on next frame -> supersedes pending 2 and starts 4.
-        assert_eq!(
-            sm.step(&state_right(true, false, 0.0, 0.8), &cfg, 10, true),
-            CastAction::Inject(plain_intent(PadSide::Right, 4, true))
-        );
+        assert_eq!(rig.frame(right(touch(SOUTH))), Inject(press(Right, Spell(4))));
         // Subsequent idle frames must NOT replay spell 2.
-        assert_eq!(
-            sm.step(&state_right(true, false, 0.0, 0.8), &cfg, 10, true),
-            CastAction::None
-        );
-        assert_eq!(
-            sm.step(&state_right(false, false, 0.0, 0.0), &cfg, 10, true),
-            CastAction::None
-        );
+        assert_eq!(rig.frame(right(touch(SOUTH))), CastAction::None);
+        assert_eq!(rig.frame(lifted()), CastAction::None);
     }
 
     // Bugs caught: 0, False positives: 0
     #[test]
     fn suppressed_touch_release_does_not_cast_on_first_enabled_frame() {
-        let mut sm = CastStateMachine::new();
-        let cfg = StateConfig {
-            trigger_mode: TriggerMode::TouchRelease,
-            min_cast_pulse_frames: 2,
-            ..test_base_cfg()
-        };
+        let mut rig = Rig::new(mode_cfg(TriggerMode::TouchRelease, 2), 10);
 
         // Touch while suppressed (e.g. menu or settings open).
-        assert_eq!(
-            sm.step(&state_right(true, false, 0.0, -0.8), &cfg, 10, false),
-            CastAction::None
-        );
-        assert_eq!(sm.right.hovered_zone, Some(0));
-        assert_eq!(sm.right.hovered_spell_index(), Some(0));
+        assert_eq!(rig.frame_disabled(right(touch(NORTH))), CastAction::None);
+        assert_eq!(rig.sm.right.hovered_zone, Some(0));
+        assert_eq!(rig.sm.right.hovered_spell_index(), Some(0));
 
         // Lift on the very first frame after resuming casting -> must not cast.
-        assert_eq!(
-            sm.step(&state_right(false, false, 0.0, 0.0), &cfg, 10, true),
-            CastAction::None
-        );
+        assert_eq!(rig.frame(lifted()), CastAction::None);
     }
 
     // Bugs caught: 0, False positives: 0
     #[test]
     fn touch_immediate_stationary_preview_does_not_cast_on_resume() {
-        let mut sm = CastStateMachine::new();
-        let cfg = StateConfig {
-            trigger_mode: TriggerMode::TouchImmediate,
-            min_cast_pulse_frames: 2,
-            ..test_base_cfg()
-        };
+        let mut rig = Rig::new(mode_cfg(TriggerMode::TouchImmediate, 2), 10);
 
-        let s_north = state_right(true, false, 0.0, -0.8);
-        assert_eq!(sm.step(&s_north, &cfg, 10, false), CastAction::None);
-        assert_eq!(sm.right.hovered_zone, Some(0));
+        assert_eq!(rig.frame_disabled(right(touch(NORTH))), CastAction::None);
+        assert_eq!(rig.sm.right.hovered_zone, Some(0));
 
         // Keeping thumb stationary on the first enabled frame must NOT cast.
-        assert_eq!(sm.step(&s_north, &cfg, 10, true), CastAction::None);
+        assert_eq!(rig.frame(right(touch(NORTH))), CastAction::None);
 
         // Moving into center deadzone and re-entering North MUST cast.
-        assert_eq!(
-            sm.step(&state_right(true, false, 0.0, 0.0), &cfg, 10, true),
-            CastAction::None
-        );
-        assert_eq!(
-            sm.step(&s_north, &cfg, 10, true),
-            CastAction::Inject(plain_intent(PadSide::Right, 0, true))
-        );
+        assert_eq!(rig.frame(right(touch(CENTER))), CastAction::None);
+        assert_eq!(rig.frame(right(touch(NORTH))), Inject(press(Right, Spell(0))));
     }
 
     // Bugs caught: 0, False positives: 0
     #[test]
     fn empty_zone_click_after_release_does_not_keep_old_spell_charging() {
-        let mut sm = CastStateMachine::new();
-        let cfg = StateConfig {
-            trigger_mode: TriggerMode::Click,
-            min_cast_pulse_frames: 2,
-            ..test_base_cfg()
-        };
+        // 2 spells attuned -> center deadzone active.
+        let mut rig = Rig::new(mode_cfg(TriggerMode::Click, 2), 2);
 
-        // Click spell 0 (2 spells attuned -> center deadzone active), then release during min pulse.
-        assert!(matches!(
-            sm.step(&state_right(true, true, 0.0, -0.8), &cfg, 2, true),
-            CastAction::Inject(i) if i.target == PadActionTarget::Spell(0) && i.is_new_press
-        ));
-        assert!(matches!(
-            sm.step(&state_right(true, false, 0.0, 0.0), &cfg, 2, true),
-            CastAction::Inject(i) if i.target == PadActionTarget::Spell(0) && !i.is_new_press
-        ));
+        // Click spell 0, then release during min pulse.
+        assert_eq!(rig.frame(right(click(NORTH))), Inject(press(Right, Spell(0))));
+        assert_eq!(rig.frame(right(touch(CENTER))), Inject(hold(Right, Spell(0))));
 
-        // Click in the center deadzone (no spell) right after final pulse -> must NOT keep charging spell 0.
-        assert_eq!(
-            sm.step(&state_right(true, true, 0.0, 0.0), &cfg, 2, true),
-            CastAction::None
-        );
+        // Click in the center deadzone (no spell) right after final pulse -> must NOT keep
+        // charging spell 0.
+        assert_eq!(rig.frame(right(click(CENTER))), CastAction::None);
+    }
+
+    /// Spells on Right with SpellOverflow on Left and a primary cap of 4: with 6 spells attuned,
+    /// Right gets 0..4 (4 quadrants) and Left gets 4..6 (2 halves).
+    fn overflow_cfg() -> StateConfig {
+        StateConfig { primary_pad_max_spells: 4, ..mode_cfg(TriggerMode::Click, 1) }
     }
 
     // Bugs caught: 0, False positives: 0
     #[test]
-    fn primary_pad_max_spells_routes_overflow_and_disabled_pad_stays_inert() {
-        let mut sm = CastStateMachine::new();
-        let cfg = StateConfig {
-            left_pad_assignment: PadAssignment::SpellOverflow,
-            right_pad_assignment: PadAssignment::Spells,
-            primary_pad_max_spells: 4,
-            trigger_mode: TriggerMode::Click,
-            min_cast_pulse_frames: 1,
-            ..test_base_cfg()
-        };
+    fn primary_pad_max_spells_routes_overflow_to_the_other_pad() {
+        let mut rig = Rig::new(overflow_cfg(), 6);
 
-        // 6 spells attuned with primary cap 4: Right gets 0..4 (4 quadrants), Left gets 4..6 (2 halves).
-        assert_eq!(
-            sm.step(&state_right(true, true, -0.8, 0.0), &cfg, 6, true),
-            CastAction::Inject(plain_intent(PadSide::Right, 3, true))
-        );
+        assert_eq!(rig.frame(right(click(WEST))), Inject(press(Right, Spell(3))));
         // Release Right, then click Bottom half of Left -> casts spell 5 (6th attuned spell).
-        assert_eq!(
-            sm.step(&state_right(false, false, 0.0, 0.0), &cfg, 6, true),
-            CastAction::None
-        );
-        assert_eq!(
-            sm.step(&state_left(true, true, 0.0, 0.8), &cfg, 6, true),
-            CastAction::Inject(plain_intent(PadSide::Left, 5, true))
-        );
+        assert_eq!(rig.frame(lifted()), CastAction::None);
+        assert_eq!(rig.frame(left(click(SOUTH))), Inject(press(Left, Spell(5))));
+    }
 
-        // When Left pad is Disabled, clicking Left never casts or hovers, AND Right gets all 6 spells uncapped!
-        let disabled_overflow = StateConfig {
-            left_pad_assignment: PadAssignment::Disabled,
-            ..cfg
-        };
-        assert_eq!(
-            sm.step(&state_left(false, false, 0.0, 0.0), &disabled_overflow, 6, true),
-            CastAction::None
-        );
-        assert_eq!(
-            sm.step(&state_left(true, true, 0.0, 0.8), &disabled_overflow, 6, true),
-            CastAction::None
-        );
-        assert_eq!(sm.left.hovered_zone, None);
-        assert!(!sm.left.zone_crossed);
-        // Right pad with 6 spells uncapped -> South (180 deg) is spell 3 (index 3 of 6: 0, 60, 120, 180, 240, 300).
-        assert_eq!(
-            sm.step(&state_right(true, true, 0.0, 0.8), &disabled_overflow, 6, true),
-            CastAction::Inject(plain_intent(PadSide::Right, 3, true))
-        );
-        let _ = sm.step(&state_right(false, false, 0.0, 0.0), &disabled_overflow, 6, true);
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn pad_disabled_at_runtime_goes_inert_and_primary_pad_gets_every_spell() {
+        let mut rig = Rig::new(overflow_cfg(), 6);
+        // Left starts as the live overflow pad (hovering and casting), so disabling it below has
+        // pad state to clear.
+        assert_eq!(rig.frame(left(click(SOUTH))), Inject(press(Left, Spell(5))));
+
+        // When Left pad is Disabled, clicking Left never casts or hovers, AND Right gets all 6
+        // spells uncapped!
+        rig.cfg.left_pad_assignment = PadAssignment::Disabled;
+        assert_eq!(rig.frame(lifted()), CastAction::None);
+        assert_eq!(rig.frame(left(click(SOUTH))), CastAction::None);
+        assert_eq!(rig.sm.left.hovered_zone, None);
+        assert!(!rig.sm.left.zone_crossed);
+        // Right pad with 6 spells uncapped -> South (180 deg) is spell 3 (index 3 of 6: 0, 60,
+        // 120, 180, 240, 300).
+        assert_eq!(rig.frame(right(click(SOUTH))), Inject(press(Right, Spell(3))));
+        let _ = rig.frame(lifted());
         // 300 deg (NW) is spell 5 — reachable directly on Right pad without an overflow pad!
-        let nw = {
-            let rad = 300.0_f32.to_radians();
-            state_right(true, true, rad.sin() * 0.8, -rad.cos() * 0.8)
-        };
-        assert_eq!(
-            sm.step(&nw, &disabled_overflow, 6, true),
-            CastAction::Inject(plain_intent(PadSide::Right, 5, true))
-        );
+        let rad = 300.0_f32.to_radians();
+        let nw = (rad.sin() * 0.8, -rad.cos() * 0.8);
+        assert_eq!(rig.frame(right(click(nw))), Inject(press(Right, Spell(5))));
     }
 
     // Bugs caught: 0, False positives: 0
@@ -2117,320 +2072,215 @@ mod tests {
         assert!(cfg.hard_press_charge_enabled);
         assert!((cfg.charge_pressure_threshold - 0.40).abs() < 1e-6);
 
-        let mut sm = CastStateMachine::new();
+        let mut rig = Rig::new(cfg, 6);
         // Resting thumb at r = 0.35 stays safely inside the 0.40 center deadzone.
-        assert_eq!(
-            sm.step(&state_right_p(true, false, 0.0, -0.35, 0.10), &cfg, 6, true),
-            CastAction::None
-        );
-        assert_eq!(sm.right.hovered_zone, None);
-        assert_eq!(sm.right.hovered_spell_index(), None);
+        assert_eq!(rig.frame(right(touch((0.0, -0.35)).p(0.10))), CastAction::None);
+        assert_eq!(rig.sm.right.hovered_zone, None);
+        assert_eq!(rig.sm.right.hovered_spell_index(), None);
 
         // Moving outside 0.40 with light touch (p=0.10 < 0.20) previews North (Slot 3 / index 2,
         // since Slots 1 and 2 are reserved by default) without casting.
-        assert_eq!(
-            sm.step(&state_right_p(true, false, 0.0, -0.50, 0.10), &cfg, 6, true),
-            CastAction::None
-        );
-        assert_eq!(sm.right.hovered_zone, Some(0));
-        assert_eq!(sm.right.hovered_spell_index(), Some(2));
+        assert_eq!(rig.frame(right(touch((0.0, -0.50)).p(0.10))), CastAction::None);
+        assert_eq!(rig.sm.right.hovered_zone, Some(0));
+        assert_eq!(rig.sm.right.hovered_spell_index(), Some(2));
 
         // Soft press (p=0.25 >= 0.20, < 0.40) triggers Stage 1 cast of Slot 3 (index 2).
         assert_eq!(
-            sm.step_with_timing(
-                &state_right_p(true, false, 0.0, -0.50, 0.25),
-                &cfg,
-                6,
-                true,
-                16.0,
-                |_| true,
-            ),
-            CastAction::Inject(plain_intent(PadSide::Right, 2, true))
+            rig.frame(right(touch((0.0, -0.50)).p(0.25))),
+            Inject(press(Right, Spell(2)))
         );
 
         // Hard press (p=0.45 >= 0.40) escalates into Stage 2 full-charge latch.
         assert_eq!(
-            sm.step_with_timing(
-                &state_right_p(true, false, 0.0, -0.50, 0.45),
-                &cfg,
-                6,
-                true,
-                16.0,
-                |_| true,
-            ),
-            CastAction::Inject(CastIntent {
-                source_pad: PadSide::Right,
-                target: PadActionTarget::Spell(2),
-                is_new_press: false,
-                is_charge_locked: true,
-                charge_lock_engaged: true,
-            })
+            rig.frame(right(touch((0.0, -0.50)).p(0.45))),
+            Inject(hold(Right, Spell(2)).lock_engaged())
         );
     }
 
     // Bugs caught: 0, False positives: 0
     #[test]
     fn stage1_soft_press_hysteresis_ignores_pressure_wobble_around_threshold() {
-        let cfg = StateConfig::default();
-        let mut sm = CastStateMachine::new();
+        let mut rig = Rig::new(StateConfig::default(), 6);
+        let north = |pressure| right(touch(NORTH).p(pressure));
 
         // Press just past 0.20 -> single rising press on Slot 3 (index 2).
-        assert_eq!(
-            sm.step_with_timing(
-                &state_right_p(true, false, 0.0, -0.80, 0.21),
-                &cfg,
-                6,
-                true,
-                16.0,
-                |_| true,
-            ),
-            CastAction::Inject(plain_intent(PadSide::Right, 2, true))
-        );
+        assert_eq!(rig.frame(north(0.21)), Inject(press(Right, Spell(2))));
 
         // Wobble slightly below 0.20 (0.19 >= 0.17 exit) and back to 0.21:
         // stays continuously held with no release gap and no duplicate new press.
-        assert_eq!(
-            sm.step_with_timing(
-                &state_right_p(true, false, 0.0, -0.80, 0.19),
-                &cfg,
-                6,
-                true,
-                16.0,
-                |_| true,
-            ),
-            CastAction::Inject(plain_intent(PadSide::Right, 2, false))
-        );
-        assert_eq!(
-            sm.step_with_timing(
-                &state_right_p(true, false, 0.0, -0.80, 0.21),
-                &cfg,
-                6,
-                true,
-                16.0,
-                |_| true,
-            ),
-            CastAction::Inject(plain_intent(PadSide::Right, 2, false))
-        );
+        assert_eq!(rig.frame(north(0.19)), Inject(hold(Right, Spell(2))));
+        assert_eq!(rig.frame(north(0.21)), Inject(hold(Right, Spell(2))));
 
         // Dropping clearly below the 0.17 release threshold releases cleanly after min pulse frames.
         for _ in 0..4 {
-            let _ = sm.step_with_timing(
-                &state_right_p(true, false, 0.0, -0.80, 0.14),
-                &cfg,
-                6,
-                true,
-                16.0,
-                |_| true,
-            );
+            let _ = rig.frame(north(0.14));
         }
-        assert_eq!(
-            sm.step_with_timing(
-                &state_right_p(true, false, 0.0, -0.80, 0.14),
-                &cfg,
-                6,
-                true,
-                16.0,
-                |_| true,
-            ),
-            CastAction::None
-        );
+        assert_eq!(rig.frame(north(0.14)), CastAction::None);
 
         // Subsequent deliberate press past 0.20 emits a fresh cast press.
-        assert_eq!(
-            sm.step_with_timing(
-                &state_right_p(true, false, 0.0, -0.80, 0.21),
-                &cfg,
-                6,
-                true,
-                16.0,
-                |_| true,
-            ),
-            CastAction::Inject(plain_intent(PadSide::Right, 2, true))
-        );
+        assert_eq!(rig.frame(north(0.21)), Inject(press(Right, Spell(2))));
+    }
+
+    /// HoverOnly with soft-press and Stage 2 thresholds configured, which HoverOnly must ignore.
+    fn hover_only_cfg() -> StateConfig {
+        StateConfig {
+            pressure_click_threshold: 0.30,
+            hard_press_charge_enabled: true,
+            charge_pressure_threshold: 0.70,
+            ..mode_cfg(TriggerMode::HoverOnly, 2)
+        }
     }
 
     // Bugs caught: 0, False positives: 1
     #[test]
-    fn hover_only_mode_selects_on_edges_disables_touchpad_casts_and_supports_rotation() {
-        let mut sm = CastStateMachine::new();
-        let click_cfg = test_base_cfg();
-        let hover_cfg = StateConfig {
-            trigger_mode: TriggerMode::HoverOnly,
-            pressure_click_threshold: 0.30,
-            hard_press_charge_enabled: true,
-            charge_pressure_threshold: 0.70,
-            min_cast_pulse_frames: 2,
-            ..test_base_cfg()
-        };
+    fn click_mode_previews_on_hover_without_hover_select() {
+        let mut rig = Rig::new(test_base_cfg(), 8);
 
-        // Cast modes preview on hover without emitting hover-select.
-        assert_eq!(
-            sm.step(&state_right(true, false, 0.0, -0.8), &click_cfg, 8, true),
-            CastAction::None
-        );
-        assert_eq!(sm.hover_select_spell(), None);
-        // Lift thumb to reset before entering HoverOnly.
-        let _ = sm.step(&state_right(false, false, 0.0, 0.0), &hover_cfg, 8, true);
+        assert_eq!(rig.frame(right(touch(NORTH))), CastAction::None);
+        assert_eq!(rig.sm.active_hover_spell(), Some(0));
+        assert_eq!(rig.sm.hover_select_spell(), None);
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn hover_only_selects_once_on_zone_entry_with_a_hover_tick() {
+        let mut rig = Rig::new(hover_only_cfg(), 8);
 
         // Center deadzone rest never switches spells.
-        assert_eq!(
-            sm.step(&state_right(true, false, 0.0, -0.20), &hover_cfg, 8, true),
-            CastAction::None
-        );
-        assert_eq!(sm.hover_select_spell(), None);
+        assert_eq!(rig.frame(right(touch((0.0, -0.20)))), CastAction::None);
+        assert_eq!(rig.sm.hover_select_spell(), None);
 
-        // Entering North (spell 0) emits once; holding stationary does not re-emit (won't fight D-pad Up).
+        // Entering North (spell 0) emits once; holding stationary does not re-emit (won't fight
+        // D-pad Up).
+        let entered = rig.frame(right(touch(NORTH)));
+        assert_eq!(entered, CastAction::None);
+        assert_eq!(rig.sm.hover_select_spell(), Some(0));
+        assert!(rig.sm.right.zone_crossed);
         assert_eq!(
-            sm.step(&state_right(true, false, 0.0, -0.8), &hover_cfg, 8, true),
-            CastAction::None
+            select_frame_haptic(rig.haptic_input(entered, Right)),
+            Some((Right, HapticEvent::HoverTick))
         );
-        assert_eq!(sm.hover_select_spell(), Some(0));
-        assert!(sm.right.zone_crossed);
-        assert_eq!(
-            select_frame_haptic(FrameHapticInput {
-                intent: None,
-                cast_succeeded: false,
-                cast_blocked: false,
-                primary_pad: Some(PadSide::Right),
-                left_zone_crossed: sm.left.zone_crossed,
-                right_zone_crossed: sm.right.zone_crossed,
-                haptics_enabled: true,
-                hover_ticks_enabled: true,
-            }),
-            Some((PadSide::Right, HapticEvent::HoverTick))
-        );
-        assert_eq!(
-            sm.step(&state_right(true, false, 0.0, -0.8), &hover_cfg, 8, true),
-            CastAction::None
-        );
-        assert_eq!(sm.hover_select_spell(), None);
+        assert_eq!(rig.frame(right(touch(NORTH))), CastAction::None);
+        assert_eq!(rig.sm.hover_select_spell(), None);
+    }
 
-        // Hard clicking / squeezing past Stage 2 / lifting in HoverOnly NEVER casts or sets click/charge flags.
-        assert_eq!(
-            sm.step(&state_right_p(true, true, 0.8, 0.0, 1.35), &hover_cfg, 8, true),
-            CastAction::None
-        );
-        assert_eq!(sm.hover_select_spell(), Some(2));
-        assert!(!sm.right.effective_clicked);
-        assert!(!sm.right.effective_charge_pressed);
-        assert!(!sm.right.is_charge_locked);
-        assert_eq!(
-            sm.step(&state_right_p(false, false, 0.0, 0.0, 0.0), &hover_cfg, 8, true),
-            CastAction::None
-        );
-        assert_eq!(sm.hover_select_spell(), None);
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn hover_only_never_casts_from_click_squeeze_or_lift_and_reselects_on_re_entry() {
+        let mut rig = Rig::new(hover_only_cfg(), 8);
+
+        // Hard clicking / squeezing past Stage 2 / lifting in HoverOnly NEVER casts or sets
+        // click/charge flags.
+        assert_eq!(rig.frame(right(click(EAST).p(1.35))), CastAction::None);
+        assert_eq!(rig.sm.hover_select_spell(), Some(2));
+        assert!(!rig.sm.right.effective_clicked);
+        assert!(!rig.sm.right.effective_charge_pressed);
+        assert!(!rig.sm.right.is_charge_locked);
+        assert_eq!(rig.frame(lifted()), CastAction::None);
+        assert_eq!(rig.sm.hover_select_spell(), None);
 
         // Re-entering East after lifting emits Some(2) again.
-        assert_eq!(
-            sm.step(&state_right(true, false, 0.8, 0.0), &hover_cfg, 8, true),
-            CastAction::None
-        );
-        assert_eq!(sm.hover_select_spell(), Some(2));
+        assert_eq!(rig.frame(right(touch(EAST))), CastAction::None);
+        assert_eq!(rig.sm.hover_select_spell(), Some(2));
+    }
 
-        // Hovering while menu/settings is open (`casting_enabled == false`) does not switch, nor on resume while stationary.
-        let _ = sm.step(&state_right(true, false, 0.0, 0.8), &hover_cfg, 8, false);
-        assert_eq!(sm.hover_select_spell(), None);
-        let _ = sm.step(&state_right(true, false, 0.0, 0.8), &hover_cfg, 8, true);
-        assert_eq!(sm.hover_select_spell(), None);
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn hover_only_hover_while_actions_disabled_does_not_select_then_or_on_resume() {
+        let mut rig = Rig::new(hover_only_cfg(), 8);
+        // East is selected on the frame before the menu opens, so the disabled frame has a
+        // selection to clear.
+        assert_eq!(rig.frame(right(touch(EAST))), CastAction::None);
+        assert_eq!(rig.sm.hover_select_spell(), Some(2));
 
-        // Switching from an in-flight Click cast directly into HoverOnly cancels the cast and selects the hovered zone.
-        let _ = sm.step(&state_right(false, false, 0.0, 0.0), &click_cfg, 8, true);
-        assert!(matches!(
-            sm.step(&state_right(true, true, 0.0, -0.8), &click_cfg, 8, true),
-            CastAction::Inject(i) if i.target == PadActionTarget::Spell(0) && i.is_new_press
-        ));
-        assert_eq!(
-            sm.step(&state_right(true, true, 0.8, 0.0), &hover_cfg, 8, true),
-            CastAction::None
-        );
-        assert_eq!(sm.hover_select_spell(), Some(2));
-        assert!(!sm.right.is_charge_locked);
+        // Hovering while menu/settings is open does not switch, nor on resume while stationary.
+        let _ = rig.frame_disabled(right(touch(SOUTH)));
+        assert_eq!(rig.sm.hover_select_spell(), None);
+        let _ = rig.frame(right(touch(SOUTH)));
+        assert_eq!(rig.sm.hover_select_spell(), None);
+    }
 
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn switching_to_hover_only_mid_cast_cancels_the_cast_and_selects_the_hovered_zone() {
+        // Starts in HoverOnly with a hover selected, so the Click cast below also shows a cast
+        // mode taking over cleanly from HoverOnly.
+        let mut rig = Rig::new(hover_only_cfg(), 8);
+        let _ = rig.frame(right(touch(SOUTH)));
+        assert_eq!(rig.sm.hover_select_spell(), Some(4));
+        rig.cfg = test_base_cfg();
+        let _ = rig.frame(lifted());
+        assert_eq!(rig.frame(right(click(NORTH))), Inject(press(Right, Spell(0))));
+
+        rig.cfg = hover_only_cfg();
+        assert_eq!(rig.frame(right(click(EAST))), CastAction::None);
+        assert_eq!(rig.sm.hover_select_spell(), Some(2));
+        assert!(!rig.sm.right.is_charge_locked);
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn hover_only_half_step_rotation_shifts_zones_to_the_corners() {
         // Half-sector rotation wired through CastStateMachine: 4 spells -> NE = 0, NW = 3.
-        let mut rot_sm = CastStateMachine::new();
-        let rot_cfg = StateConfig {
+        let cfg = StateConfig {
             trigger_mode: TriggerMode::HoverOnly,
             rotate_spell_zones_half_step: true,
             ..test_base_cfg()
         };
-        assert_eq!(
-            rot_sm.step(&state_right(true, false, 0.6, -0.6), &rot_cfg, 4, true),
-            CastAction::None
-        );
-        assert_eq!(rot_sm.right.hovered_spell_index(), Some(0));
-        assert_eq!(rot_sm.hover_select_spell(), Some(0));
-        assert_eq!(
-            rot_sm.step(&state_right(true, false, -0.6, -0.6), &rot_cfg, 4, true),
-            CastAction::None
-        );
-        assert_eq!(rot_sm.right.hovered_spell_index(), Some(3));
-        assert_eq!(rot_sm.hover_select_spell(), Some(3));
+        let mut rig = Rig::new(cfg, 4);
+
+        assert_eq!(rig.frame(right(touch((0.6, -0.6)))), CastAction::None);
+        assert_eq!(rig.sm.right.hovered_spell_index(), Some(0));
+        assert_eq!(rig.sm.hover_select_spell(), Some(0));
+        assert_eq!(rig.frame(right(touch((-0.6, -0.6)))), CastAction::None);
+        assert_eq!(rig.sm.right.hovered_spell_index(), Some(3));
+        assert_eq!(rig.sm.hover_select_spell(), Some(3));
+    }
+
+    /// HoverOnly with a primary cap of 4: with 6 spells the primary pad gets 0..4 and the
+    /// overflow pad gets 4..6 (top = 4, bottom = 5).
+    fn hover_only_overflow_cfg() -> StateConfig {
+        StateConfig { primary_pad_max_spells: 4, ..mode_cfg(TriggerMode::HoverOnly, 4) }
     }
 
     // Bugs caught: 0, False positives: 0
     #[test]
     fn hover_only_respects_primary_pad_precedence() {
-        let mut sm = CastStateMachine::new();
-        let cfg = StateConfig {
-            left_pad_assignment: PadAssignment::SpellOverflow,
-            right_pad_assignment: PadAssignment::Spells,
-            primary_pad_max_spells: 4,
-            trigger_mode: TriggerMode::HoverOnly,
-            ..test_base_cfg()
-        };
+        let mut rig = Rig::new(hover_only_overflow_cfg(), 6);
 
-        // 6 spells: Right gets 0..4, Left gets 4..6 (top = 4, bottom = 5).
+        // One two-thumb gesture, kept together because each step is an edge from the hover the
+        // previous step left behind.
         // Both pads hovered simultaneously -> primary (Right) wins.
-        let both_hovered = TouchpadState {
-            connected: true,
-            right: PadSample {
-                touched: true,
-                clicked: false,
-                x: 0.8,
-                y: 0.0,
-                pressure: 0.4,
-            },
-            left: PadSample {
-                touched: true,
-                clicked: false,
-                x: 0.0,
-                y: 0.8,
-                pressure: 0.4,
-            },
-            ..Default::default()
-        };
-        let _ = sm.step(&both_hovered, &cfg, 6, true);
-        assert_eq!(sm.hover_select_spell(), Some(1));
+        let _ = rig.frame(pads(touch(SOUTH), touch(EAST)));
+        assert_eq!(rig.sm.hover_select_spell(), Some(1));
 
-        // Primary pad touched in its center deadzone suppresses secondary pad hover (matching shared overlay).
-        let primary_deadzone_secondary_hover = TouchpadState {
-            connected: true,
-            right: PadSample {
-                touched: true,
-                clicked: false,
-                x: 0.0,
-                y: 0.0,
-                pressure: 0.4,
-            },
-            left: both_hovered.left,
-            ..Default::default()
-        };
-        let _ = sm.step(&primary_deadzone_secondary_hover, &cfg, 6, true);
-        assert_eq!(sm.hover_select_spell(), None);
+        // Primary pad touched in its center deadzone suppresses secondary pad hover (matching
+        // shared overlay).
+        let _ = rig.frame(pads(touch(SOUTH), touch(CENTER)));
+        assert_eq!(rig.sm.hover_select_spell(), None);
 
-        // Lifting primary pad while still hovering secondary switches cleanly to secondary's spell 5.
-        let _ = sm.step(&state_left(true, false, 0.0, 0.8), &cfg, 6, true);
-        assert_eq!(sm.hover_select_spell(), Some(5));
+        // Lifting primary pad while still hovering secondary switches cleanly to secondary's
+        // spell 5.
+        let _ = rig.frame(left(touch(SOUTH)));
+        assert_eq!(rig.sm.hover_select_spell(), Some(5));
+    }
 
-        // Left = Spells, Right = SpellOverflow reverses precedence so Left wins when both pads are hovered.
-        let left_first = StateConfig {
-            left_pad_assignment: PadAssignment::Spells,
-            right_pad_assignment: PadAssignment::SpellOverflow,
-            ..cfg
-        };
-        let _ = sm.step(&both_hovered, &left_first, 6, true);
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn hover_only_precedence_follows_the_primary_pad_assignment() {
+        let mut rig = Rig::new(hover_only_overflow_cfg(), 6);
+        // Right is the primary pad at first and Left's overflow half is hovered, so the
+        // assignments swap under pads in use.
+        let _ = rig.frame(left(touch(SOUTH)));
+        assert_eq!(rig.sm.hover_select_spell(), Some(5));
+
+        // Left = Spells, Right = SpellOverflow reverses precedence so Left wins when both pads
+        // are hovered.
+        rig.cfg.left_pad_assignment = PadAssignment::Spells;
+        rig.cfg.right_pad_assignment = PadAssignment::SpellOverflow;
+        let _ = rig.frame(pads(touch(SOUTH), touch(EAST)));
         // Under Left = Spells, Left gets 0..4 (South = 2) and Right gets 4..6.
-        assert_eq!(sm.hover_select_spell(), Some(2));
+        assert_eq!(rig.sm.hover_select_spell(), Some(2));
     }
 
     // Bugs caught: 1, False positives: 0
@@ -2453,49 +2303,40 @@ mod tests {
                 PadAssignment::Spells => sm.hover_select_spell(),
                 _ => sm.hover_select_consumable(),
             };
-            let frame = |left_pressure: f32| TouchpadState {
-                connected: true,
-                right: PadSample { touched: true, clicked: false, x: 0.8, y: 0.0, pressure: 0.08 },
-                left: PadSample { touched: true, clicked: false, x: 0.8, y: 0.0, pressure: left_pressure },
-                ..Default::default()
-            };
-            let mut sm = CastStateMachine::new();
+            // Both thumbs rest on East; only the Hardswaps (Left) pad's pressure varies.
+            let rest = |left_pressure| pads(touch(EAST).p(left_pressure), touch(EAST).p(0.08));
+            let mut rig = Rig::new(cfg, 4).consumables(4).weapons(6);
 
             // Rest on the East zone (index 1): one hover edge, then nothing while stationary.
-            let _ = sm.step_all_categories(&frame(0.08), &cfg, 4, 4, 6, true, 16.0, |_| true);
-            assert_eq!(hover_edge(&sm), Some(1), "{right_pad:?}");
-            let _ = sm.step_all_categories(&frame(0.08), &cfg, 4, 4, 6, true, 16.0, |_| true);
-            assert_eq!(hover_edge(&sm), None, "{right_pad:?}");
+            let _ = rig.frame(rest(0.08));
+            assert_eq!(hover_edge(&rig.sm), Some(1), "{right_pad:?}");
+            let _ = rig.frame(rest(0.08));
+            assert_eq!(hover_edge(&rig.sm), None, "{right_pad:?}");
 
             // Soft-press the Hardswaps pad; `game.rs` finds the weapon already equipped and cancels.
             assert!(matches!(
-                sm.step_all_categories(&frame(0.25), &cfg, 4, 4, 6, true, 16.0, |_| true),
-                CastAction::Inject(i) if matches!(i.target, PadActionTarget::Hardswap { .. }) && i.is_new_press
+                rig.frame(rest(0.25)),
+                Inject(i) if matches!(i.target, Hardswap { .. }) && i.is_new_press
             ));
-            sm.cancel_active_cast();
+            rig.sm.cancel_active_cast();
 
             // The resting thumb has not moved: no new hover edge, and the Hardswap does not refire.
             for _ in 0..3 {
+                assert_eq!(rig.frame(rest(0.25)), CastAction::None);
+                assert_eq!(hover_edge(&rig.sm), None, "{right_pad:?}");
                 assert_eq!(
-                    sm.step_all_categories(&frame(0.25), &cfg, 4, 4, 6, true, 16.0, |_| true),
-                    CastAction::None
+                    rig.sm.active_hover_spell().or(rig.sm.active_hover_consumable()),
+                    Some(1)
                 );
-                assert_eq!(hover_edge(&sm), None, "{right_pad:?}");
-                assert_eq!(sm.active_hover_spell().or(sm.active_hover_consumable()), Some(1));
             }
 
             // A disconnect also cancels: reconnecting on the same zone stays quiet, while moving
             // to another zone (North, index 0) still emits an edge.
-            let disconnected = TouchpadState { connected: false, ..frame(0.08) };
-            let _ = sm.step_all_categories(&disconnected, &cfg, 4, 4, 6, true, 16.0, |_| true);
-            let _ = sm.step_all_categories(&frame(0.08), &cfg, 4, 4, 6, true, 16.0, |_| true);
-            assert_eq!(hover_edge(&sm), None, "{right_pad:?}");
-            let north = TouchpadState {
-                right: PadSample { x: 0.0, y: -0.8, ..frame(0.08).right },
-                ..frame(0.08)
-            };
-            let _ = sm.step_all_categories(&north, &cfg, 4, 4, 6, true, 16.0, |_| true);
-            assert_eq!(hover_edge(&sm), Some(0), "{right_pad:?}");
+            let _ = rig.frame(TouchpadState { connected: false, ..rest(0.08) });
+            let _ = rig.frame(rest(0.08));
+            assert_eq!(hover_edge(&rig.sm), None, "{right_pad:?}");
+            let _ = rig.frame(pads(touch(EAST).p(0.08), touch(NORTH).p(0.08)));
+            assert_eq!(hover_edge(&rig.sm), Some(0), "{right_pad:?}");
         }
     }
 
@@ -2603,1137 +2444,763 @@ mod tests {
     #[test]
     fn hard_press_immediate_locks_full_charge_across_early_lift_at_60_and_240_fps() {
         for dt_ms in [1000.0 / 60.0, 1000.0 / 240.0] {
-            let mut sm = CastStateMachine::new();
-            let cfg = StateConfig {
-                hard_press_charge_enabled: true,
-                charge_pressure_threshold: 0.90,
-                full_charge_hold_ms: 1000,
-                min_cast_pulse_frames: 2,
-                ..test_base_cfg()
-            };
+            let mut rig = Rig::new(charge_cfg(0.90, 1000), 4).dt(dt_ms);
 
             // Immediate hard press on chargeable spell 0 (North).
-            let hard = state_right_p(true, true, 0.0, -0.8, 1.05);
-            let released = state_right_p(false, false, 0.0, 0.0, 0.0);
-
             assert_eq!(
-                sm.step_with_timing(&hard, &cfg, 4, true, dt_ms, |_| true),
-                CastAction::Inject(CastIntent {
-                    source_pad: PadSide::Right,
-                    target: PadActionTarget::Spell(0),
-                    is_new_press: true,
-                    is_charge_locked: true,
-                    charge_lock_engaged: true,
-                })
+                rig.frame(right(click(NORTH).p(1.05))),
+                Inject(press(Right, Spell(0)).lock_engaged())
             );
-            assert!(sm.right.is_charge_locked);
+            assert!(rig.sm.right.is_charge_locked);
 
             // Lift thumb immediately; charge must remain latched for ~1000ms regardless of FPS.
             let mut held_ms = 0.0_f32;
             let mut hold_frames = 0usize;
-            loop {
-                let action = sm.step_with_timing(&released, &cfg, 4, true, dt_ms, |_| true);
-                match action {
-                    CastAction::Inject(intent) => {
-                        assert_eq!(intent.spell_index(), Some(0));
-                        assert!(!intent.is_new_press);
-                        assert!(intent.is_charge_locked);
-                        assert!(!intent.charge_lock_engaged);
-                        held_ms += dt_ms;
-                        hold_frames += 1;
-                        assert!(hold_frames < 500, "charge hold should terminate cleanly");
-                    }
-                    CastAction::None => break,
-                }
+            while let Inject(intent) = rig.frame(lifted()) {
+                assert_eq!(intent, hold(Right, Spell(0)).locked());
+                held_ms += dt_ms;
+                hold_frames += 1;
+                assert!(hold_frames < 500, "charge hold should terminate cleanly");
             }
             assert!(
                 (held_ms - 1000.0).abs() <= dt_ms + 1.0,
                 "dt_ms={dt_ms}: expected ~1000ms hold, got {held_ms}ms"
             );
-            assert!(!sm.right.is_charge_locked);
-            assert_eq!(sm.active_charge_progress(), 0.0);
+            assert!(!rig.sm.right.is_charge_locked);
+            assert_eq!(rig.sm.active_charge_progress(), 0.0);
         }
     }
 
     // Bugs caught: 0, False positives: 0
     #[test]
     fn hard_press_escalates_mid_cast_and_subtracts_already_held_time() {
-        let mut sm = CastStateMachine::new();
-        let cfg = StateConfig {
-            hard_press_charge_enabled: true,
-            pressure_click_threshold: 0.45,
-            charge_pressure_threshold: 0.90,
-            full_charge_hold_ms: 1000,
-            min_cast_pulse_frames: 2,
-            ..test_base_cfg()
-        };
-
-        let stage1 = state_right_p(true, true, 0.0, -0.8, 0.60);
-        let stage2 = state_right_p(true, true, 0.0, -0.8, 1.00);
-        let released = state_right_p(false, false, 0.0, 0.0, 0.0);
+        let cfg = StateConfig { pressure_click_threshold: 0.45, ..charge_cfg(0.90, 1000) };
+        let mut rig = Rig::new(cfg, 4).dt(50.0);
+        let stage1 = right(click(NORTH).p(0.60));
+        let stage2 = right(click(NORTH).p(1.00));
 
         // Start normal Stage 1 cast.
-        assert_eq!(
-            sm.step_with_timing(&stage1, &cfg, 4, true, 50.0, |_| true),
-            CastAction::Inject(plain_intent(PadSide::Right, 0, true))
-        );
+        assert_eq!(rig.frame(stage1), Inject(press(Right, Spell(0))));
         // Hold Stage 1 for 400ms (8 ticks x 50ms).
         for _ in 0..8 {
-            assert_eq!(
-                sm.step_with_timing(&stage1, &cfg, 4, true, 50.0, |_| true),
-                CastAction::Inject(plain_intent(PadSide::Right, 0, false))
-            );
+            assert_eq!(rig.frame(stage1), Inject(hold(Right, Spell(0))));
         }
 
-        // Escalate into Stage 2 on tick 9 (elapsed = 450ms) -> locks in-flight cast with NO release gap.
-        assert_eq!(
-            sm.step_with_timing(&stage2, &cfg, 4, true, 50.0, |_| true),
-            CastAction::Inject(CastIntent {
-                source_pad: PadSide::Right,
-                target: PadActionTarget::Spell(0),
-                is_new_press: false,
-                is_charge_locked: true,
-                charge_lock_engaged: true,
-            })
-        );
-        assert!(sm.right.is_charge_locked);
+        // Escalate into Stage 2 on tick 9 (elapsed = 450ms) -> locks in-flight cast with NO
+        // release gap.
+        assert_eq!(rig.frame(stage2), Inject(hold(Right, Spell(0)).lock_engaged()));
+        assert!(rig.sm.right.is_charge_locked);
 
-        // Lift immediately; should only hold for the remaining ~550ms (10 ticks x 50ms -> elapsed 950ms, then ends at 1000ms).
+        // Lift immediately; should only hold for the remaining ~550ms (10 ticks x 50ms ->
+        // elapsed 950ms, then ends at 1000ms).
         let mut remaining_ticks = 0usize;
         while matches!(
-            sm.step_with_timing(&released, &cfg, 4, true, 50.0, |_| true),
-            CastAction::Inject(i) if i.is_charge_locked && !i.charge_lock_engaged
+            rig.frame(lifted()),
+            Inject(i) if i.is_charge_locked && !i.charge_lock_engaged
         ) {
             remaining_ticks += 1;
             assert!(remaining_ticks < 30);
         }
         assert_eq!(remaining_ticks, 10);
-        assert!(!sm.right.is_charge_locked);
+        assert!(!rig.sm.right.is_charge_locked);
     }
 
     // Bugs caught: 0, False positives: 0
     #[test]
     fn hard_press_non_chargeable_spell_casts_normally_without_latching() {
-        let mut sm = CastStateMachine::new();
-        let cfg = StateConfig {
-            hard_press_charge_enabled: true,
-            charge_pressure_threshold: 0.85,
-            full_charge_hold_ms: 1800,
-            min_cast_pulse_frames: 2,
-            ..test_base_cfg()
-        };
-
-        let hard = state_right_p(true, true, 0.8, 0.0, 1.20);
-        let released = state_right_p(false, false, 0.0, 0.0, 0.0);
+        let mut rig = Rig::new(charge_cfg(0.85, 1800), 4).non_chargeable();
 
         // Spell 1 is NOT chargeable -> must NOT latch full-charge hold.
-        assert_eq!(
-            sm.step_with_timing(&hard, &cfg, 4, true, 16.67, |_| false),
-            CastAction::Inject(plain_intent(PadSide::Right, 1, true))
-        );
-        assert!(!sm.right.is_charge_locked);
-        assert_eq!(
-            sm.step_with_timing(&released, &cfg, 4, true, 16.67, |_| false),
-            CastAction::Inject(plain_intent(PadSide::Right, 1, false))
-        );
+        assert_eq!(rig.frame(right(click(EAST).p(1.20))), Inject(press(Right, Spell(1))));
+        assert!(!rig.sm.right.is_charge_locked);
+        assert_eq!(rig.frame(lifted()), Inject(hold(Right, Spell(1))));
         // Releases cleanly after min_cast_pulse_frames (2).
+        assert_eq!(rig.frame(lifted()), CastAction::None);
+    }
+
+    /// Rig with spell 0 (North) latched into a full charge by an immediate hard press, as seen
+    /// on the frame the lock engages.
+    fn rig_with_latched_north() -> Rig {
+        let mut rig = Rig::new(charge_cfg(0.85, 1800), 4);
         assert_eq!(
-            sm.step_with_timing(&released, &cfg, 4, true, 16.67, |_| false),
-            CastAction::None
+            rig.frame(right(click(NORTH).p(1.10))),
+            Inject(press(Right, Spell(0)).lock_engaged())
+        );
+        rig
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn latched_full_charge_switches_spell_through_a_release_gap_and_relatches() {
+        let mut rig = rig_with_latched_north();
+        // Lift thumb: spell 0 stays latched.
+        assert_eq!(rig.frame(lifted()), Inject(hold(Right, Spell(0)).locked()));
+
+        // Hard-pressing spell 1 cancels spell 0 with 1-frame release gap and preserves Stage 2
+        // lock!
+        assert_eq!(rig.frame(right(click(EAST).p(1.10))), CastAction::None);
+        assert_eq!(rig.frame(lifted()), Inject(press(Right, Spell(1)).lock_engaged()));
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn latched_full_charge_cancels_when_actions_are_disabled() {
+        let mut rig = rig_with_latched_north();
+        assert_eq!(rig.frame(lifted()), Inject(hold(Right, Spell(0)).locked()));
+
+        // Opening a menu immediately cancels the latched hold.
+        assert_eq!(rig.frame_disabled(lifted()), CastAction::None);
+        assert!(!rig.sm.right.is_charge_locked);
+        assert_eq!(rig.frame(lifted()), CastAction::None);
+        // The cancel leaves nothing behind: a new hard press latches again.
+        assert_eq!(
+            rig.frame(right(click(NORTH).p(1.10))),
+            Inject(press(Right, Spell(0)).lock_engaged())
         );
     }
 
     // Bugs caught: 0, False positives: 0
     #[test]
-    fn latched_full_charge_cancels_on_spell_switch_menu_or_disconnect() {
-        let mut sm = CastStateMachine::new();
-        let cfg = StateConfig {
-            hard_press_charge_enabled: true,
-            charge_pressure_threshold: 0.85,
-            full_charge_hold_ms: 1800,
-            min_cast_pulse_frames: 2,
-            ..test_base_cfg()
-        };
-
-        let hard_north = state_right_p(true, true, 0.0, -0.8, 1.10);
-        let hard_east = state_right_p(true, true, 0.8, 0.0, 1.10);
-        let released = state_right_p(false, false, 0.0, 0.0, 0.0);
-
-        // Latch spell 0 and lift thumb.
-        assert!(matches!(
-            sm.step_with_timing(&hard_north, &cfg, 4, true, 16.67, |_| true),
-            CastAction::Inject(i) if i.target == PadActionTarget::Spell(0) && i.is_charge_locked && i.charge_lock_engaged
-        ));
-        assert!(matches!(
-            sm.step_with_timing(&released, &cfg, 4, true, 16.67, |_| true),
-            CastAction::Inject(i) if i.target == PadActionTarget::Spell(0) && i.is_charge_locked
-        ));
-
-        // Hard-pressing spell 1 cancels spell 0 with 1-frame release gap and preserves Stage 2 lock!
-        assert_eq!(
-            sm.step_with_timing(&hard_east, &cfg, 4, true, 16.67, |_| true),
-            CastAction::None
-        );
-        assert_eq!(
-            sm.step_with_timing(&released, &cfg, 4, true, 16.67, |_| true),
-            CastAction::Inject(CastIntent {
-                source_pad: PadSide::Right,
-                target: PadActionTarget::Spell(1),
-                is_new_press: true,
-                is_charge_locked: true,
-                charge_lock_engaged: true,
-            })
-        );
-
-        // Opening menu (`casting_enabled = false`) immediately cancels the latched hold.
-        assert_eq!(
-            sm.step_with_timing(&released, &cfg, 4, false, 16.67, |_| true),
-            CastAction::None
-        );
-        assert!(!sm.right.is_charge_locked);
-        assert_eq!(
-            sm.step_with_timing(&released, &cfg, 4, true, 16.67, |_| true),
-            CastAction::None
-        );
-
-        // Latch spell 0 again, then the controller disconnects mid-hold: the cast stops at once,
+    fn latched_full_charge_cancels_on_disconnect() {
+        // Latch spell 0, then the controller disconnects mid-hold: the cast stops at once,
         // every charge flag clears, and reconnecting with the thumb lifted casts nothing.
-        assert!(matches!(
-            sm.step_with_timing(&hard_north, &cfg, 4, true, 16.67, |_| true),
-            CastAction::Inject(i) if i.target == PadActionTarget::Spell(0) && i.is_charge_locked && i.charge_lock_engaged
-        ));
-        assert!(sm.right.is_charge_locked);
-        assert!(matches!(
-            sm.step_with_timing(&hard_north, &cfg, 4, true, 16.67, |_| true),
-            CastAction::Inject(i) if i.target == PadActionTarget::Spell(0) && !i.is_new_press && i.is_charge_locked
-        ));
-        assert!(sm.active_charge_progress() > 0.0);
-        let disconnected = TouchpadState {
-            connected: false,
-            ..hard_north
-        };
+        let mut rig = rig_with_latched_north();
+        let hard_north = right(click(NORTH).p(1.10));
+        assert!(rig.sm.right.is_charge_locked);
+        assert_eq!(rig.frame(hard_north), Inject(hold(Right, Spell(0)).locked()));
+        assert!(rig.sm.active_charge_progress() > 0.0);
+
         assert_eq!(
-            sm.step_with_timing(&disconnected, &cfg, 4, true, 16.67, |_| true),
+            rig.frame(TouchpadState { connected: false, ..hard_north }),
             CastAction::None
         );
-        assert!(!sm.left.is_charge_locked && !sm.right.is_charge_locked);
-        assert_eq!(sm.active_charge_progress(), 0.0);
+        assert!(!rig.sm.left.is_charge_locked && !rig.sm.right.is_charge_locked);
+        assert_eq!(rig.sm.active_charge_progress(), 0.0);
         for _ in 0..3 {
-            assert_eq!(
-                sm.step_with_timing(&released, &cfg, 4, true, 16.67, |_| true),
-                CastAction::None
-            );
+            assert_eq!(rig.frame(lifted()), CastAction::None);
         }
+    }
+
+    /// TouchRelease with Stage 2 hard-press charging at 0.85.
+    fn touch_release_charge_cfg() -> StateConfig {
+        StateConfig { trigger_mode: TriggerMode::TouchRelease, ..charge_cfg(0.85, 1000) }
     }
 
     // Bugs caught: 0, False positives: 0
     #[test]
     fn touch_release_stage2_hard_press_locks_charge_without_duplicate_lift_cast() {
-        let mut sm = CastStateMachine::new();
-        let cfg = StateConfig {
-            trigger_mode: TriggerMode::TouchRelease,
-            hard_press_charge_enabled: true,
-            charge_pressure_threshold: 0.85,
-            full_charge_hold_ms: 1000,
-            min_cast_pulse_frames: 2,
-            ..test_base_cfg()
-        };
+        let mut rig = Rig::new(touch_release_charge_cfg(), 4);
+        let north = |pressure| right(touch(NORTH).p(pressure));
 
         // Light touch aims spell 0.
-        assert_eq!(
-            sm.step_with_timing(&state_right_p(true, false, 0.0, -0.8, 0.30), &cfg, 4, true, 16.67, |_| true),
-            CastAction::None
-        );
+        assert_eq!(rig.frame(north(0.30)), CastAction::None);
         // Pressing hard past Stage 2 immediately starts a latched full-charge cast.
-        assert_eq!(
-            sm.step_with_timing(&state_right_p(true, false, 0.0, -0.8, 0.95), &cfg, 4, true, 16.67, |_| true),
-            CastAction::Inject(CastIntent {
-                source_pad: PadSide::Right,
-                target: PadActionTarget::Spell(0),
-                is_new_press: true,
-                is_charge_locked: true,
-                charge_lock_engaged: true,
-            })
-        );
+        assert_eq!(rig.frame(north(0.95)), Inject(press(Right, Spell(0)).lock_engaged()));
         // Easing pressure while still touching, dipping below Stage 2 hysteresis, and squeezing
         // past Stage 2 again must NOT interrupt or restart the latched cast.
-        assert!(matches!(
-            sm.step_with_timing(&state_right_p(true, false, 0.0, -0.8, 0.30), &cfg, 4, true, 16.67, |_| true),
-            CastAction::Inject(i) if i.target == PadActionTarget::Spell(0) && !i.is_new_press && i.is_charge_locked && !i.charge_lock_engaged
-        ));
-        assert!(matches!(
-            sm.step_with_timing(&state_right_p(true, false, 0.0, -0.8, 0.95), &cfg, 4, true, 16.67, |_| true),
-            CastAction::Inject(i) if i.target == PadActionTarget::Spell(0) && !i.is_new_press && i.is_charge_locked && !i.charge_lock_engaged
-        ));
-        assert!(matches!(
-            sm.step_with_timing(&state_right_p(true, false, 0.0, -0.8, 0.30), &cfg, 4, true, 16.67, |_| true),
-            CastAction::Inject(i) if i.target == PadActionTarget::Spell(0) && !i.is_new_press && i.is_charge_locked
-        ));
-        assert!(matches!(
-            sm.step_with_timing(&state_right_p(false, false, 0.0, 0.0, 0.0), &cfg, 4, true, 16.67, |_| true),
-            CastAction::Inject(i) if i.target == PadActionTarget::Spell(0) && !i.is_new_press && i.is_charge_locked
-        ));
+        assert_eq!(rig.frame(north(0.30)), Inject(hold(Right, Spell(0)).locked()));
+        assert_eq!(rig.frame(north(0.95)), Inject(hold(Right, Spell(0)).locked()));
+        assert_eq!(rig.frame(north(0.30)), Inject(hold(Right, Spell(0)).locked()));
+        assert_eq!(rig.frame(lifted()), Inject(hold(Right, Spell(0)).locked()));
+    }
+
+    /// Spell indices of every new press a fresh TouchRelease rig emits over `frames` plus one
+    /// more idle frame, which catches a cast requeued behind a 1-frame release gap.
+    fn touch_release_new_presses(frames: &[TouchpadState]) -> Vec<usize> {
+        let mut rig = Rig::new(touch_release_charge_cfg(), 4);
+        let mut fired = Vec::new();
+        for frame in frames.iter().copied().chain([lifted()]) {
+            if let Inject(i) = rig.frame(frame)
+                && i.is_new_press
+            {
+                fired.push(i.spell_index().unwrap());
+            }
+        }
+        fired
     }
 
     // Bugs caught: 0, False positives: 0
     #[test]
     fn touch_release_zone_slide_after_hard_press_does_not_fire_second_cast_on_lift() {
-        let cfg = StateConfig {
-            trigger_mode: TriggerMode::TouchRelease,
-            hard_press_charge_enabled: true,
-            charge_pressure_threshold: 0.85,
-            full_charge_hold_ms: 1000,
-            min_cast_pulse_frames: 2,
-            ..test_base_cfg()
-        };
-
-        let collect_new_presses = |frames: &[TouchpadState]| -> Vec<usize> {
-            let mut sm = CastStateMachine::new();
-            let mut fired = Vec::new();
-            for frame in frames {
-                if let CastAction::Inject(i) =
-                    sm.step_with_timing(frame, &cfg, 4, true, 16.67, |_| true)
-                    && i.is_new_press
-                {
-                    fired.push(i.spell_index().unwrap());
-                }
-            }
-            // Extra idle frame to catch any requeued cast after a 1-frame release gap.
-            if let CastAction::Inject(i) = sm.step_with_timing(
-                &state_right_p(false, false, 0.0, 0.0, 0.0),
-                &cfg,
-                4,
-                true,
-                16.67,
-                |_| true,
-            ) && i.is_new_press
-            {
-                fired.push(i.spell_index().unwrap());
-            }
-            fired
-        };
-
-        // Path 1: hard-press A (North = 0) -> slide to B (East = 1) -> lift => only [0].
+        // Hard-press A (North = 0) -> slide to B (East = 1) -> lift => only [0].
         assert_eq!(
-            collect_new_presses(&[
-                state_right_p(true, false, 0.0, -0.8, 0.95),
-                state_right_p(true, false, 0.8, 0.0, 0.40),
-                state_right_p(false, false, 0.0, 0.0, 0.0),
+            touch_release_new_presses(&[
+                right(touch(NORTH).p(0.95)),
+                right(touch(EAST).p(0.40)),
+                lifted(),
             ]),
             vec![0]
         );
+    }
 
-        // Path 2: hard-press A -> slide to B -> back to A -> lift => only [0], and A's latched
-        // full charge stays active across the lift.
-        let mut sm = CastStateMachine::new();
-        assert!(matches!(
-            sm.step_with_timing(&state_right_p(true, false, 0.0, -0.8, 0.95), &cfg, 4, true, 16.67, |_| true),
-            CastAction::Inject(i) if i.target == PadActionTarget::Spell(0) && i.is_new_press && i.is_charge_locked
-        ));
-        assert!(matches!(
-            sm.step_with_timing(&state_right_p(true, false, 0.8, 0.0, 0.40), &cfg, 4, true, 16.67, |_| true),
-            CastAction::Inject(i) if i.target == PadActionTarget::Spell(0) && !i.is_new_press && i.is_charge_locked
-        ));
-        assert!(matches!(
-            sm.step_with_timing(&state_right_p(true, false, 0.0, -0.8, 0.40), &cfg, 4, true, 16.67, |_| true),
-            CastAction::Inject(i) if i.target == PadActionTarget::Spell(0) && !i.is_new_press && i.is_charge_locked
-        ));
-        assert!(matches!(
-            sm.step_with_timing(&state_right_p(false, false, 0.0, 0.0, 0.0), &cfg, 4, true, 16.67, |_| true),
-            CastAction::Inject(i) if i.target == PadActionTarget::Spell(0) && !i.is_new_press && i.is_charge_locked
-        ));
-
-        // Path 3: deliberate second hard press on another zone without lifting still works:
-        // hard-press A -> slide to B -> ease off -> hard-press B -> lift => [0, 1] (no 3rd cast).
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn touch_release_latched_charge_survives_slide_away_slide_back_and_lift() {
+        // Hard-press A -> slide to B -> back to A -> lift => only A fires, and A's latched full
+        // charge stays active across the lift.
+        let mut rig = Rig::new(touch_release_charge_cfg(), 4);
         assert_eq!(
-            collect_new_presses(&[
-                state_right_p(true, false, 0.0, -0.8, 0.95),
-                state_right_p(true, false, 0.8, 0.0, 0.95),
-                state_right_p(true, false, 0.8, 0.0, 0.30),
-                state_right_p(true, false, 0.8, 0.0, 0.95),
-                state_right_p(true, false, 0.8, 0.0, 0.30),
-                state_right_p(false, false, 0.0, 0.0, 0.0),
+            rig.frame(right(touch(NORTH).p(0.95))),
+            Inject(press(Right, Spell(0)).lock_engaged())
+        );
+        assert_eq!(rig.frame(right(touch(EAST).p(0.40))), Inject(hold(Right, Spell(0)).locked()));
+        assert_eq!(rig.frame(right(touch(NORTH).p(0.40))), Inject(hold(Right, Spell(0)).locked()));
+        assert_eq!(rig.frame(lifted()), Inject(hold(Right, Spell(0)).locked()));
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn touch_release_second_hard_press_on_another_zone_without_lifting_fires_once_more() {
+        // Hard-press A -> slide to B -> ease off -> hard-press B -> lift => [0, 1] (no 3rd cast).
+        assert_eq!(
+            touch_release_new_presses(&[
+                right(touch(NORTH).p(0.95)),
+                right(touch(EAST).p(0.95)),
+                right(touch(EAST).p(0.30)),
+                right(touch(EAST).p(0.95)),
+                right(touch(EAST).p(0.30)),
+                lifted(),
             ]),
             vec![0, 1]
         );
+    }
 
-        // Path 4: non-chargeable spell in TouchRelease — after the short pulse finishes,
-        // same-zone pressure wobble must not bypass stage2_zone_consumed via fallback path.
-        let mut sm_nc = CastStateMachine::new();
-        assert!(matches!(
-            sm_nc.step_with_timing(&state_right_p(true, false, 0.0, -0.8, 0.95), &cfg, 4, true, 16.67, |_| false),
-            CastAction::Inject(i) if i.target == PadActionTarget::Spell(0) && i.is_new_press && !i.is_charge_locked
-        ));
-        assert!(matches!(
-            sm_nc.step_with_timing(&state_right_p(true, false, 0.0, -0.8, 0.30), &cfg, 4, true, 16.67, |_| false),
-            CastAction::Inject(i) if i.target == PadActionTarget::Spell(0) && !i.is_new_press
-        ));
-        assert_eq!(
-            sm_nc.step_with_timing(&state_right_p(true, false, 0.0, -0.8, 0.30), &cfg, 4, true, 16.67, |_| false),
-            CastAction::None
-        );
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn touch_release_non_chargeable_same_zone_re_squeeze_stays_silent() {
+        // Non-chargeable spell in TouchRelease — after the short pulse finishes, same-zone
+        // pressure wobble must not bypass stage2_zone_consumed via fallback path.
+        let mut rig = Rig::new(touch_release_charge_cfg(), 4).non_chargeable();
+        let north = |pressure| right(touch(NORTH).p(pressure));
+
+        assert_eq!(rig.frame(north(0.95)), Inject(press(Right, Spell(0))));
+        assert_eq!(rig.frame(north(0.30)), Inject(hold(Right, Spell(0))));
+        assert_eq!(rig.frame(north(0.30)), CastAction::None);
         // Same-zone re-squeeze after pulse ended must remain silent.
-        assert_eq!(
-            sm_nc.step_with_timing(&state_right_p(true, false, 0.0, -0.8, 0.95), &cfg, 4, true, 16.67, |_| false),
-            CastAction::None
-        );
+        assert_eq!(rig.frame(north(0.95)), CastAction::None);
         // And lifting after staying or sliding must also remain silent.
-        assert_eq!(
-            sm_nc.step_with_timing(&state_right_p(false, false, 0.0, 0.0, 0.0), &cfg, 4, true, 16.67, |_| false),
-            CastAction::None
-        );
+        assert_eq!(rig.frame(lifted()), CastAction::None);
     }
 
     // Bugs caught: 0, False positives: 0
     #[test]
     fn stage2_re_squeeze_during_click_lock_does_not_restart_and_deadzone_slide_fallback_starts_cast() {
-        let mut sm = CastStateMachine::new();
-        let cfg = StateConfig {
-            trigger_mode: TriggerMode::Click,
-            hard_press_charge_enabled: true,
-            pressure_click_threshold: 0.45,
-            charge_pressure_threshold: 0.85,
-            full_charge_hold_ms: 1000,
-            min_cast_pulse_frames: 2,
-            ..test_base_cfg()
-        };
+        let cfg = StateConfig { pressure_click_threshold: 0.45, ..charge_cfg(0.85, 1000) };
+        let mut rig = Rig::new(cfg, 4);
 
         // Click in the center deadzone (no spell), slide out to East (spell 1) while still clicked,
         // then squeeze past Stage 2 -> fallback path starts a latched full-charge cast cleanly.
+        assert_eq!(rig.frame(right(click(CENTER).p(0.60))), CastAction::None);
+        assert_eq!(rig.frame(right(click(EAST).p(0.60))), CastAction::None);
         assert_eq!(
-            sm.step_with_timing(&state_right_p(true, true, 0.0, 0.0, 0.60), &cfg, 4, true, 20.0, |_| true),
-            CastAction::None
-        );
-        assert_eq!(
-            sm.step_with_timing(&state_right_p(true, true, 0.8, 0.0, 0.60), &cfg, 4, true, 20.0, |_| true),
-            CastAction::None
-        );
-        assert_eq!(
-            sm.step_with_timing(&state_right_p(true, true, 0.8, 0.0, 0.95), &cfg, 4, true, 20.0, |_| true),
-            CastAction::Inject(CastIntent {
-                source_pad: PadSide::Right,
-                target: PadActionTarget::Spell(1),
-                is_new_press: true,
-                is_charge_locked: true,
-                charge_lock_engaged: true,
-            })
+            rig.frame(right(click(EAST).p(0.95))),
+            Inject(press(Right, Spell(1)).lock_engaged())
         );
 
-        // Pressure dips below Stage 2 exit (0.82) while still clicked, then squeezes past Stage 2 again:
-        // must keep holding smoothly without interrupting or re-emitting charge_lock_engaged.
-        assert!(matches!(
-            sm.step_with_timing(&state_right_p(true, true, 0.8, 0.0, 0.60), &cfg, 4, true, 20.0, |_| true),
-            CastAction::Inject(i) if i.target == PadActionTarget::Spell(1) && !i.is_new_press && i.is_charge_locked && !i.charge_lock_engaged
-        ));
-        assert!(matches!(
-            sm.step_with_timing(&state_right_p(true, true, 0.8, 0.0, 0.98), &cfg, 4, true, 20.0, |_| true),
-            CastAction::Inject(i) if i.target == PadActionTarget::Spell(1) && !i.is_new_press && i.is_charge_locked && !i.charge_lock_engaged
-        ));
+        // Pressure dips below Stage 2 exit (0.82) while still clicked, then squeezes past Stage 2
+        // again: must keep holding smoothly without interrupting or re-emitting
+        // charge_lock_engaged.
+        assert_eq!(rig.frame(right(click(EAST).p(0.60))), Inject(hold(Right, Spell(1)).locked()));
+        assert_eq!(rig.frame(right(click(EAST).p(0.98))), Inject(hold(Right, Spell(1)).locked()));
     }
 
     // Bugs caught: 0, False positives: 0
     #[test]
-    fn zone_crossed_and_frame_haptic_selection_follow_event_edges_without_overlap() {
-        let mut sm = CastStateMachine::new();
-        let cfg = test_base_cfg();
+    fn zone_crossed_follows_zone_and_deadzone_edges_while_touching() {
+        let mut rig = Rig::new(test_base_cfg(), 4);
 
         // Resting in deadzone does not cross a zone.
-        let _ = sm.step(&state_right(true, false, 0.0, 0.0), &cfg, 4, true);
-        assert!(!sm.right.zone_crossed);
+        let _ = rig.frame(right(touch(CENTER)));
+        assert!(!rig.sm.right.zone_crossed);
 
         // Moving into North crosses a zone once; staying stationary does not re-emit.
-        let _ = sm.step(&state_right(true, false, 0.0, -0.8), &cfg, 4, true);
-        assert!(sm.right.zone_crossed);
-        let _ = sm.step(&state_right(true, false, 0.0, -0.8), &cfg, 4, true);
-        assert!(!sm.right.zone_crossed);
+        let _ = rig.frame(right(touch(NORTH)));
+        assert!(rig.sm.right.zone_crossed);
+        let _ = rig.frame(right(touch(NORTH)));
+        assert!(!rig.sm.right.zone_crossed);
 
         // Moving into center deadzone while still touching crosses; lifting off does not.
-        let _ = sm.step(&state_right(true, false, 0.0, 0.0), &cfg, 4, true);
-        assert!(sm.right.zone_crossed);
-        let _ = sm.step(&state_right(true, false, 0.8, 0.0), &cfg, 4, true);
-        assert!(sm.right.zone_crossed);
-        let _ = sm.step(&state_right(false, false, 0.0, 0.0), &cfg, 4, true);
-        assert!(!sm.right.zone_crossed);
+        let _ = rig.frame(right(touch(CENTER)));
+        assert!(rig.sm.right.zone_crossed);
+        let _ = rig.frame(right(touch(EAST)));
+        assert!(rig.sm.right.zone_crossed);
+        let _ = rig.frame(lifted());
+        assert!(!rig.sm.right.zone_crossed);
+    }
 
-        // While menus / settings are open (`casting_enabled = false`), zone_crossed stays suppressed.
-        let _ = sm.step(&state_right(true, false, 0.0, -0.8), &cfg, 4, false);
-        assert!(!sm.right.zone_crossed);
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn zone_crossed_stays_suppressed_while_actions_are_disabled() {
+        let mut rig = Rig::new(test_base_cfg(), 4);
 
+        let _ = rig.frame_disabled(right(touch(NORTH)));
+        assert!(!rig.sm.right.zone_crossed);
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn frame_haptic_successful_cast_cues_outrank_hover_ticks() {
         // select_frame_haptic precedence: ChargeLock > CastClick > BlockedSoft > HoverTick.
-        let stage1 = plain_intent(PadSide::Right, 0, true);
-        let stage2_immediate = CastIntent {
-            source_pad: PadSide::Right,
-            target: PadActionTarget::Spell(0),
-            is_new_press: true,
-            is_charge_locked: true,
-            charge_lock_engaged: true,
+        let both_crossed = FrameHapticInput {
+            left_zone_crossed: true,
+            right_zone_crossed: true,
+            ..haptics_on()
         };
-        let stage2_escalate = CastIntent {
-            source_pad: PadSide::Right,
-            target: PadActionTarget::Spell(0),
-            is_new_press: false,
-            is_charge_locked: true,
-            charge_lock_engaged: true,
+        let succeeded = |intent, base| {
+            select_frame_haptic(FrameHapticInput {
+                intent: Some(intent),
+                cast_succeeded: true,
+                ..base
+            })
         };
-        let hold_frame = plain_intent(PadSide::Right, 0, false);
 
         assert_eq!(
-            select_frame_haptic(FrameHapticInput {
-                intent: Some(stage1),
-                cast_succeeded: true,
-                primary_pad: Some(PadSide::Right),
-                left_zone_crossed: true,
-                right_zone_crossed: true,
-                haptics_enabled: true,
-                hover_ticks_enabled: true,
-                ..Default::default()
-            }),
-            Some((PadSide::Right, HapticEvent::CastClick))
+            succeeded(press(Right, Spell(0)), both_crossed),
+            Some((Right, HapticEvent::CastClick))
         );
+        // Stage 2 engaging on the first frame, with the pad's own zone crossing.
         assert_eq!(
-            select_frame_haptic(FrameHapticInput {
-                intent: Some(stage2_immediate),
-                cast_succeeded: true,
-                primary_pad: Some(PadSide::Right),
-                right_zone_crossed: true,
-                haptics_enabled: true,
-                hover_ticks_enabled: true,
-                ..Default::default()
-            }),
-            Some((PadSide::Right, HapticEvent::ChargeLock))
+            succeeded(
+                press(Right, Spell(0)).lock_engaged(),
+                FrameHapticInput { right_zone_crossed: true, ..haptics_on() }
+            ),
+            Some((Right, HapticEvent::ChargeLock))
         );
+        // Stage 2 engaging mid-cast.
         assert_eq!(
-            select_frame_haptic(FrameHapticInput {
-                intent: Some(stage2_escalate),
-                cast_succeeded: true,
-                primary_pad: Some(PadSide::Right),
-                haptics_enabled: true,
-                hover_ticks_enabled: true,
-                ..Default::default()
-            }),
-            Some((PadSide::Right, HapticEvent::ChargeLock))
+            succeeded(hold(Right, Spell(0)).lock_engaged(), haptics_on()),
+            Some((Right, HapticEvent::ChargeLock))
         );
         // Active hold suppresses hover ticks so sliding mid-charge stays clean.
-        assert_eq!(
-            select_frame_haptic(FrameHapticInput {
-                intent: Some(hold_frame),
-                cast_succeeded: true,
-                primary_pad: Some(PadSide::Right),
-                left_zone_crossed: true,
-                right_zone_crossed: true,
-                haptics_enabled: true,
-                hover_ticks_enabled: true,
-                ..Default::default()
-            }),
-            None
-        );
-        // Missing catalyst or insufficient FP emits BlockedSoft on new press only.
-        assert_eq!(
-            select_frame_haptic(FrameHapticInput {
-                intent: Some(stage1),
-                cast_blocked: true,
-                primary_pad: Some(PadSide::Right),
-                haptics_enabled: true,
-                hover_ticks_enabled: true,
-                ..Default::default()
-            }),
-            Some((PadSide::Right, HapticEvent::BlockedSoft))
-        );
-        assert_eq!(
-            select_frame_haptic(FrameHapticInput {
-                intent: Some(hold_frame),
-                cast_blocked: true,
-                primary_pad: Some(PadSide::Right),
-                haptics_enabled: true,
-                hover_ticks_enabled: true,
-                ..Default::default()
-            }),
-            None
-        );
-        // Hover ticks follow primary-pad precedence and honor toggles.
-        assert_eq!(
-            select_frame_haptic(FrameHapticInput {
-                primary_pad: Some(PadSide::Right),
-                left_zone_crossed: true,
-                right_zone_crossed: true,
-                haptics_enabled: true,
-                hover_ticks_enabled: true,
-                ..Default::default()
-            }),
-            Some((PadSide::Right, HapticEvent::HoverTick))
-        );
-        assert_eq!(
-            select_frame_haptic(FrameHapticInput {
-                primary_pad: Some(PadSide::Left),
-                left_zone_crossed: true,
-                right_zone_crossed: true,
-                haptics_enabled: true,
-                hover_ticks_enabled: true,
-                ..Default::default()
-            }),
-            Some((PadSide::Left, HapticEvent::HoverTick))
-        );
-        assert_eq!(
-            select_frame_haptic(FrameHapticInput {
-                primary_pad: Some(PadSide::Right),
-                left_zone_crossed: true,
-                haptics_enabled: true,
-                hover_ticks_enabled: true,
-                ..Default::default()
-            }),
-            Some((PadSide::Left, HapticEvent::HoverTick))
-        );
-        assert_eq!(
-            select_frame_haptic(FrameHapticInput {
-                primary_pad: Some(PadSide::Right),
-                left_zone_crossed: true,
-                right_zone_crossed: true,
-                haptics_enabled: true,
-                hover_ticks_enabled: false,
-                ..Default::default()
-            }),
-            None
-        );
-        assert_eq!(
-            select_frame_haptic(FrameHapticInput {
-                intent: Some(stage1),
-                cast_succeeded: true,
-                primary_pad: Some(PadSide::Right),
-                left_zone_crossed: true,
-                right_zone_crossed: true,
-                haptics_enabled: false,
-                hover_ticks_enabled: true,
-                ..Default::default()
-            }),
-            None
-        );
+        assert_eq!(succeeded(hold(Right, Spell(0)), both_crossed), None);
+    }
 
-        // TouchImmediate rapid slide during active pulse must stay silent on the 1-frame release
-        // gap and emit only CastClick on the next frame (never HoverTick followed by CastClick).
-        let mut imm_sm = CastStateMachine::new();
-        let imm_cfg = StateConfig {
-            trigger_mode: TriggerMode::TouchImmediate,
-            min_cast_pulse_frames: 4,
-            ..test_base_cfg()
-        };
-        let first = imm_sm.step(&state_right(true, false, 0.0, -0.8), &imm_cfg, 4, true);
-        let first_intent = match first {
-            CastAction::Inject(i) => Some(i),
-            CastAction::None => None,
-        };
-        assert_eq!(
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn frame_haptic_blocked_cast_cues_only_on_new_press() {
+        // Missing catalyst or insufficient FP emits BlockedSoft on new press only.
+        let blocked = |intent| {
             select_frame_haptic(FrameHapticInput {
-                intent: first_intent,
-                cast_succeeded: true,
-                primary_pad: Some(PadSide::Right),
-                left_zone_crossed: imm_sm.left.zone_crossed,
-                right_zone_crossed: imm_sm.right.zone_crossed,
-                haptics_enabled: true,
-                hover_ticks_enabled: true,
-                ..Default::default()
-            }),
-            Some((PadSide::Right, HapticEvent::CastClick))
-        );
-        // Slide immediately into East during active pulse -> 1-frame release gap, zero haptic.
+                intent: Some(intent),
+                cast_blocked: true,
+                ..haptics_on()
+            })
+        };
+
+        assert_eq!(blocked(press(Right, Spell(0))), Some((Right, HapticEvent::BlockedSoft)));
+        assert_eq!(blocked(hold(Right, Spell(0))), None);
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn frame_haptic_hover_ticks_follow_primary_pad_and_honor_toggles() {
+        let both_crossed = FrameHapticInput {
+            left_zone_crossed: true,
+            right_zone_crossed: true,
+            ..haptics_on()
+        };
+
+        assert_eq!(select_frame_haptic(both_crossed), Some((Right, HapticEvent::HoverTick)));
         assert_eq!(
-            imm_sm.step(&state_right(true, false, 0.8, 0.0), &imm_cfg, 4, true),
-            CastAction::None
+            select_frame_haptic(FrameHapticInput { primary_pad: Some(Left), ..both_crossed }),
+            Some((Left, HapticEvent::HoverTick))
         );
-        assert!(!imm_sm.right.zone_crossed);
         assert_eq!(
-            select_frame_haptic(FrameHapticInput {
-                primary_pad: Some(PadSide::Right),
-                left_zone_crossed: imm_sm.left.zone_crossed,
-                right_zone_crossed: imm_sm.right.zone_crossed,
-                haptics_enabled: true,
-                hover_ticks_enabled: true,
-                ..Default::default()
-            }),
+            select_frame_haptic(FrameHapticInput { left_zone_crossed: true, ..haptics_on() }),
+            Some((Left, HapticEvent::HoverTick))
+        );
+        assert_eq!(
+            select_frame_haptic(FrameHapticInput { hover_ticks_enabled: false, ..both_crossed }),
             None
         );
-        // Next frame fires the requeued spell with a single CastClick.
-        let second = imm_sm.step(&state_right(true, false, 0.8, 0.0), &imm_cfg, 4, true);
-        let second_intent = match second {
-            CastAction::Inject(i) => Some(i),
-            CastAction::None => None,
-        };
         assert_eq!(
             select_frame_haptic(FrameHapticInput {
-                intent: second_intent,
+                intent: Some(press(Right, Spell(0))),
                 cast_succeeded: true,
-                primary_pad: Some(PadSide::Right),
-                left_zone_crossed: imm_sm.left.zone_crossed,
-                right_zone_crossed: imm_sm.right.zone_crossed,
-                haptics_enabled: true,
-                hover_ticks_enabled: true,
-                ..Default::default()
+                haptics_enabled: false,
+                ..both_crossed
             }),
-            Some((PadSide::Right, HapticEvent::CastClick))
+            None
         );
     }
 
     // Bugs caught: 0, False positives: 0
     #[test]
-    fn lock_slot1_excludes_slot1_from_wheel_and_locks_across_cast_and_hover_modes() {
+    fn lock_slot1_excludes_slot1_from_wheel() {
         // 5 attuned spells with lock_slot1_default_spell = true: wheel partitions slots 1..5
         // into 4 quadrants (N=1, E=2, S=3, W=4), skipping slot 0 completely.
-        let mut sm = CastStateMachine::new();
-        let click_cfg = StateConfig {
-            trigger_mode: TriggerMode::Click,
-            lock_slot1_default_spell: true,
-            min_cast_pulse_frames: 2,
-            ..test_base_cfg()
-        };
-        assert_eq!(
-            sm.step(&state_right(true, true, 0.0, -0.8), &click_cfg, 5, true),
-            CastAction::Inject(plain_intent(PadSide::Right, 1, true))
-        );
-        assert_eq!(sm.active_hover_spell(), Some(1));
-        assert_eq!(
-            sm.step(&state_right(false, false, 0.0, 0.0), &click_cfg, 5, true),
-            CastAction::Inject(plain_intent(PadSide::Right, 1, false))
-        );
-        assert_eq!(
-            sm.step(&state_right(false, false, 0.0, 0.0), &click_cfg, 5, true),
-            CastAction::None
-        );
+        let cfg = StateConfig { lock_slot1_default_spell: true, ..mode_cfg(TriggerMode::Click, 2) };
+        let mut rig = Rig::new(cfg, 5);
+
+        assert_eq!(rig.frame(right(click(NORTH))), Inject(press(Right, Spell(1))));
+        assert_eq!(rig.sm.active_hover_spell(), Some(1));
+        assert_eq!(rig.frame(lifted()), Inject(hold(Right, Spell(1))));
+        assert_eq!(rig.frame(lifted()), CastAction::None);
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn lock_slot1_with_a_single_spell_leaves_the_wheel_empty() {
+        let cfg = StateConfig { lock_slot1_default_spell: true, ..mode_cfg(TriggerMode::Click, 2) };
+        let mut rig = Rig::new(cfg, 5);
+        // The thumb hovers a live 5-spell wheel first, so the count drops under a pad in use.
+        assert_eq!(rig.frame(right(touch(NORTH))), CastAction::None);
+        assert_eq!(rig.sm.active_hover_spell(), Some(1));
 
         // With only 1 attuned spell and Slot 1 locked, the wheel stays cleanly empty/inert.
-        assert_eq!(
-            sm.step(&state_right(true, true, 0.0, -0.8), &click_cfg, 1, true),
-            CastAction::None
-        );
-        assert_eq!(sm.right.hovered_spell_index(), None);
-        assert_eq!(sm.active_hover_spell(), None);
+        rig.spells = 1;
+        assert_eq!(rig.frame(right(click(NORTH))), CastAction::None);
+        assert_eq!(rig.sm.right.hovered_spell_index(), None);
+        assert_eq!(rig.sm.active_hover_spell(), None);
+    }
 
-        // Slot1LockController in Click mode: pins Slot 1 while idle, yields during a touchpad cast,
-        // holds for the post-cast buffer grace window, then snaps back to Slot 1.
-        let mut lock = Slot1LockController::new();
-        let base_click = Slot1LockInput {
+    /// Idle `Slot1LockInput` with the lock on and 5 attuned spells, at 100 ms per frame so the
+    /// 500 ms restore grace runs out on the fifth idle frame.
+    fn lock_input(trigger_mode: TriggerMode) -> Slot1LockInput {
+        Slot1LockInput {
             lock_enabled: true,
-            trigger_mode: TriggerMode::Click,
+            trigger_mode,
             attuned_spell_count: 5,
             allow_update: true,
             dt_ms: 100.0,
             ..Default::default()
-        };
-        assert_eq!(lock.step(base_click), Some(0));
-        assert_eq!(
-            lock.step(Slot1LockInput {
-                cast_active: true,
-                ..base_click
-            }),
-            None
-        );
-        // 400ms elapsed (< 500ms grace): still yields so buffered casts finish on the touchpad spell.
+        }
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn slot1_lock_click_mode_yields_to_touchpad_cast_and_restores_slot1_after_grace() {
+        // Pins Slot 1 while idle, yields during a touchpad cast, holds for the post-cast buffer
+        // grace window, then snaps back to Slot 1.
+        let mut lock = Slot1LockController::new();
+        let idle = lock_input(TriggerMode::Click);
+
+        assert_eq!(lock.step(idle), Some(0));
+        assert_eq!(lock.step(Slot1LockInput { cast_active: true, ..idle }), None);
+        // 400ms elapsed (< 500ms grace): still yields so buffered casts finish on the touchpad
+        // spell.
         for _ in 0..4 {
-            assert_eq!(lock.step(base_click), None);
+            assert_eq!(lock.step(idle), None);
         }
         // 500ms elapsed (>= 500ms grace): restores Slot 1.
-        assert_eq!(lock.step(base_click), Some(0));
+        assert_eq!(lock.step(idle), Some(0));
+    }
 
-        // Pressing a physical cast button during post-cast grace in Click mode immediately restores Slot 1.
-        assert_eq!(
-            lock.step(Slot1LockInput {
-                cast_active: true,
-                ..base_click
-            }),
-            None
-        );
-        assert_eq!(
-            lock.step(Slot1LockInput {
-                physical_cast_held: true,
-                ..base_click
-            }),
-            Some(0)
-        );
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn slot1_lock_click_mode_physical_cast_during_grace_restores_slot1_at_once() {
+        let mut lock = Slot1LockController::new();
+        let idle = lock_input(TriggerMode::Click);
 
-        // Slot1LockController in HoverOnly mode:
-        // 1) Idle pins Slot 1; hovering Slot 3 selects Slot 3; lifting without casting reverts immediately.
-        let mut hover_lock = Slot1LockController::new();
-        let base_hover = Slot1LockInput {
-            lock_enabled: true,
-            trigger_mode: TriggerMode::HoverOnly,
-            attuned_spell_count: 5,
-            allow_update: true,
-            dt_ms: 100.0,
-            ..Default::default()
-        };
-        assert_eq!(hover_lock.step(base_hover), Some(0));
-        assert_eq!(
-            hover_lock.step(Slot1LockInput {
-                hovered_spell: Some(2),
-                ..base_hover
-            }),
-            Some(2)
-        );
-        assert_eq!(hover_lock.step(base_hover), Some(0));
+        assert_eq!(lock.step(Slot1LockInput { cast_active: true, ..idle }), None);
+        assert_eq!(lock.step(Slot1LockInput { physical_cast_held: true, ..idle }), Some(0));
+    }
 
-        // 2) Hovering Slot 3, holding R1 to charge, and lifting off the trackpad mid-charge keeps
-        //    Slot 3 selected until R1 releases + buffer grace expires, then reverts to Slot 1.
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn slot1_lock_hover_only_selects_hovered_spell_and_reverts_on_lift() {
+        // Idle pins Slot 1; hovering Slot 3 selects Slot 3; lifting without casting reverts
+        // immediately.
+        let mut lock = Slot1LockController::new();
+        let idle = lock_input(TriggerMode::HoverOnly);
+
+        assert_eq!(lock.step(idle), Some(0));
+        assert_eq!(lock.step(Slot1LockInput { hovered_spell: Some(2), ..idle }), Some(2));
+        assert_eq!(lock.step(idle), Some(0));
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn slot1_lock_hover_only_keeps_hovered_spell_through_lift_while_r1_is_held() {
+        // Hovering Slot 3, holding R1 to charge, and lifting off the trackpad mid-charge keeps
+        // Slot 3 selected until R1 releases + buffer grace expires, then reverts to Slot 1.
+        let mut lock = Slot1LockController::new();
+        let idle = lock_input(TriggerMode::HoverOnly);
+
         assert_eq!(
-            hover_lock.step(Slot1LockInput {
-                hovered_spell: Some(2),
-                physical_cast_held: true,
-                ..base_hover
-            }),
+            lock.step(Slot1LockInput { hovered_spell: Some(2), physical_cast_held: true, ..idle }),
             Some(2)
         );
         // Lifted off pad while still holding R1 -> keeps Slot 3 (returns None).
-        assert_eq!(
-            hover_lock.step(Slot1LockInput {
-                hovered_spell: None,
-                physical_cast_held: true,
-                ..base_hover
-            }),
-            None
-        );
+        assert_eq!(lock.step(Slot1LockInput { physical_cast_held: true, ..idle }), None);
         // R1 released: 400ms elapsed -> still in 500ms buffer grace.
         for _ in 0..4 {
-            assert_eq!(hover_lock.step(base_hover), None);
+            assert_eq!(lock.step(idle), None);
         }
         // 500ms elapsed -> reverts cleanly to Slot 1.
-        assert_eq!(hover_lock.step(base_hover), Some(0));
-
-        // 3) Releasing R1 after lifting, then pressing a FRESH R1 during the 500ms grace window
-        //    with no thumb on the pad immediately restores Slot 1 instead of recasting Slot 3.
-        assert_eq!(
-            hover_lock.step(Slot1LockInput {
-                hovered_spell: Some(2),
-                physical_cast_held: true,
-                ..base_hover
-            }),
-            Some(2)
-        );
-        // Lift thumb and release R1 -> inside 500ms grace (keeps Slot 3 for roll-buffered tap).
-        assert_eq!(hover_lock.step(base_hover), None);
-        // Fresh R1 press off-pad before grace expires -> immediately restores Slot 1.
-        assert_eq!(
-            hover_lock.step(Slot1LockInput {
-                physical_cast_held: true,
-                ..base_hover
-            }),
-            Some(0)
-        );
-
-        // 4) Idle (no hover, grace expired) + pressing physical R1 stays locked on Slot 1.
-        assert_eq!(
-            hover_lock.step(Slot1LockInput {
-                physical_cast_held: true,
-                ..base_hover
-            }),
-            Some(0)
-        );
-
-        // 5) Switching to a fresh hovered spell during grace clears the old grace so peeking +
-        //    lifting on the new spell reverts immediately.
-        assert_eq!(
-            hover_lock.step(Slot1LockInput {
-                hovered_spell: Some(2),
-                physical_cast_held: true,
-                ..base_hover
-            }),
-            Some(2)
-        );
-        assert_eq!(
-            hover_lock.step(Slot1LockInput {
-                hovered_spell: Some(3),
-                physical_cast_held: false,
-                ..base_hover
-            }),
-            Some(3)
-        );
-        assert_eq!(hover_lock.step(base_hover), Some(0));
-
-        // 6) Toggling lock off mid-grace clears stale grace and passes HoverOnly edge transitions
-        //    through; toggling lock back on immediately pins Slot 1 when idle.
-        assert_eq!(
-            hover_lock.step(Slot1LockInput {
-                hovered_spell: Some(2),
-                physical_cast_held: true,
-                ..base_hover
-            }),
-            Some(2)
-        );
-        assert_eq!(
-            hover_lock.step(Slot1LockInput {
-                lock_enabled: false,
-                hover_edge_spell: Some(4),
-                ..base_hover
-            }),
-            Some(4)
-        );
-        assert_eq!(
-            hover_lock.step(Slot1LockInput {
-                lock_enabled: false,
-                hover_edge_spell: None,
-                ..base_hover
-            }),
-            None
-        );
-        assert_eq!(hover_lock.step(base_hover), Some(0));
+        assert_eq!(lock.step(idle), Some(0));
     }
 
     // Bugs caught: 0, False positives: 0
     #[test]
-    fn heavy_slot2_excludes_slot2_from_wheel_casts_and_restores_previous_slot() {
-        // 1) CastStateMachine excludes Slot 2 (index 1) from trackpad wheel when enabled.
-        let mut sm = CastStateMachine::new();
-        let cfg = StateConfig {
+    fn slot1_lock_hover_only_fresh_r1_off_pad_during_grace_restores_slot1() {
+        // Releasing R1 after lifting, then pressing a FRESH R1 during the 500ms grace window
+        // with no thumb on the pad immediately restores Slot 1 instead of recasting Slot 3.
+        let mut lock = Slot1LockController::new();
+        let idle = lock_input(TriggerMode::HoverOnly);
+        let r1_off_pad = Slot1LockInput { physical_cast_held: true, ..idle };
+
+        assert_eq!(
+            lock.step(Slot1LockInput { hovered_spell: Some(2), physical_cast_held: true, ..idle }),
+            Some(2)
+        );
+        // Lift thumb and release R1 -> inside 500ms grace (keeps Slot 3 for roll-buffered tap).
+        assert_eq!(lock.step(idle), None);
+        // Fresh R1 press off-pad before grace expires -> immediately restores Slot 1.
+        assert_eq!(lock.step(r1_off_pad), Some(0));
+        // Kept in this test because it continues the same press: R1 still held off-pad on the
+        // next frame, with no hover and the grace cleared, stays locked on Slot 1.
+        assert_eq!(lock.step(r1_off_pad), Some(0));
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn slot1_lock_hover_only_fresh_hover_during_grace_clears_the_old_grace() {
+        // Switching to a fresh hovered spell during grace clears the old grace so peeking +
+        // lifting on the new spell reverts immediately.
+        let mut lock = Slot1LockController::new();
+        let idle = lock_input(TriggerMode::HoverOnly);
+
+        assert_eq!(
+            lock.step(Slot1LockInput { hovered_spell: Some(2), physical_cast_held: true, ..idle }),
+            Some(2)
+        );
+        assert_eq!(lock.step(Slot1LockInput { hovered_spell: Some(3), ..idle }), Some(3));
+        assert_eq!(lock.step(idle), Some(0));
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn slot1_lock_toggled_off_mid_grace_passes_hover_edges_and_pins_again_when_re_enabled() {
+        // Toggling lock off mid-grace clears stale grace and passes HoverOnly edge transitions
+        // through; toggling lock back on immediately pins Slot 1 when idle.
+        let mut lock = Slot1LockController::new();
+        let idle = lock_input(TriggerMode::HoverOnly);
+        let unlocked = Slot1LockInput { lock_enabled: false, ..idle };
+
+        assert_eq!(
+            lock.step(Slot1LockInput { hovered_spell: Some(2), physical_cast_held: true, ..idle }),
+            Some(2)
+        );
+        assert_eq!(lock.step(Slot1LockInput { hover_edge_spell: Some(4), ..unlocked }), Some(4));
+        assert_eq!(lock.step(unlocked), None);
+        assert_eq!(lock.step(idle), Some(0));
+    }
+
+    /// HoverOnly with Slot 2 reserved for the catalyst Heavy Attack and a primary cap of 4.
+    fn heavy_slot2_wheel_cfg() -> StateConfig {
+        StateConfig {
             trigger_mode: TriggerMode::HoverOnly,
             primary_pad_max_spells: 4,
             lock_slot1_default_spell: false,
             catalyst_heavy_casts_slot2: true,
             ..test_base_cfg()
-        };
-        // 5 spells with Slot 2 excluded -> Right pad has 4 zones [0, 2, 3, 4] (N, E, S, W).
-        let north = state_right(true, false, 0.0, -0.8);
-        let _ = sm.step(&north, &cfg, 5, true);
-        assert_eq!(sm.right.hovered_spell_index(), Some(0));
-
-        let east = state_right(true, false, 0.8, 0.0);
-        let _ = sm.step(&east, &cfg, 5, true);
-        assert_eq!(sm.right.hovered_spell_index(), Some(2));
-
-        // With BOTH Slot 1 and Slot 2 excluded, 6 spells -> Right pad has [2, 3, 4, 5].
-        let cfg_both = StateConfig {
-            lock_slot1_default_spell: true,
-            ..cfg
-        };
-        let _ = sm.step(&north, &cfg_both, 6, true);
-        assert_eq!(sm.right.hovered_spell_index(), Some(2));
-        let _ = sm.step(&east, &cfg_both, 6, true);
-        assert_eq!(sm.right.hovered_spell_index(), Some(3));
-
-        // 2) HeavySlot2Controller quick tap emits min_pulse_frames and restores prior slot after grace.
-        let mut ctrl = HeavySlot2Controller::new();
-        let base = HeavySlot2Input {
-            enabled: true,
-            allow_update: true,
-            attuned_spell_count: 5,
-            eligible: true,
-            current_raw_slot: 3, // Slot 4 selected before R2
-            slot2_raw_slot: 1,
-            min_pulse_frames: 2,
-            dt_ms: 100.0,
-            ..Default::default()
-        };
-        let a1 = ctrl.step(HeavySlot2Input {
-            physical_strong_attack: true,
-            ..base
-        });
-        assert_eq!(
-            a1,
-            HeavySlot2Action {
-                suppress_strong_attack: true,
-                cast_slot2: true,
-                cast_started: true,
-                restore_raw_slot: None,
-            }
-        );
-        // Released on frame 2: finishes remaining 1 min_pulse frame with selected_slot now on Slot 2.
-        let a2 = ctrl.step(HeavySlot2Input {
-            physical_strong_attack: false,
-            current_raw_slot: 1,
-            ..base
-        });
-        assert_eq!(
-            a2,
-            HeavySlot2Action {
-                suppress_strong_attack: false,
-                cast_slot2: true,
-                cast_started: false,
-                restore_raw_slot: None,
-            }
-        );
-        // 400ms elapsed (< 500ms grace): stays on Slot 2 for roll-buffered R2 cast.
-        let post_slot2 = HeavySlot2Input {
-            current_raw_slot: 1,
-            ..base
-        };
-        for _ in 0..4 {
-            assert_eq!(ctrl.step(post_slot2), HeavySlot2Action::default());
         }
-        // 500ms elapsed: restores original raw slot 3.
-        assert_eq!(
-            ctrl.step(post_slot2),
-            HeavySlot2Action {
-                restore_raw_slot: Some(3),
-                ..Default::default()
-            }
-        );
-
-        // 3) Back-to-back R2 tap during grace preserves the ORIGINAL prior slot (3), NOT Slot 2 (1),
-        //    and pressing physical R1 during grace restores prior slot immediately.
-        let _ = ctrl.step(HeavySlot2Input {
-            physical_strong_attack: true,
-            current_raw_slot: 3,
-            ..base
-        });
-        let _ = ctrl.step(post_slot2); // finish min pulse
-        let _ = ctrl.step(post_slot2); // 100ms into grace (slot is still 1)
-        // Second R2 press while slot is still 1 -> must NOT clobber saved_raw_slot (3).
-        let b1 = ctrl.step(HeavySlot2Input {
-            physical_strong_attack: true,
-            current_raw_slot: 1,
-            ..base
-        });
-        assert!(b1.cast_slot2 && b1.cast_started && b1.suppress_strong_attack);
-        // Hold R2 for charging -> keeps suppressing StrongAttack and injecting cast_slot2.
-        let b2 = ctrl.step(HeavySlot2Input {
-            physical_strong_attack: true,
-            current_raw_slot: 1,
-            ..base
-        });
-        assert!(b2.cast_slot2 && !b2.cast_started && b2.suppress_strong_attack);
-        // Release R2 -> exits active on next idle frame, then physical R1 immediately restores slot 3.
-        let b3 = ctrl.step(HeavySlot2Input {
-            physical_cast_held: true,
-            current_raw_slot: 1,
-            ..base
-        });
-        assert_eq!(b3.restore_raw_slot, Some(3));
-
-        // 4) Manual slot switch (D-pad Up or HoverOnly override) during grace cancels prior-slot restore.
-        let _ = ctrl.step(HeavySlot2Input {
-            physical_strong_attack: true,
-            current_raw_slot: 3,
-            ..base
-        });
-        let _ = ctrl.step(post_slot2); // finish min pulse
-        assert_eq!(
-            ctrl.step(HeavySlot2Input {
-                external_slot_override: true,
-                current_raw_slot: 1,
-                ..base
-            }),
-            HeavySlot2Action::default()
-        );
-        for _ in 0..6 {
-            assert_eq!(ctrl.step(post_slot2), HeavySlot2Action::default());
-        }
-
-        // 5) Touchpad cast interrupting an active R2 hold keeps StrongAttack suppressed until R2 releases.
-        let _ = ctrl.step(HeavySlot2Input {
-            physical_strong_attack: true,
-            current_raw_slot: 3,
-            ..base
-        });
-        let interrupted = ctrl.step(HeavySlot2Input {
-            physical_strong_attack: true,
-            touchpad_cast_active: true,
-            current_raw_slot: 1,
-            ..base
-        });
-        assert_eq!(
-            interrupted,
-            HeavySlot2Action {
-                suppress_strong_attack: true,
-                cast_slot2: false,
-                cast_started: false,
-                restore_raw_slot: None,
-            }
-        );
-        // Even after touchpad cast ends, holding the same R2 stays suppressed and does not restart/bonk.
-        let still_held = ctrl.step(HeavySlot2Input {
-            physical_strong_attack: true,
-            touchpad_cast_active: false,
-            current_raw_slot: 4,
-            ..base
-        });
-        assert_eq!(
-            still_held,
-            HeavySlot2Action {
-                suppress_strong_attack: true,
-                cast_slot2: false,
-                cast_started: false,
-                restore_raw_slot: None,
-            }
-        );
-        // Releasing R2 clears suppression.
-        assert_eq!(ctrl.step(base), HeavySlot2Action::default());
-
-        // 6) With lock_slot1_enabled = true, HeavySlot2Controller defers restoration to Slot1LockController.
-        let locked_base = HeavySlot2Input {
-            lock_slot1_enabled: true,
-            ..base
-        };
-        let _ = ctrl.step(HeavySlot2Input {
-            physical_strong_attack: true,
-            ..locked_base
-        });
-        let _ = ctrl.step(HeavySlot2Input {
-            current_raw_slot: 1,
-            ..locked_base
-        });
-        for _ in 0..6 {
-            assert_eq!(
-                ctrl.step(HeavySlot2Input {
-                    current_raw_slot: 1,
-                    ..locked_base
-                }),
-                HeavySlot2Action::default()
-            );
-        }
-
-        // 7) Ineligible weapon (melee sword / weapon catalyst) passes R2 through untouched.
-        assert_eq!(
-            ctrl.step(HeavySlot2Input {
-                eligible: false,
-                physical_strong_attack: true,
-                ..base
-            }),
-            HeavySlot2Action::default()
-        );
     }
 
     // Bugs caught: 0, False positives: 0
     #[test]
-    fn heavy_slot2_hover_only_and_touchpad_edge_interactions() {
-        let base_heavy = HeavySlot2Input {
+    fn heavy_slot2_excludes_slot2_from_wheel() {
+        // 5 spells with Slot 2 excluded -> Right pad has 4 zones [0, 2, 3, 4] (N, E, S, W).
+        let mut rig = Rig::new(heavy_slot2_wheel_cfg(), 5);
+
+        let _ = rig.frame(right(touch(NORTH)));
+        assert_eq!(rig.sm.right.hovered_spell_index(), Some(0));
+        let _ = rig.frame(right(touch(EAST)));
+        assert_eq!(rig.sm.right.hovered_spell_index(), Some(2));
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn heavy_slot2_and_slot1_lock_together_exclude_both_slots_from_wheel() {
+        let mut rig = Rig::new(heavy_slot2_wheel_cfg(), 6);
+        // Only Slot 2 is excluded at first, so the Slot 1 lock turns on under a pad in use.
+        let _ = rig.frame(right(touch(NORTH)));
+        assert_eq!(rig.sm.right.hovered_spell_index(), Some(0));
+
+        // With BOTH Slot 1 and Slot 2 excluded, 6 spells -> Right pad has [2, 3, 4, 5].
+        rig.cfg.lock_slot1_default_spell = true;
+        let _ = rig.frame(right(touch(NORTH)));
+        assert_eq!(rig.sm.right.hovered_spell_index(), Some(2));
+        let _ = rig.frame(right(touch(EAST)));
+        assert_eq!(rig.sm.right.hovered_spell_index(), Some(3));
+    }
+
+    /// Idle `HeavySlot2Input` for an eligible catalyst with 5 attuned spells, Slot 2 at raw slot
+    /// 1 and `current_raw_slot` selected, at 100 ms per frame so the 500 ms restore grace runs
+    /// out on the fifth idle frame.
+    fn heavy_input(current_raw_slot: i32) -> HeavySlot2Input {
+        HeavySlot2Input {
             enabled: true,
             allow_update: true,
             attuned_spell_count: 5,
             eligible: true,
-            current_raw_slot: 2, // Spell A (compact 2)
+            current_raw_slot,
             slot2_raw_slot: 1,
             min_pulse_frames: 2,
             dt_ms: 100.0,
             ..Default::default()
-        };
+        }
+    }
 
-        // 1) HoverOnly + Lock Slot 1 OFF: sliding thumb from Spell A -> Spell B while holding R2
-        //    clears stale saved_raw_slot and replays the deferred hover switch to B on release.
+    /// `R2` swallowed with no Slot 2 cast: what a held `R2` yields while a touchpad cast has
+    /// priority, and afterwards until `R2` is released.
+    fn r2_suppressed() -> HeavySlot2Action {
+        HeavySlot2Action { suppress_strong_attack: true, ..Default::default() }
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn heavy_slot2_quick_tap_emits_min_pulse_and_restores_previous_slot_after_grace() {
+        let mut heavy = HeavySlot2Controller::new();
+        // Two taps on one controller, kept together because the second tap only saves and
+        // restores its own slot if the first one ended cleanly.
+        for previous_slot in [3, 4] {
+            let idle = heavy_input(previous_slot);
+            let on_slot2 = HeavySlot2Input { current_raw_slot: 1, ..idle };
+
+            assert_eq!(
+                heavy.step(HeavySlot2Input { physical_strong_attack: true, ..idle }),
+                HeavySlot2Action {
+                    suppress_strong_attack: true,
+                    cast_slot2: true,
+                    cast_started: true,
+                    restore_raw_slot: None,
+                }
+            );
+            // Released on frame 2: finishes remaining 1 min_pulse frame with selected_slot now on
+            // Slot 2.
+            assert_eq!(
+                heavy.step(on_slot2),
+                HeavySlot2Action { cast_slot2: true, ..Default::default() }
+            );
+            // 400ms elapsed (< 500ms grace): stays on Slot 2 for roll-buffered R2 cast.
+            for _ in 0..4 {
+                assert_eq!(heavy.step(on_slot2), HeavySlot2Action::default());
+            }
+            // 500ms elapsed: restores the slot selected before R2.
+            assert_eq!(
+                heavy.step(on_slot2),
+                HeavySlot2Action { restore_raw_slot: Some(previous_slot), ..Default::default() }
+            );
+        }
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn heavy_slot2_second_tap_during_grace_keeps_the_original_slot_and_r1_restores_it_at_once() {
+        // Back-to-back R2 tap during grace preserves the ORIGINAL prior slot (3), NOT Slot 2 (1),
+        // and pressing physical R1 during grace restores prior slot immediately.
+        let mut heavy = HeavySlot2Controller::new();
+        let idle = heavy_input(3);
+        let on_slot2 = HeavySlot2Input { current_raw_slot: 1, ..idle };
+        let r2_on_slot2 = HeavySlot2Input { physical_strong_attack: true, ..on_slot2 };
+
+        let _ = heavy.step(HeavySlot2Input { physical_strong_attack: true, ..idle });
+        let _ = heavy.step(on_slot2); // finish min pulse
+        let _ = heavy.step(on_slot2); // 100ms into grace (slot is still 1)
+        // Second R2 press while slot is still 1 -> must NOT clobber saved_raw_slot (3).
+        let b1 = heavy.step(r2_on_slot2);
+        assert!(b1.cast_slot2 && b1.cast_started && b1.suppress_strong_attack);
+        // Hold R2 for charging -> keeps suppressing StrongAttack and injecting cast_slot2.
+        let b2 = heavy.step(r2_on_slot2);
+        assert!(b2.cast_slot2 && !b2.cast_started && b2.suppress_strong_attack);
+        // Release R2 -> exits active on next idle frame, then physical R1 immediately restores
+        // slot 3.
+        let b3 = heavy.step(HeavySlot2Input { physical_cast_held: true, ..on_slot2 });
+        assert_eq!(b3.restore_raw_slot, Some(3));
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn heavy_slot2_manual_slot_switch_during_grace_cancels_the_restore() {
+        // Manual slot switch (D-pad Up or HoverOnly override) during grace cancels prior-slot
+        // restore.
+        let mut heavy = HeavySlot2Controller::new();
+        let idle = heavy_input(3);
+        let on_slot2 = HeavySlot2Input { current_raw_slot: 1, ..idle };
+
+        let _ = heavy.step(HeavySlot2Input { physical_strong_attack: true, ..idle });
+        let _ = heavy.step(on_slot2); // finish min pulse
+        assert_eq!(
+            heavy.step(HeavySlot2Input { external_slot_override: true, ..on_slot2 }),
+            HeavySlot2Action::default()
+        );
+        for _ in 0..6 {
+            assert_eq!(heavy.step(on_slot2), HeavySlot2Action::default());
+        }
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn heavy_slot2_touchpad_cast_interrupting_r2_hold_keeps_r2_suppressed_until_release() {
+        let mut heavy = HeavySlot2Controller::new();
+        let idle = heavy_input(3);
+        let r2 = HeavySlot2Input { physical_strong_attack: true, ..idle };
+
+        let _ = heavy.step(r2);
+        assert_eq!(
+            heavy.step(HeavySlot2Input { touchpad_cast_active: true, current_raw_slot: 1, ..r2 }),
+            r2_suppressed()
+        );
+        // Even after touchpad cast ends, holding the same R2 stays suppressed and does not
+        // restart/bonk.
+        assert_eq!(heavy.step(HeavySlot2Input { current_raw_slot: 4, ..r2 }), r2_suppressed());
+        // Releasing R2 clears suppression.
+        assert_eq!(heavy.step(idle), HeavySlot2Action::default());
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn heavy_slot2_defers_restoration_to_slot1_lock_when_it_is_enabled() {
+        // With lock_slot1_enabled = true, HeavySlot2Controller defers restoration to
+        // Slot1LockController.
+        let mut heavy = HeavySlot2Controller::new();
+        let locked = HeavySlot2Input { lock_slot1_enabled: true, ..heavy_input(3) };
+        let locked_on_slot2 = HeavySlot2Input { current_raw_slot: 1, ..locked };
+
+        let _ = heavy.step(HeavySlot2Input { physical_strong_attack: true, ..locked });
+        let _ = heavy.step(locked_on_slot2);
+        for _ in 0..6 {
+            assert_eq!(heavy.step(locked_on_slot2), HeavySlot2Action::default());
+        }
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn heavy_slot2_ineligible_weapon_passes_r2_through() {
+        // Ineligible weapon (melee sword / weapon catalyst) passes R2 through untouched.
+        let mut heavy = HeavySlot2Controller::new();
+        let ineligible_r2 =
+            HeavySlot2Input { eligible: false, physical_strong_attack: true, ..heavy_input(3) };
+
+        assert_eq!(heavy.step(ineligible_r2), HeavySlot2Action::default());
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn heavy_slot2_hover_switch_while_r2_held_replays_on_release_without_stale_restore() {
+        // HoverOnly + Lock Slot 1 OFF: sliding thumb from Spell A -> Spell B while holding R2
+        // clears stale saved_raw_slot and replays the deferred hover switch to B on release.
         let mut heavy = HeavySlot2Controller::new();
         let mut lock = Slot1LockController::new();
-        let base_lock = Slot1LockInput {
-            lock_enabled: false,
-            trigger_mode: TriggerMode::HoverOnly,
-            attuned_spell_count: 5,
-            allow_update: true,
-            dt_ms: 100.0,
-            ..Default::default()
-        };
+        let heavy_idle = heavy_input(2); // Spell A (compact 2)
+        let heavy_on_slot2 = HeavySlot2Input { current_raw_slot: 1, ..heavy_idle };
+        let lock_idle =
+            Slot1LockInput { lock_enabled: false, ..lock_input(TriggerMode::HoverOnly) };
+
         // Start holding R2 while Spell A (raw 2) is selected.
-        let h1 = heavy.step(HeavySlot2Input {
-            physical_strong_attack: true,
-            ..base_heavy
-        });
+        let h1 = heavy.step(HeavySlot2Input { physical_strong_attack: true, ..heavy_idle });
         assert!(h1.cast_slot2);
         assert_eq!(
-            lock.step(Slot1LockInput {
-                cast_active: true,
-                hovered_spell: Some(2),
-                ..base_lock
-            }),
+            lock.step(Slot1LockInput { cast_active: true, hovered_spell: Some(2), ..lock_idle }),
             None
         );
         // Slide thumb to Spell B (compact 3) while R2 is still held.
         let h2 = heavy.step(HeavySlot2Input {
             physical_strong_attack: true,
             external_slot_override: true,
-            current_raw_slot: 1,
-            ..base_heavy
+            ..heavy_on_slot2
         });
         assert!(h2.cast_slot2);
         assert_eq!(
@@ -3741,179 +3208,95 @@ mod tests {
                 cast_active: true,
                 hovered_spell: Some(3),
                 hover_edge_spell: Some(3),
-                ..base_lock
+                ..lock_idle
             }),
             None
         );
-        // Release R2 (min_pulse already satisfied during the 2-frame hold) -> emits deferred Spell B
-        // immediately and never restores stale Spell A after grace.
-        let h3 = heavy.step(HeavySlot2Input {
-            physical_strong_attack: false,
-            current_raw_slot: 1,
-            ..base_heavy
-        });
+        // Release R2 (min_pulse already satisfied during the 2-frame hold) -> emits deferred
+        // Spell B immediately and never restores stale Spell A after grace.
+        let h3 = heavy.step(heavy_on_slot2);
         assert!(!h3.cast_slot2 && h3.restore_raw_slot.is_none());
-        assert_eq!(
-            lock.step(Slot1LockInput {
-                cast_active: false,
-                hovered_spell: Some(3),
-                hover_edge_spell: None,
-                ..base_lock
-            }),
-            Some(3)
-        );
+        assert_eq!(lock.step(Slot1LockInput { hovered_spell: Some(3), ..lock_idle }), Some(3));
         // Keep `current_raw_slot` on Slot 2 past the 500ms grace: only the mid-hold override
         // clearing `saved_raw_slot` (not the "slot changed elsewhere" drop) can prevent a restore.
         for _ in 0..6 {
-            assert_eq!(
-                heavy.step(HeavySlot2Input {
-                    current_raw_slot: 1,
-                    ..base_heavy
-                }),
-                HeavySlot2Action::default()
-            );
+            assert_eq!(heavy.step(heavy_on_slot2), HeavySlot2Action::default());
         }
+    }
 
-        // 2) HoverOnly + Lock Slot 1 ON: stationary thumb on Spell X (compact 2) while tapping R2
-        //    holds the 500ms buffer grace before returning to X, unless R1 is pressed or thumb moves.
-        let mut locked = Slot1LockController::new();
-        let locked_hover = Slot1LockInput {
-            lock_enabled: true,
-            trigger_mode: TriggerMode::HoverOnly,
-            attuned_spell_count: 5,
-            allow_update: true,
-            dt_ms: 100.0,
-            ..Default::default()
-        };
-        assert_eq!(
-            locked.step(Slot1LockInput {
-                hovered_spell: Some(2),
-                ..locked_hover
-            }),
-            Some(2)
-        );
-        // R2 cast active while thumb rests stationary on Spell X (2).
-        assert_eq!(
-            locked.step(Slot1LockInput {
-                cast_active: true,
-                hovered_spell: Some(2),
-                ..locked_hover
-            }),
-            None
-        );
+    /// Locked HoverOnly `Slot1LockController` with the thumb resting on Spell X (compact 2) and
+    /// an `R2` Slot 2 cast active on the latest frame, plus that resting-thumb input. The cast
+    /// has just armed the 500 ms post-cast grace.
+    fn slot1_lock_resting_on_spell_during_r2_cast() -> (Slot1LockController, Slot1LockInput) {
+        let mut lock = Slot1LockController::new();
+        let resting =
+            Slot1LockInput { hovered_spell: Some(2), ..lock_input(TriggerMode::HoverOnly) };
+        assert_eq!(lock.step(resting), Some(2));
+        assert_eq!(lock.step(Slot1LockInput { cast_active: true, ..resting }), None);
+        (lock, resting)
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn slot1_lock_stationary_hover_holds_grace_after_r2_cast_then_returns_to_hovered_spell() {
+        // HoverOnly + Lock Slot 1 ON: stationary thumb on Spell X (compact 2) while tapping R2
+        // holds the 500ms buffer grace before returning to X.
+        let (mut lock, resting) = slot1_lock_resting_on_spell_during_r2_cast();
+
         // R2 ends: 400ms elapsed (< 500ms grace) with stationary thumb on 2 -> keeps Slot 2 (None).
         for _ in 0..4 {
-            assert_eq!(
-                locked.step(Slot1LockInput {
-                    hovered_spell: Some(2),
-                    ..locked_hover
-                }),
-                None
-            );
+            assert_eq!(lock.step(resting), None);
         }
         // 500ms elapsed -> returns to hovered Spell X (2).
-        assert_eq!(
-            locked.step(Slot1LockInput {
-                hovered_spell: Some(2),
-                ..locked_hover
-            }),
-            Some(2)
-        );
-        // Pressing physical R1 during post-cast grace immediately selects hovered Spell X (2).
-        assert_eq!(
-            locked.step(Slot1LockInput {
-                cast_active: true,
-                hovered_spell: Some(2),
-                ..locked_hover
-            }),
-            None
-        );
-        assert_eq!(
-            locked.step(Slot1LockInput {
-                hovered_spell: Some(2),
-                physical_cast_held: true,
-                ..locked_hover
-            }),
-            Some(2)
-        );
-        // Moving thumb to a different spell Y (3) during post-cast grace selects Y immediately.
-        assert_eq!(
-            locked.step(Slot1LockInput {
-                cast_active: true,
-                hovered_spell: Some(2),
-                ..locked_hover
-            }),
-            None
-        );
-        assert_eq!(
-            locked.step(Slot1LockInput {
-                hovered_spell: Some(3),
-                ..locked_hover
-            }),
-            Some(3)
-        );
+        assert_eq!(lock.step(resting), Some(2));
+    }
 
-        // 3) R2 rising edge during an active touchpad cast is suppressed until R2 releases (no bonk).
-        let mut r2_during_pad = HeavySlot2Controller::new();
-        let a_during = r2_during_pad.step(HeavySlot2Input {
-            physical_strong_attack: true,
-            touchpad_cast_active: true,
-            ..base_heavy
-        });
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn slot1_lock_r1_during_post_cast_grace_selects_the_hovered_spell_at_once() {
+        let (mut lock, resting) = slot1_lock_resting_on_spell_during_r2_cast();
+
+        assert_eq!(lock.step(Slot1LockInput { physical_cast_held: true, ..resting }), Some(2));
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn slot1_lock_moving_to_another_spell_during_post_cast_grace_selects_it_at_once() {
+        let (mut lock, resting) = slot1_lock_resting_on_spell_during_r2_cast();
+
+        assert_eq!(lock.step(Slot1LockInput { hovered_spell: Some(3), ..resting }), Some(3));
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn heavy_slot2_r2_pressed_during_touchpad_cast_stays_suppressed_until_release() {
+        // R2 rising edge during an active touchpad cast is suppressed until R2 releases (no bonk).
+        let mut heavy = HeavySlot2Controller::new();
+        let idle = heavy_input(2);
+        let r2 = HeavySlot2Input { physical_strong_attack: true, ..idle };
+
         assert_eq!(
-            a_during,
-            HeavySlot2Action {
-                suppress_strong_attack: true,
-                cast_slot2: false,
-                cast_started: false,
-                restore_raw_slot: None,
-            }
+            heavy.step(HeavySlot2Input { touchpad_cast_active: true, ..r2 }),
+            r2_suppressed()
         );
         // Touchpad cast finishes while R2 is still held -> stays suppressed without bonking.
-        let a_after = r2_during_pad.step(HeavySlot2Input {
-            physical_strong_attack: true,
-            touchpad_cast_active: false,
-            ..base_heavy
-        });
-        assert_eq!(
-            a_after,
-            HeavySlot2Action {
-                suppress_strong_attack: true,
-                cast_slot2: false,
-                cast_started: false,
-                restore_raw_slot: None,
-            }
-        );
-        assert_eq!(r2_during_pad.step(base_heavy), HeavySlot2Action::default());
+        assert_eq!(heavy.step(r2), r2_suppressed());
+        assert_eq!(heavy.step(idle), HeavySlot2Action::default());
+    }
 
-        // 4) Dropping eligible or allow_update mid-hold clears active cast and suppression cleanly.
-        let _ = r2_during_pad.step(HeavySlot2Input {
-            physical_strong_attack: true,
-            ..base_heavy
-        });
-        assert_eq!(
-            r2_during_pad.step(HeavySlot2Input {
-                physical_strong_attack: true,
-                eligible: false,
-                current_raw_slot: 1,
-                ..base_heavy
-            }),
-            HeavySlot2Action::default()
-        );
-        let _ = r2_during_pad.step(base_heavy);
-        let _ = r2_during_pad.step(HeavySlot2Input {
-            physical_strong_attack: true,
-            ..base_heavy
-        });
-        assert_eq!(
-            r2_during_pad.step(HeavySlot2Input {
-                physical_strong_attack: true,
-                allow_update: false,
-                current_raw_slot: 1,
-                ..base_heavy
-            }),
-            HeavySlot2Action::default()
-        );
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn heavy_slot2_losing_eligibility_or_updates_mid_hold_clears_cast_and_suppression() {
+        // Each case is a fresh R2 hold that then loses one precondition on its second frame.
+        let r2 = HeavySlot2Input { physical_strong_attack: true, ..heavy_input(2) };
+        for dropped in [
+            HeavySlot2Input { eligible: false, current_raw_slot: 1, ..r2 },
+            HeavySlot2Input { allow_update: false, current_raw_slot: 1, ..r2 },
+        ] {
+            let mut heavy = HeavySlot2Controller::new();
+            let _ = heavy.step(r2);
+            assert_eq!(heavy.step(dropped), HeavySlot2Action::default(), "{dropped:?}");
+        }
     }
 
     // Bugs caught: 0, False positives: 0
@@ -3923,35 +3306,14 @@ mod tests {
         // pin Slot 1, and on reconnect must not carry a stale post-cast grace window.
         for trigger_mode in [TriggerMode::Click, TriggerMode::HoverOnly] {
             let mut lock = Slot1LockController::new();
-            let base = Slot1LockInput {
-                lock_enabled: true,
-                trigger_mode,
-                attuned_spell_count: 5,
-                allow_update: true,
-                dt_ms: 16.0,
-                ..Default::default()
-            };
-            let blocked = Slot1LockInput {
-                allow_update: false,
-                ..base
-            };
+            let base = Slot1LockInput { dt_ms: 16.0, ..lock_input(trigger_mode) };
+            let blocked = Slot1LockInput { allow_update: false, ..base };
+
             assert_eq!(lock.step(base), Some(0));
-            assert_eq!(
-                lock.step(Slot1LockInput {
-                    cast_active: true,
-                    ..base
-                }),
-                None
-            );
+            assert_eq!(lock.step(Slot1LockInput { cast_active: true, ..base }), None);
             for _ in 0..3 {
                 assert_eq!(lock.step(blocked), None);
-                assert_eq!(
-                    lock.step(Slot1LockInput {
-                        physical_cast_held: true,
-                        ..blocked
-                    }),
-                    None
-                );
+                assert_eq!(lock.step(Slot1LockInput { physical_cast_held: true, ..blocked }), None);
             }
             assert_eq!(lock.step(base), Some(0));
         }
@@ -3963,26 +3325,11 @@ mod tests {
         // A disconnect (`allow_update` false in `game.rs`) while `R2` is held must not turn the
         // still-held `R2` into a fresh Slot 2 cast on reconnect; only a new press casts.
         let mut heavy = HeavySlot2Controller::new();
-        let base = HeavySlot2Input {
-            enabled: true,
-            allow_update: true,
-            attuned_spell_count: 5,
-            eligible: true,
-            current_raw_slot: 2,
-            slot2_raw_slot: 1,
-            min_pulse_frames: 2,
-            dt_ms: 16.0,
-            ..Default::default()
-        };
-        let held = HeavySlot2Input {
-            physical_strong_attack: true,
-            ..base
-        };
+        let base = HeavySlot2Input { dt_ms: 16.0, ..heavy_input(2) };
+        let held = HeavySlot2Input { physical_strong_attack: true, ..base };
+        let blocked = HeavySlot2Input { allow_update: false, ..held };
+
         assert!(heavy.step(held).cast_started);
-        let blocked = HeavySlot2Input {
-            allow_update: false,
-            ..held
-        };
         assert_eq!(heavy.step(blocked), HeavySlot2Action::default());
         assert_eq!(heavy.step(blocked), HeavySlot2Action::default());
         assert_eq!(heavy.step(held), HeavySlot2Action::default());
@@ -3991,337 +3338,230 @@ mod tests {
         assert!(pressed.cast_started && pressed.cast_slot2);
     }
 
-    // Bugs caught: 0, False positives: 1
-    #[test]
-    fn consumables_activate_across_all_trigger_modes_without_stage2_charge_latch() {
-        let mut sm = CastStateMachine::new();
-        let base_cfg = StateConfig {
+    /// Consumables on the Left pad beside Spells on the Right, with soft-press and Stage 2
+    /// thresholds a hard press clears. With Slot 1 locked, 5 Quick Items map [1, 2, 3, 4] to
+    /// N/E/S/W.
+    fn consumables_cfg(trigger_mode: TriggerMode) -> StateConfig {
+        StateConfig {
             left_pad_assignment: PadAssignment::Consumables,
             right_pad_assignment: PadAssignment::Spells,
             lock_slot1_default_consumable: true,
             pressure_click_threshold: 0.20,
             hard_press_charge_enabled: true,
             charge_pressure_threshold: 0.40,
-            min_cast_pulse_frames: 2,
-            ..test_base_cfg()
-        };
+            ..mode_cfg(trigger_mode, 2)
+        }
+    }
 
-        // 5 quick items with Slot 1 locked -> Left pad maps items [1, 2, 3, 4] to N/E/S/W.
+    // Bugs caught: 0, False positives: 1
+    #[test]
+    fn consumable_click_previews_on_touch_and_hard_press_is_one_pulse_without_charge_latch() {
+        let mut rig = Rig::new(consumables_cfg(TriggerMode::Click), 6).consumables(5);
+
         // Light touch on North (p=0.10) previews item 1 without activating.
-        let left_touch = |touched: bool, clicked: bool, x: f32, y: f32, pressure: f32| TouchpadState {
-            connected: true,
-            left: PadSample {
-                touched,
-                clicked,
-                x,
-                y,
-                pressure,
-            },
-            ..Default::default()
-        };
-        assert_eq!(
-            sm.step_with_slots(&left_touch(true, false, 0.0, -0.8, 0.10), &base_cfg, 6, 5, true, 16.0, |_| true),
-            CastAction::None
-        );
-        assert_eq!(sm.left.hovered_consumable_index(), Some(1));
-        assert_eq!(sm.left.hovered_spell_index(), None);
-        assert_eq!(sm.active_hover_consumable(), Some(1));
+        assert_eq!(rig.frame(left(touch(NORTH).p(0.10))), CastAction::None);
+        assert_eq!(rig.sm.left.hovered_consumable_index(), Some(1));
+        assert_eq!(rig.sm.left.hovered_spell_index(), None);
+        assert_eq!(rig.sm.active_hover_consumable(), Some(1));
 
-        // Hard press past Stage 2 threshold (p=0.95 >= 0.40) triggers a single tap pulse (2 frames),
-        // NEVER latches Stage 2 charge lock, and stops cleanly even if the thumb stays held down.
-        assert_eq!(
-            sm.step_with_slots(&left_touch(true, true, 0.0, -0.8, 0.95), &base_cfg, 6, 5, true, 16.0, |_| true),
-            CastAction::Inject(CastIntent {
-                source_pad: PadSide::Left,
-                target: PadActionTarget::Consumable(1),
-                is_new_press: true,
-                is_charge_locked: false,
-                charge_lock_engaged: false,
-            })
-        );
-        assert!(!sm.left.effective_charge_pressed);
-        assert!(!sm.left.is_charge_locked);
-        assert_eq!(
-            sm.step_with_slots(&left_touch(true, true, 0.0, -0.8, 0.95), &base_cfg, 6, 5, true, 16.0, |_| true),
-            CastAction::Inject(CastIntent {
-                source_pad: PadSide::Left,
-                target: PadActionTarget::Consumable(1),
-                is_new_press: false,
-                is_charge_locked: false,
-                charge_lock_engaged: false,
-            })
-        );
+        // Hard press past Stage 2 threshold (p=0.95 >= 0.40) triggers a single tap pulse
+        // (2 frames), NEVER latches Stage 2 charge lock, and stops cleanly even if the thumb
+        // stays held down.
+        let hard = left(click(NORTH).p(0.95));
+        assert_eq!(rig.frame(hard), Inject(press(Left, Consumable(1))));
+        assert!(!rig.sm.left.effective_charge_pressed);
+        assert!(!rig.sm.left.is_charge_locked);
+        assert_eq!(rig.frame(hard), Inject(hold(Left, Consumable(1))));
         // Frame 3 while still holding click -> pulse ends cleanly (no held repeat!).
-        assert_eq!(
-            sm.step_with_slots(&left_touch(true, true, 0.0, -0.8, 0.95), &base_cfg, 6, 5, true, 16.0, |_| true),
-            CastAction::None
-        );
-
-        // Release thumb under Click mode before switching to TouchRelease so the liftoff
-        // itself doesn't trigger a TouchRelease use of item 1.
-        assert_eq!(
-            sm.step_with_slots(&left_touch(false, false, 0.0, 0.0, 0.0), &base_cfg, 6, 5, true, 16.0, |_| true),
-            CastAction::None
-        );
-
-        // TouchRelease mode: slide to East (item 2), squeeze hard (must NOT Stage-2 fire), lift -> uses item 2.
-        let release_cfg = StateConfig {
-            trigger_mode: TriggerMode::TouchRelease,
-            ..base_cfg
-        };
-        assert_eq!(
-            sm.step_with_slots(&left_touch(true, true, 0.8, 0.0, 1.2), &release_cfg, 6, 5, true, 16.0, |_| true),
-            CastAction::None
-        );
-        assert_eq!(
-            sm.step_with_slots(&left_touch(false, false, 0.0, 0.0, 0.0), &release_cfg, 6, 5, true, 16.0, |_| true),
-            CastAction::Inject(CastIntent {
-                source_pad: PadSide::Left,
-                target: PadActionTarget::Consumable(2),
-                is_new_press: true,
-                is_charge_locked: false,
-                charge_lock_engaged: false,
-            })
-        );
-
-        // TouchImmediate mode: entering South (item 3) uses immediately.
-        let imm_cfg = StateConfig {
-            trigger_mode: TriggerMode::TouchImmediate,
-            ..base_cfg
-        };
-        let _ = sm.step_with_slots(&left_touch(false, false, 0.0, 0.0, 0.0), &imm_cfg, 6, 5, true, 16.0, |_| true);
-        let _ = sm.step_with_slots(&left_touch(false, false, 0.0, 0.0, 0.0), &imm_cfg, 6, 5, true, 16.0, |_| true);
-        assert_eq!(
-            sm.step_with_slots(&left_touch(true, false, 0.0, 0.8, 0.3), &imm_cfg, 6, 5, true, 16.0, |_| true),
-            CastAction::Inject(CastIntent {
-                source_pad: PadSide::Left,
-                target: PadActionTarget::Consumable(3),
-                is_new_press: true,
-                is_charge_locked: false,
-                charge_lock_engaged: false,
-            })
-        );
-
-        // HoverOnly mode: independent Spell (Right) and Consumable (Left) hover-select edges!
-        let hover_cfg = StateConfig {
-            trigger_mode: TriggerMode::HoverOnly,
-            rotate_consumable_zones_half_step: true,
-            ..base_cfg
-        };
-        let _ = sm.step_with_slots(&TouchpadState { connected: true, ..Default::default() }, &hover_cfg, 4, 5, true, 16.0, |_| true);
-        let both = TouchpadState {
-            connected: true,
-            right: PadSample { touched: true, clicked: false, x: 0.0, y: -0.8, pressure: 0.3 },
-            left: PadSample { touched: true, clicked: false, x: -0.6, y: -0.6, pressure: 0.3 }, // NW with half-step rot -> zone 3 -> item 4
-            ..Default::default()
-        };
-        assert_eq!(
-            sm.step_with_slots(&both, &hover_cfg, 4, 5, true, 16.0, |_| true),
-            CastAction::None
-        );
-        assert_eq!(sm.hover_select_spell(), Some(0));
-        assert_eq!(sm.active_hover_spell(), Some(0));
-        assert_eq!(sm.hover_select_consumable(), Some(4));
-        assert_eq!(sm.active_hover_consumable(), Some(4));
-        // Stationary hold does not re-emit hover edge.
-        assert_eq!(
-            sm.step_with_slots(&both, &hover_cfg, 4, 5, true, 16.0, |_| true),
-            CastAction::None
-        );
-        assert_eq!(sm.hover_select_spell(), None);
-        assert_eq!(sm.hover_select_consumable(), None);
-        assert_eq!(sm.active_hover_spell(), Some(0));
-        assert_eq!(sm.active_hover_consumable(), Some(4));
+        assert_eq!(rig.frame(hard), CastAction::None);
+        // Releasing the thumb in Click mode uses nothing.
+        assert_eq!(rig.frame(lifted()), CastAction::None);
     }
 
     // Bugs caught: 0, False positives: 0
     #[test]
-    fn mixed_spells_and_consumables_arbitrate_triggers_and_route_haptics() {
-        let mut sm = CastStateMachine::new();
+    fn consumable_touch_release_uses_item_on_lift_and_ignores_hard_squeeze() {
+        let mut rig = Rig::new(consumables_cfg(TriggerMode::TouchRelease), 6).consumables(5);
+
+        // Slide to East (item 2), squeeze hard (must NOT Stage-2 fire), lift -> uses item 2.
+        assert_eq!(rig.frame(left(click(EAST).p(1.2))), CastAction::None);
+        assert_eq!(rig.frame(lifted()), Inject(press(Left, Consumable(2))));
+        // The use is one 2-frame pulse.
+        assert_eq!(rig.frame(lifted()), Inject(hold(Left, Consumable(2))));
+        assert_eq!(rig.frame(lifted()), CastAction::None);
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn consumable_touch_immediate_uses_item_on_zone_entry() {
+        let mut rig = Rig::new(consumables_cfg(TriggerMode::TouchImmediate), 6).consumables(5);
+
+        // Entering South (item 3) uses immediately.
+        assert_eq!(rig.frame(left(touch(SOUTH).p(0.3))), Inject(press(Left, Consumable(3))));
+
+        // Switching to HoverOnly cancels the remaining frame of the item pulse.
+        rig.cfg.trigger_mode = TriggerMode::HoverOnly;
+        assert_eq!(rig.frame(lifted()), CastAction::None);
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn hover_only_selects_spell_and_consumable_hover_edges_independently() {
+        // Independent Spell (Right) and Consumable (Left) hover-select edges!
         let cfg = StateConfig {
+            rotate_consumable_zones_half_step: true,
+            ..consumables_cfg(TriggerMode::HoverOnly)
+        };
+        let mut rig = Rig::new(cfg, 4).consumables(5);
+        // Left NW with half-step rotation -> zone 3 -> item 4.
+        let both = pads(touch((-0.6, -0.6)).p(0.3), touch(NORTH).p(0.3));
+
+        assert_eq!(rig.frame(both), CastAction::None);
+        assert_eq!(rig.sm.hover_select_spell(), Some(0));
+        assert_eq!(rig.sm.active_hover_spell(), Some(0));
+        assert_eq!(rig.sm.hover_select_consumable(), Some(4));
+        assert_eq!(rig.sm.active_hover_consumable(), Some(4));
+        // Stationary hold does not re-emit hover edge.
+        assert_eq!(rig.frame(both), CastAction::None);
+        assert_eq!(rig.sm.hover_select_spell(), None);
+        assert_eq!(rig.sm.hover_select_consumable(), None);
+        assert_eq!(rig.sm.active_hover_spell(), Some(0));
+        assert_eq!(rig.sm.active_hover_consumable(), Some(4));
+    }
+
+    /// Consumables (Slot 1 unlocked) on the Left pad beside Spells on the Right, hardware click
+    /// only: 4 items and 4 spells each map 0..4 to N/E/S/W.
+    fn spells_and_consumables_cfg() -> StateConfig {
+        StateConfig {
             left_pad_assignment: PadAssignment::Consumables,
             right_pad_assignment: PadAssignment::Spells,
             lock_slot1_default_consumable: false,
-            min_cast_pulse_frames: 2,
-            ..test_base_cfg()
+            ..mode_cfg(TriggerMode::Click, 2)
+        }
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn simultaneous_spell_and_consumable_clicks_resolve_to_the_right_pad() {
+        // A rig stepped through the tie and to the end of the winner's pulse.
+        let after_tie = || {
+            let mut rig =
+                Rig::new(spells_and_consumables_cfg(), 4).consumables(4).non_chargeable();
+            // Triggering both pads on the exact same frame resolves deterministically (Right
+            // wins tie).
+            assert_eq!(
+                rig.frame(pads(click(EAST).p(0.5), click(NORTH).p(0.5))),
+                Inject(press(Right, Spell(0)))
+            );
+            assert_eq!(rig.frame(lifted()), Inject(hold(Right, Spell(0))));
+            assert_eq!(rig.frame(lifted()), CastAction::None);
+            rig
         };
 
-        // Triggering both pads on the exact same frame resolves deterministically (Right wins tie).
-        let both_click = TouchpadState {
-            connected: true,
-            right: PadSample { touched: true, clicked: true, x: 0.0, y: -0.8, pressure: 0.5 },
-            left: PadSample { touched: true, clicked: true, x: 0.8, y: 0.0, pressure: 0.5 },
-            ..Default::default()
-        };
-        let first = sm.step_with_slots(&both_click, &cfg, 4, 4, true, 16.0, |_| false);
+        // The losing click is dropped, not queued. Both checks run on the first frame after the
+        // pulse, each on its own rig: with the pads lifted nothing fires, and a fresh Left click
+        // fires at once.
+        assert_eq!(after_tie().frame(lifted()), CastAction::None);
         assert_eq!(
-            first,
-            CastAction::Inject(CastIntent {
-                source_pad: PadSide::Right,
-                target: PadActionTarget::Spell(0),
-                is_new_press: true,
-                is_charge_locked: false,
-                charge_lock_engaged: false,
-            })
-        );
-
-        // Release both, then click Left (Consumables) -> triggers Consumable(1) and routes CastClick / BlockedSoft to Left.
-        let _ = sm.step_with_slots(&TouchpadState { connected: true, ..Default::default() }, &cfg, 4, 4, true, 16.0, |_| false);
-        let _ = sm.step_with_slots(&TouchpadState { connected: true, ..Default::default() }, &cfg, 4, 4, true, 16.0, |_| false);
-        let left_click = TouchpadState {
-            connected: true,
-            left: PadSample { touched: true, clicked: true, x: 0.8, y: 0.0, pressure: 0.5 },
-            ..Default::default()
-        };
-        let act = sm.step_with_slots(&left_click, &cfg, 4, 4, true, 16.0, |_| false);
-        let CastAction::Inject(intent) = act else {
-            panic!("expected consumable intent");
-        };
-        assert_eq!(intent.source_pad, PadSide::Left);
-        assert_eq!(intent.target, PadActionTarget::Consumable(1));
-        assert_eq!(
-            select_frame_haptic(FrameHapticInput {
-                intent: Some(intent),
-                cast_succeeded: true,
-                cast_blocked: false,
-                primary_pad: Some(PadSide::Right),
-                left_zone_crossed: sm.left.zone_crossed,
-                right_zone_crossed: sm.right.zone_crossed,
-                haptics_enabled: true,
-                hover_ticks_enabled: true,
-            }),
-            Some((PadSide::Left, HapticEvent::CastClick))
-        );
-        assert_eq!(
-            select_frame_haptic(FrameHapticInput {
-                intent: Some(intent),
-                cast_succeeded: false,
-                cast_blocked: true,
-                primary_pad: Some(PadSide::Right),
-                left_zone_crossed: sm.left.zone_crossed,
-                right_zone_crossed: sm.right.zone_crossed,
-                haptics_enabled: true,
-                hover_ticks_enabled: true,
-            }),
-            Some((PadSide::Left, HapticEvent::BlockedSoft))
-        );
-
-        // Hover crossing on Left consumable emits HoverTick on Left; Disabled Right stays silent.
-        let disabled_right_cfg = StateConfig {
-            left_pad_assignment: PadAssignment::Consumables,
-            right_pad_assignment: PadAssignment::Disabled,
-            ..cfg
-        };
-        let _ = sm.step_with_slots(&TouchpadState { connected: true, ..Default::default() }, &disabled_right_cfg, 4, 4, true, 16.0, |_| false);
-        let _ = sm.step_with_slots(&TouchpadState { connected: true, ..Default::default() }, &disabled_right_cfg, 4, 4, true, 16.0, |_| false);
-        let slide = TouchpadState {
-            connected: true,
-            left: PadSample { touched: true, clicked: false, x: 0.0, y: -0.8, pressure: 0.2 },
-            right: PadSample { touched: true, clicked: true, x: 0.0, y: -0.8, pressure: 0.9 },
-            ..Default::default()
-        };
-        assert_eq!(
-            sm.step_with_slots(&slide, &disabled_right_cfg, 4, 4, true, 16.0, |_| false),
-            CastAction::None
-        );
-        assert!(sm.left.zone_crossed);
-        assert!(!sm.right.zone_crossed);
-        assert_eq!(sm.right.hovered_target, None);
-        assert_eq!(
-            select_frame_haptic(FrameHapticInput {
-                intent: None,
-                cast_succeeded: false,
-                cast_blocked: false,
-                primary_pad: Some(PadSide::Left),
-                left_zone_crossed: sm.left.zone_crossed,
-                right_zone_crossed: sm.right.zone_crossed,
-                haptics_enabled: true,
-                hover_ticks_enabled: true,
-            }),
-            Some((PadSide::Left, HapticEvent::HoverTick))
-        );
-
-        // Consumables (Left) + ConsumableOverflow (Right): Left primary wins simultaneous click.
-        let overflow_cfg = StateConfig {
-            left_pad_assignment: PadAssignment::Consumables,
-            right_pad_assignment: PadAssignment::ConsumableOverflow,
-            primary_pad_max_consumables: 4,
-            lock_slot1_default_consumable: false,
-            ..cfg
-        };
-        let mut sm2 = CastStateMachine::new();
-        let both = TouchpadState {
-            connected: true,
-            left: PadSample { touched: true, clicked: true, x: 0.0, y: -0.8, pressure: 0.5 },
-            right: PadSample { touched: true, clicked: true, x: 0.0, y: -0.8, pressure: 0.5 },
-            ..Default::default()
-        };
-        assert_eq!(
-            sm2.step_with_slots(&both, &overflow_cfg, 4, 7, true, 16.0, |_| false),
-            CastAction::Inject(CastIntent {
-                source_pad: PadSide::Left,
-                target: PadActionTarget::Consumable(0),
-                is_new_press: true,
-                is_charge_locked: false,
-                charge_lock_engaged: false,
-            })
-        );
-        assert_eq!(sm2.right.hovered_consumable_index(), Some(4));
-
-        // Consumable trigger arriving mid-spell-charge inserts a 1-frame release gap,
-        // cancels the spell charge lock cleanly, and emits the consumable on the next tick.
-        let mut sm3 = CastStateMachine::new();
-        let charge_cfg = StateConfig {
-            hard_press_charge_enabled: true,
-            charge_pressure_threshold: 0.40,
-            ..cfg
-        };
-        let right_charge = TouchpadState {
-            connected: true,
-            right: PadSample { touched: true, clicked: true, x: 0.0, y: -0.8, pressure: 0.90 },
-            ..Default::default()
-        };
-        let spell_act = sm3.step_with_slots(&right_charge, &charge_cfg, 4, 4, true, 16.0, |_| true);
-        assert!(matches!(
-            spell_act,
-            CastAction::Inject(CastIntent {
-                target: PadActionTarget::Spell(0),
-                is_charge_locked: true,
-                ..
-            })
-        ));
-        assert!(sm3.right.is_charge_locked);
-
-        let left_interrupt = TouchpadState {
-            connected: true,
-            right: PadSample { touched: true, clicked: true, x: 0.0, y: -0.8, pressure: 0.90 },
-            left: PadSample { touched: true, clicked: true, x: 0.8, y: 0.0, pressure: 0.50 },
-            ..Default::default()
-        };
-        // Frame 1: 1-frame release gap cancels spell charge and queues consumable.
-        assert_eq!(
-            sm3.step_with_slots(&left_interrupt, &charge_cfg, 4, 4, true, 16.0, |_| true),
-            CastAction::None
-        );
-        assert!(!sm3.right.is_charge_locked);
-        // Frame 2: queued consumable fires cleanly.
-        assert_eq!(
-            sm3.step_with_slots(&left_interrupt, &charge_cfg, 4, 4, true, 16.0, |_| true),
-            CastAction::Inject(CastIntent {
-                source_pad: PadSide::Left,
-                target: PadActionTarget::Consumable(1),
-                is_new_press: true,
-                is_charge_locked: false,
-                charge_lock_engaged: false,
-            })
+            after_tie().frame(left(click(EAST).p(0.5))),
+            Inject(press(Left, Consumable(1)))
         );
     }
 
     // Bugs caught: 0, False positives: 0
     #[test]
-    fn hardswaps_execute_across_all_trigger_modes_and_click_fallback_in_hover_only() {
-        // 1. Click mode (soft-press + hardware click, no Stage 2 charge latch) with MatchPad hand.
-        let click_cfg = StateConfig {
+    fn consumable_click_routes_cast_and_blocked_haptics_to_its_own_pad() {
+        let mut rig = Rig::new(spells_and_consumables_cfg(), 4).consumables(4).non_chargeable();
+
+        // Click Left (Consumables) -> triggers Consumable(1) and routes CastClick / BlockedSoft
+        // to Left.
+        let action = rig.frame(left(click(EAST).p(0.5)));
+        assert_eq!(action, Inject(press(Left, Consumable(1))));
+        let haptic_input = rig.haptic_input(action, Right);
+        assert_eq!(
+            select_frame_haptic(FrameHapticInput { cast_succeeded: true, ..haptic_input }),
+            Some((Left, HapticEvent::CastClick))
+        );
+        assert_eq!(
+            select_frame_haptic(FrameHapticInput { cast_blocked: true, ..haptic_input }),
+            Some((Left, HapticEvent::BlockedSoft))
+        );
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn consumable_hover_ticks_on_its_pad_while_a_disabled_pad_stays_silent() {
+        // Hover crossing on Left consumable emits HoverTick on Left; Disabled Right stays silent.
+        let cfg = StateConfig {
+            right_pad_assignment: PadAssignment::Disabled,
+            ..spells_and_consumables_cfg()
+        };
+        let mut rig = Rig::new(cfg, 4).consumables(4).non_chargeable();
+
+        let action = rig.frame(pads(touch(NORTH).p(0.2), click(NORTH).p(0.9)));
+        assert_eq!(action, CastAction::None);
+        assert!(rig.sm.left.zone_crossed);
+        assert!(!rig.sm.right.zone_crossed);
+        assert_eq!(rig.sm.right.hovered_target, None);
+        assert_eq!(
+            select_frame_haptic(rig.haptic_input(action, Left)),
+            Some((Left, HapticEvent::HoverTick))
+        );
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn simultaneous_consumable_and_overflow_clicks_resolve_to_the_primary_left_pad() {
+        // Consumables (Left) + ConsumableOverflow (Right): Left primary wins simultaneous click.
+        let cfg = StateConfig {
+            right_pad_assignment: PadAssignment::ConsumableOverflow,
+            primary_pad_max_consumables: 4,
+            ..spells_and_consumables_cfg()
+        };
+        let mut rig = Rig::new(cfg, 4).consumables(7).non_chargeable();
+
+        assert_eq!(
+            rig.frame(pads(click(NORTH).p(0.5), click(NORTH).p(0.5))),
+            Inject(press(Left, Consumable(0)))
+        );
+        assert_eq!(rig.sm.right.hovered_consumable_index(), Some(4));
+        // The losing overflow click is dropped, not queued behind the winning pulse: nothing
+        // fires on the frame the pulse ends or on the one after it.
+        assert_eq!(rig.frame(lifted()), Inject(hold(Left, Consumable(0))));
+        assert_eq!(rig.frame(lifted()), CastAction::None);
+        assert_eq!(rig.frame(lifted()), CastAction::None);
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn consumable_trigger_mid_spell_charge_cancels_the_charge_through_a_release_gap() {
+        // Consumable trigger arriving mid-spell-charge inserts a 1-frame release gap,
+        // cancels the spell charge lock cleanly, and emits the consumable on the next tick.
+        let cfg = StateConfig {
+            hard_press_charge_enabled: true,
+            charge_pressure_threshold: 0.40,
+            ..spells_and_consumables_cfg()
+        };
+        let mut rig = Rig::new(cfg, 4).consumables(4);
+
+        assert_eq!(
+            rig.frame(right(click(NORTH).p(0.90))),
+            Inject(press(Right, Spell(0)).lock_engaged())
+        );
+        assert!(rig.sm.right.is_charge_locked);
+
+        let left_interrupt = pads(click(EAST).p(0.50), click(NORTH).p(0.90));
+        // Frame 1: 1-frame release gap cancels spell charge and queues consumable.
+        assert_eq!(rig.frame(left_interrupt), CastAction::None);
+        assert!(!rig.sm.right.is_charge_locked);
+        // Frame 2: queued consumable fires cleanly.
+        assert_eq!(rig.frame(left_interrupt), Inject(press(Left, Consumable(1))));
+    }
+
+    /// Click-mode Hardswaps on Right with HardswapOverflow on Left under `MatchPad`: a pool of 6
+    /// weapons with a primary cap of 4, soft press at 0.20 and Stage 2 at 0.40.
+    fn match_pad_hardswap_cfg() -> StateConfig {
+        StateConfig {
             right_pad_assignment: PadAssignment::Hardswaps,
             left_pad_assignment: PadAssignment::HardswapOverflow,
             hardswap_hand: HardswapHand::MatchPad,
@@ -4333,81 +3573,47 @@ mod tests {
             charge_pressure_threshold: 0.40,
             min_cast_pulse_frames: 2,
             ..StateConfig::default()
-        };
-        let mut sm = CastStateMachine::new();
-        // Light touch previews without swapping.
-        let hover = TouchpadState {
-            connected: true,
-            right: PadSample { touched: true, clicked: false, x: 0.0, y: -0.8, pressure: 0.10 },
-            ..Default::default()
-        };
-        assert_eq!(
-            sm.step_all_categories(&hover, &click_cfg, 4, 4, 8, true, 16.0, |_| true),
-            CastAction::None
-        );
-        assert_eq!(sm.right.hovered_hardswap_index(), Some(0));
+        }
+    }
 
-        // Heavy press past Stage 2 executes a crisp single Hardswap to Right Hand with NO charge lock.
-        let press_r = TouchpadState {
-            connected: true,
-            right: PadSample { touched: true, clicked: true, x: 0.0, y: -0.8, pressure: 0.90 },
-            ..Default::default()
-        };
-        assert_eq!(
-            sm.step_all_categories(&press_r, &click_cfg, 4, 4, 8, true, 16.0, |_| true),
-            CastAction::Inject(CastIntent {
-                source_pad: PadSide::Right,
-                target: PadActionTarget::Hardswap {
-                    weapon_index: 0,
-                    is_right_hand: true,
-                },
-                is_new_press: true,
-                is_charge_locked: false,
-                charge_lock_engaged: false,
-            })
-        );
-        // Frame 2 is pulse continuation (`is_new_press: false`), Frame 3 completes even if still clicked.
-        assert_eq!(
-            sm.step_all_categories(&press_r, &click_cfg, 4, 4, 8, true, 16.0, |_| true),
-            CastAction::Inject(CastIntent {
-                source_pad: PadSide::Right,
-                target: PadActionTarget::Hardswap {
-                    weapon_index: 0,
-                    is_right_hand: true,
-                },
-                is_new_press: false,
-                is_charge_locked: false,
-                charge_lock_engaged: false,
-            })
-        );
-        assert_eq!(
-            sm.step_all_categories(&press_r, &click_cfg, 4, 4, 8, true, 16.0, |_| true),
-            CastAction::None
-        );
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn hardswap_click_is_one_pulse_without_charge_latch_and_overflow_pad_targets_its_own_hand() {
+        let right_hand_weapon0 = Hardswap { weapon_index: 0, is_right_hand: true };
+        let hard = right(click(NORTH).p(0.90));
+        // A rig stepped through one Right-pad Hardswap to the end of its pulse.
+        let after_pulse = || {
+            let mut rig = Rig::new(match_pad_hardswap_cfg(), 4).consumables(4).weapons(8);
+            // Light touch previews without swapping.
+            assert_eq!(rig.frame(right(touch(NORTH).p(0.10))), CastAction::None);
+            assert_eq!(rig.sm.right.hovered_hardswap_index(), Some(0));
 
-        // Overflow Left pad targets Left Hand under MatchPad and indexes weapon 4 (North of 2-item overflow).
-        let press_l = TouchpadState {
-            connected: true,
-            left: PadSample { touched: true, clicked: false, x: 0.0, y: -0.8, pressure: 0.25 },
-            ..Default::default()
+            // Heavy press past Stage 2 executes a crisp single Hardswap to Right Hand with NO
+            // charge lock.
+            assert_eq!(rig.frame(hard), Inject(press(Right, right_hand_weapon0)));
+            // Frame 2 is pulse continuation (`is_new_press: false`), Frame 3 completes even if
+            // still clicked.
+            assert_eq!(rig.frame(hard), Inject(hold(Right, right_hand_weapon0)));
+            assert_eq!(rig.frame(hard), CastAction::None);
+            rig
         };
-        assert_eq!(
-            sm.step_all_categories(&press_l, &click_cfg, 4, 4, 8, true, 16.0, |_| true),
-            CastAction::Inject(CastIntent {
-                source_pad: PadSide::Left,
-                target: PadActionTarget::Hardswap {
-                    weapon_index: 4,
-                    is_right_hand: false,
-                },
-                is_new_press: true,
-                is_charge_locked: false,
-                charge_lock_engaged: false,
-            })
-        );
 
-        // 2. HoverOnly mode: Spells pad hover-selects only (never casts), while Hardswaps pad
-        // falls back to Click (both soft-press and hardware click) and executes cleanly!
-        let hover_cfg = StateConfig {
+        // Both checks run on the first frame after the pulse, each on its own rig. Still clicked,
+        // nothing fires: no swap was queued behind the pulse.
+        assert_eq!(after_pulse().frame(hard), CastAction::None);
+        // Kept in this test because it follows the finished pulse: a soft press on the other pad
+        // fires at once. Overflow Left pad targets Left Hand under MatchPad and indexes weapon 4
+        // (North of 2-item overflow).
+        assert_eq!(
+            after_pulse().frame(left(touch(NORTH).p(0.25))),
+            Inject(press(Left, Hardswap { weapon_index: 4, is_right_hand: false }))
+        );
+    }
+
+    /// HoverOnly with Spells on Right and Hardswaps (Active Left Hand, pool of 4) on Left, soft
+    /// press at 0.20.
+    fn hover_only_hardswap_cfg() -> StateConfig {
+        StateConfig {
             right_pad_assignment: PadAssignment::Spells,
             left_pad_assignment: PadAssignment::Hardswaps,
             hardswap_hand: HardswapHand::LeftActive,
@@ -4418,213 +3624,166 @@ mod tests {
             catalyst_heavy_casts_slot2: false,
             min_cast_pulse_frames: 2,
             ..StateConfig::default()
-        };
-        let mut sm_hover = CastStateMachine::new();
-        let right_click_left_hover = TouchpadState {
-            connected: true,
-            right: PadSample { touched: true, clicked: true, x: 0.8, y: 0.0, pressure: 0.80 },
-            left: PadSample { touched: true, clicked: false, x: 0.8, y: 0.0, pressure: 0.08 },
-            ..Default::default()
-        };
-        // Spells pad updates hover_select_spell(1) without casting; light touch on Hardswaps previews only.
-        assert_eq!(
-            sm_hover.step_all_categories(&right_click_left_hover, &hover_cfg, 4, 4, 6, true, 16.0, |_| true),
-            CastAction::None
-        );
-        assert_eq!(sm_hover.hover_select_spell(), Some(1));
-        assert_eq!(sm_hover.left.hovered_hardswap_index(), Some(1));
+        }
+    }
 
-        // Soft-press on Left Hardswaps pad executes weapon 1 into Active Left Hand even in HoverOnly!
-        let left_soft_press = TouchpadState {
-            connected: true,
-            right: PadSample { touched: true, clicked: true, x: 0.8, y: 0.0, pressure: 0.80 },
-            left: PadSample { touched: true, clicked: false, x: 0.8, y: 0.0, pressure: 0.25 },
-            ..Default::default()
-        };
-        assert_eq!(
-            sm_hover.step_all_categories(&left_soft_press, &hover_cfg, 4, 4, 6, true, 16.0, |_| true),
-            CastAction::Inject(CastIntent {
-                source_pad: PadSide::Left,
-                target: PadActionTarget::Hardswap {
-                    weapon_index: 1,
-                    is_right_hand: false,
-                },
-                is_new_press: true,
-                is_charge_locked: false,
-                charge_lock_engaged: false,
-            })
-        );
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn hover_only_hardswap_pad_executes_on_soft_press_while_spells_pad_only_hover_selects() {
+        // HoverOnly mode: Spells pad hover-selects only (never casts), while Hardswaps pad
+        // falls back to Click (both soft-press and hardware click) and executes cleanly!
+        let mut rig = Rig::new(hover_only_hardswap_cfg(), 4).consumables(4).weapons(6);
+        let right_click = click(EAST).p(0.80);
 
-        // Hardware click fallback in HoverOnly with soft-press disabled (`pressure_click_threshold: 0.0`)
-        // plus rapid back-to-back Hardswap requeue through `pending_cast` during an active pulse.
-        let hw_hover_cfg = StateConfig {
-            pressure_click_threshold: 0.0,
-            ..hover_cfg
-        };
-        let mut sm_hw = CastStateMachine::new();
-        let hw_click_0 = TouchpadState {
-            connected: true,
-            left: PadSample { touched: true, clicked: true, x: 0.0, y: -0.8, pressure: 0.05 },
-            ..Default::default()
-        };
-        assert_eq!(
-            sm_hw.step_all_categories(&hw_click_0, &hw_hover_cfg, 4, 4, 6, true, 16.0, |_| true),
-            CastAction::Inject(CastIntent {
-                source_pad: PadSide::Left,
-                target: PadActionTarget::Hardswap {
-                    weapon_index: 0,
-                    is_right_hand: false,
-                },
-                is_new_press: true,
-                is_charge_locked: false,
-                charge_lock_engaged: false,
-            })
-        );
-        // Release click (pulse still has 1 frame remaining), then click another zone immediately ->
-        // HoverOnly preserves the pending Hardswap across the 1-frame release gap!
-        let hw_rel = TouchpadState {
-            connected: true,
-            left: PadSample { touched: true, clicked: false, x: 0.8, y: 0.0, pressure: 0.05 },
-            ..Default::default()
-        };
-        let _ = sm_hw.step_all_categories(&hw_rel, &hw_hover_cfg, 4, 4, 6, true, 16.0, |_| true);
-        let hw_click_1 = TouchpadState {
-            connected: true,
-            left: PadSample { touched: true, clicked: true, x: 0.8, y: 0.0, pressure: 0.05 },
-            ..Default::default()
-        };
-        assert_eq!(
-            sm_hw.step_all_categories(&hw_click_1, &hw_hover_cfg, 4, 4, 6, true, 16.0, |_| true),
-            CastAction::None
-        );
-        assert_eq!(
-            sm_hw.step_all_categories(&hw_click_1, &hw_hover_cfg, 4, 4, 6, true, 16.0, |_| true),
-            CastAction::Inject(CastIntent {
-                source_pad: PadSide::Left,
-                target: PadActionTarget::Hardswap {
-                    weapon_index: 1,
-                    is_right_hand: false,
-                },
-                is_new_press: true,
-                is_charge_locked: false,
-                charge_lock_engaged: false,
-            })
-        );
+        // Spells pad updates hover_select_spell(1) without casting; light touch on Hardswaps
+        // previews only.
+        assert_eq!(rig.frame(pads(touch(EAST).p(0.08), right_click)), CastAction::None);
+        assert_eq!(rig.sm.hover_select_spell(), Some(1));
+        assert_eq!(rig.sm.left.hovered_hardswap_index(), Some(1));
 
-        // 3. TouchRelease mode: lift swaps; returning to deadzone cancels.
-        let release_cfg = StateConfig {
-            trigger_mode: TriggerMode::TouchRelease,
+        // Soft-press on Left Hardswaps pad executes weapon 1 into Active Left Hand even in
+        // HoverOnly!
+        assert_eq!(
+            rig.frame(pads(touch(EAST).p(0.25), right_click)),
+            Inject(press(Left, Hardswap { weapon_index: 1, is_right_hand: false }))
+        );
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn hover_only_hardswap_hardware_click_requeues_through_the_release_gap() {
+        // Hardware click fallback in HoverOnly with soft-press disabled
+        // (`pressure_click_threshold: 0.0`) plus rapid back-to-back Hardswap requeue through
+        // `pending_cast` during an active pulse.
+        let cfg = StateConfig { pressure_click_threshold: 0.0, ..hover_only_hardswap_cfg() };
+        let mut rig = Rig::new(cfg, 4).consumables(4).weapons(6);
+
+        assert_eq!(
+            rig.frame(left(click(NORTH).p(0.05))),
+            Inject(press(Left, Hardswap { weapon_index: 0, is_right_hand: false }))
+        );
+        // Release click (pulse still has 1 frame remaining), then click another zone immediately
+        // -> HoverOnly preserves the pending Hardswap across the 1-frame release gap!
+        let _ = rig.frame(left(touch(EAST).p(0.05)));
+        assert_eq!(rig.frame(left(click(EAST).p(0.05))), CastAction::None);
+        assert_eq!(
+            rig.frame(left(click(EAST).p(0.05))),
+            Inject(press(Left, Hardswap { weapon_index: 1, is_right_hand: false }))
+        );
+    }
+
+    /// Hardswaps (Active Right Hand, pool of 4) on Right with Left disabled and a 1-frame pulse.
+    fn right_hand_hardswap_cfg(trigger_mode: TriggerMode) -> StateConfig {
+        StateConfig {
+            trigger_mode,
             right_pad_assignment: PadAssignment::Hardswaps,
             left_pad_assignment: PadAssignment::Disabled,
             hardswap_hand: HardswapHand::RightActive,
             hardswap_max_weapons: 4,
             min_cast_pulse_frames: 1,
             ..StateConfig::default()
-        };
-        let mut sm_rel = CastStateMachine::new();
-        let touch_e = TouchpadState {
-            connected: true,
-            right: PadSample { touched: true, clicked: false, x: 0.8, y: 0.0, pressure: 0.1 },
-            ..Default::default()
-        };
-        assert_eq!(
-            sm_rel.step_all_categories(&touch_e, &release_cfg, 0, 0, 4, true, 16.0, |_| false),
-            CastAction::None
-        );
-        let lift = TouchpadState { connected: true, ..Default::default() };
-        assert_eq!(
-            sm_rel.step_all_categories(&lift, &release_cfg, 0, 0, 4, true, 16.0, |_| false),
-            CastAction::Inject(CastIntent {
-                source_pad: PadSide::Right,
-                target: PadActionTarget::Hardswap {
-                    weapon_index: 1,
-                    is_right_hand: true,
-                },
-                is_new_press: true,
-                is_charge_locked: false,
-                charge_lock_engaged: false,
-            })
-        );
-        // Touch East, slide into center deadzone, then lift -> cleanly cancels with CastAction::None.
-        let _ = sm_rel.step_all_categories(&lift, &release_cfg, 0, 0, 4, true, 16.0, |_| false);
-        let _ = sm_rel.step_all_categories(&touch_e, &release_cfg, 0, 0, 4, true, 16.0, |_| false);
-        let center = TouchpadState {
-            connected: true,
-            right: PadSample { touched: true, clicked: false, x: 0.0, y: 0.0, pressure: 0.1 },
-            ..Default::default()
-        };
-        let _ = sm_rel.step_all_categories(&center, &release_cfg, 0, 0, 4, true, 16.0, |_| false);
-        assert_eq!(
-            sm_rel.step_all_categories(&lift, &release_cfg, 0, 0, 4, true, 16.0, |_| false),
-            CastAction::None
-        );
+        }
+    }
 
-        // 4. TouchImmediate mode: entering zone fires immediately.
-        let imm_cfg = StateConfig {
-            trigger_mode: TriggerMode::TouchImmediate,
-            ..release_cfg
-        };
-        let mut sm_imm = CastStateMachine::new();
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn hardswap_touch_release_swaps_on_lift() {
+        let cfg = right_hand_hardswap_cfg(TriggerMode::TouchRelease);
+        let mut rig = Rig::new(cfg, 0).weapons(4).non_chargeable();
+
+        assert_eq!(rig.frame(right(touch(EAST).p(0.1))), CastAction::None);
         assert_eq!(
-            sm_imm.step_all_categories(&touch_e, &imm_cfg, 0, 0, 4, true, 16.0, |_| false),
-            CastAction::Inject(CastIntent {
-                source_pad: PadSide::Right,
-                target: PadActionTarget::Hardswap {
-                    weapon_index: 1,
-                    is_right_hand: true,
-                },
-                is_new_press: true,
-                is_charge_locked: false,
-                charge_lock_engaged: false,
-            })
+            rig.frame(lifted()),
+            Inject(press(Right, Hardswap { weapon_index: 1, is_right_hand: true }))
         );
     }
 
     // Bugs caught: 0, False positives: 0
     #[test]
-    fn sprint_dodge_instant_dodge_suppresses_hold_and_splits_back_paddle_sprint() {
-        let mut ctrl = SprintDodgeController::new();
-        let base = SprintDodgeInput {
+    fn hardswap_touch_release_cancels_when_lifted_from_center() {
+        let cfg = right_hand_hardswap_cfg(TriggerMode::TouchRelease);
+        let mut rig = Rig::new(cfg, 0).weapons(4).non_chargeable();
+
+        // Touch East, slide into center deadzone, then lift -> cleanly cancels with
+        // CastAction::None.
+        let _ = rig.frame(right(touch(EAST).p(0.1)));
+        let _ = rig.frame(right(touch(CENTER).p(0.1)));
+        assert_eq!(rig.frame(lifted()), CastAction::None);
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn hardswap_touch_immediate_swaps_on_zone_entry() {
+        let cfg = right_hand_hardswap_cfg(TriggerMode::TouchImmediate);
+        let mut rig = Rig::new(cfg, 0).weapons(4).non_chargeable();
+
+        assert_eq!(
+            rig.frame(right(touch(EAST).p(0.1))),
+            Inject(press(Right, Hardswap { weapon_index: 1, is_right_hand: true }))
+        );
+    }
+
+    /// Gameplay frame on foot with the stick deflected and nothing pressed. Hold Sprint runs at
+    /// 16 ms per frame; Toggle Sprint at 50 ms, so three idle frames make up its 150 ms stop
+    /// grace.
+    fn sprint_input(toggle_sprint: bool) -> SprintDodgeInput {
+        SprintDodgeInput {
             enabled: true,
-            toggle_sprint: false,
+            toggle_sprint,
             allow_gameplay: true,
-            physical_face_dodge_held: false,
-            crouch_pressed: false,
-            sprint_paddle_held: false,
             is_moving: true,
-            is_mounted: false,
-            on_ladder: false,
-            dt_ms: 16.0,
-        };
+            dt_ms: if toggle_sprint { 50.0 } else { 16.0 },
+            ..Default::default()
+        }
+    }
+
+    /// Controller that has already seen one idle gameplay frame of `base`. A new controller has
+    /// not seen gameplay yet and treats a `B` held on its first frame as a residual menu hold.
+    fn sprint_ctrl_in_gameplay(base: SprintDodgeInput) -> SprintDodgeController {
+        let mut ctrl = SprintDodgeController::new();
+        assert_eq!(ctrl.step(base), SprintDodgeAction::default());
+        ctrl
+    }
+
+    /// Toggle Sprint controller latched on by a paddle tap that has since been released, plus
+    /// the idle moving input that keeps it sprinting.
+    fn toggled_sprint_ctrl() -> (SprintDodgeController, SprintDodgeInput) {
+        let base = sprint_input(true);
+        let mut ctrl = sprint_ctrl_in_gameplay(base);
+        assert!(ctrl.step(SprintDodgeInput { sprint_paddle_held: true, ..base }).sprint_active);
+        assert!(ctrl.step(base).sprint_active);
+        (ctrl, base)
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn sprint_dodge_disabled_passes_through_and_reconnect_with_b_held_does_not_dodge() {
+        let mut ctrl = SprintDodgeController::new();
+        let base = sprint_input(false);
+        let b_held = SprintDodgeInput { physical_face_dodge_held: true, ..base };
 
         // Disabled (e.g. Steam Controller disconnected) passes everything through untouched.
         assert_eq!(
-            ctrl.step(SprintDodgeInput {
-                enabled: false,
-                physical_face_dodge_held: true,
-                sprint_paddle_held: true,
-                ..base
-            }),
+            ctrl.step(SprintDodgeInput { enabled: false, sprint_paddle_held: true, ..b_held }),
             SprintDodgeAction::default()
         );
         // Reconnecting while B/Circle is still physically held must pass through cleanly without
         // firing a spurious dodge or suppressing the ongoing hold.
-        assert_eq!(
-            ctrl.step(SprintDodgeInput {
-                enabled: true,
-                physical_face_dodge_held: true,
-                ..base
-            }),
-            SprintDodgeAction::default()
-        );
-        // Release face button before fresh press.
+        assert_eq!(ctrl.step(b_held), SprintDodgeAction::default());
+        // Releasing the face button stays untouched too, and only then is a press a fresh dodge.
         assert_eq!(ctrl.step(base), SprintDodgeAction::default());
+        assert!(ctrl.step(b_held).trigger_instant_dodge);
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn sprint_dodge_b_press_dodges_at_once_then_suppresses_the_hold() {
+        let base = sprint_input(false);
+        let mut ctrl = sprint_ctrl_in_gameplay(base);
+        let b_held = SprintDodgeInput { physical_face_dodge_held: true, ..base };
 
         // Frame 0 of pressing B/Circle: instant dodge rising edge (leave Backstep high for 1 frame).
-        let f0 = ctrl.step(SprintDodgeInput {
-            physical_face_dodge_held: true,
-            ..base
-        });
+        let f0 = ctrl.step(b_held);
         assert!(f0.trigger_instant_dodge);
         assert!(!f0.suppress_face_backstep_hold);
         assert!(!f0.sprint_active);
@@ -4632,47 +3791,51 @@ mod tests {
         // Frames 1..3 while B/Circle remains physically held: clear Backstep so Frame 1 triggers
         // the 1-frame release dodge and holding B never initiates sprinting.
         for _ in 0..3 {
-            let hold = ctrl.step(SprintDodgeInput {
-                physical_face_dodge_held: true,
-                ..base
-            });
+            let hold = ctrl.step(b_held);
             assert!(!hold.trigger_instant_dodge);
             assert!(hold.suppress_face_backstep_hold);
             assert!(!hold.sprint_active);
         }
 
-        // Releasing B/Circle clears suppression cleanly.
+        // Releasing B/Circle clears suppression cleanly, and the next press dodges again.
         assert_eq!(ctrl.step(base), SprintDodgeAction::default());
+        assert!(ctrl.step(b_held).trigger_instant_dodge);
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn hold_sprint_on_foot_needs_movement_and_never_touches_backstep() {
+        let base = sprint_input(false);
+        let mut ctrl = sprint_ctrl_in_gameplay(base);
+        let r5 = SprintDodgeInput { sprint_paddle_held: true, ..base };
 
         // Standing still on foot with R5 held does not force on-foot dash or report Sprinting.
-        let idle_r5 = ctrl.step(SprintDodgeInput {
-            sprint_paddle_held: true,
-            is_moving: false,
-            ..base
-        });
+        let idle_r5 = ctrl.step(SprintDodgeInput { is_moving: false, ..r5 });
         assert!(!idle_r5.sprint_active);
         assert!(!idle_r5.set_on_foot_dash);
         assert_eq!(idle_r5.sprint_state, SprintState::Idle);
 
         // Holding back paddle (R5) while moving sprints immediately on foot via movement dash
         // WITHOUT touching Backstep, so releasing early never causes an accidental dodge roll.
-        let s1 = ctrl.step(SprintDodgeInput {
-            sprint_paddle_held: true,
-            ..base
-        });
+        let s1 = ctrl.step(r5);
         assert!(s1.sprint_active);
         assert!(s1.set_on_foot_dash);
         assert!(!s1.inject_backstep_for_mount_or_ladder);
         assert!(!s1.suppress_face_backstep_hold);
         assert!(!s1.suppress_sp_move);
         assert_eq!(s1.sprint_state, SprintState::HoldSprint);
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn dodging_out_of_hold_sprint_fires_at_once_and_releasing_returns_to_idle() {
+        let base = sprint_input(false);
+        let mut ctrl = sprint_ctrl_in_gameplay(base);
+        let r5 = SprintDodgeInput { sprint_paddle_held: true, ..base };
+        assert!(ctrl.step(r5).sprint_active);
 
         // Rolling out of sprint: pressing B while holding R5 fires instant dodge cleanly!
-        let roll_out = ctrl.step(SprintDodgeInput {
-            physical_face_dodge_held: true,
-            sprint_paddle_held: true,
-            ..base
-        });
+        let roll_out = ctrl.step(SprintDodgeInput { physical_face_dodge_held: true, ..r5 });
         assert!(roll_out.trigger_instant_dodge);
         assert!(!roll_out.suppress_face_backstep_hold);
         assert!(roll_out.sprint_active);
@@ -4684,32 +3847,42 @@ mod tests {
         assert!(!rel.set_on_foot_dash);
         assert!(!rel.trigger_instant_dodge);
         assert_eq!(rel.sprint_state, SprintState::Idle);
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn b_held_when_a_menu_closes_is_suppressed_instead_of_dodging() {
+        let base = sprint_input(false);
+        let mut ctrl = sprint_ctrl_in_gameplay(base);
 
         // Menu-open passthrough: even when physical B is reported false during `!allow_gameplay`,
         // resuming gameplay with B already held MUST suppress the residual hold rather than dodge.
         let in_menu = ctrl.step(SprintDodgeInput {
             allow_gameplay: false,
-            physical_face_dodge_held: false,
             sprint_paddle_held: true,
             ..base
         });
         assert_eq!(in_menu, SprintDodgeAction::default());
-        let first_after_menu = ctrl.step(SprintDodgeInput {
-            allow_gameplay: true,
-            physical_face_dodge_held: true,
-            ..base
-        });
+        let first_after_menu =
+            ctrl.step(SprintDodgeInput { physical_face_dodge_held: true, ..base });
         assert!(!first_after_menu.trigger_instant_dodge);
         assert!(first_after_menu.suppress_face_backstep_hold);
 
-        // Release B, then test stationary Torrent boost + dismount guard and Ladder fast climb/slide!
-        let _ = ctrl.step(base);
-        let mount0 = ctrl.step(SprintDodgeInput {
-            sprint_paddle_held: true,
-            is_moving: false,
-            is_mounted: true,
-            ..base
-        });
+        // Releasing B ends the suppression, and the next press is a fresh dodge.
+        assert_eq!(ctrl.step(base), SprintDodgeAction::default());
+        let fresh_press = ctrl.step(SprintDodgeInput { physical_face_dodge_held: true, ..base });
+        assert!(fresh_press.trigger_instant_dodge);
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn hold_sprint_on_torrent_injects_backstep_and_guards_the_dismount_frame() {
+        let base = sprint_input(false);
+        let mut ctrl = sprint_ctrl_in_gameplay(base);
+        let r5 = SprintDodgeInput { sprint_paddle_held: true, ..base };
+
+        // Stationary Torrent boost.
+        let mount0 = ctrl.step(SprintDodgeInput { is_moving: false, is_mounted: true, ..r5 });
         assert!(mount0.sprint_active);
         assert!(!mount0.set_on_foot_dash);
         assert!(mount0.inject_backstep_for_mount_or_ladder);
@@ -4717,24 +3890,25 @@ mod tests {
 
         // Dismounting while R5 is still held ends Backstep injection and suppresses sp_move on
         // the transition frame so it cannot cause an accidental roll on landing.
-        let dismount = ctrl.step(SprintDodgeInput {
-            sprint_paddle_held: true,
-            is_moving: true,
-            is_mounted: false,
-            ..base
-        });
+        let dismount = ctrl.step(r5);
         assert!(dismount.sprint_active);
         assert!(dismount.set_on_foot_dash);
         assert!(!dismount.inject_backstep_for_mount_or_ladder);
         assert!(dismount.suppress_sp_move);
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn hold_sprint_on_ladder_injects_backstep_and_guards_the_release_frame() {
+        let base = sprint_input(false);
+        let mut ctrl = sprint_ctrl_in_gameplay(base);
+        let on_ladder = SprintDodgeInput { on_ladder: true, ..base };
 
         // Ladder stationary slide / fast climb:
-        let _ = ctrl.step(base);
         let ladder = ctrl.step(SprintDodgeInput {
             sprint_paddle_held: true,
             is_moving: false,
-            on_ladder: true,
-            ..base
+            ..on_ladder
         });
         assert!(ladder.sprint_active);
         assert!(!ladder.set_on_foot_dash);
@@ -4743,66 +3917,49 @@ mod tests {
 
         // Releasing a short R5 press on a ladder still suppresses sp_move on the release frame
         // so it cannot cause an accidental ladder drop-off.
-        let ladder_release = ctrl.step(SprintDodgeInput {
-            sprint_paddle_held: false,
-            on_ladder: true,
-            ..base
-        });
+        let ladder_release = ctrl.step(on_ladder);
         assert!(!ladder_release.sprint_active);
         assert!(!ladder_release.inject_backstep_for_mount_or_ladder);
         assert!(ladder_release.suppress_sp_move);
 
         // Next frame after release clears suppression so an explicit B tap can drop off cleanly.
-        let ladder_drop = ctrl.step(SprintDodgeInput {
-            physical_face_dodge_held: true,
-            on_ladder: true,
-            ..base
-        });
+        let ladder_drop =
+            ctrl.step(SprintDodgeInput { physical_face_dodge_held: true, ..on_ladder });
         assert!(ladder_drop.trigger_instant_dodge);
         assert!(!ladder_drop.suppress_sp_move);
     }
 
     // Bugs caught: 1, False positives: 0
     #[test]
-    fn toggle_sprint_latches_and_auto_cancels_on_stop_dodge_crouch_mount_ladder_menu_and_disconnect() {
-        let mut ctrl = SprintDodgeController::new();
-        let base = SprintDodgeInput {
-            enabled: true,
-            toggle_sprint: true,
-            allow_gameplay: true,
-            physical_face_dodge_held: false,
-            crouch_pressed: false,
-            sprint_paddle_held: false,
-            is_moving: true,
-            is_mounted: false,
-            on_ladder: false,
-            dt_ms: 50.0,
-        };
-
-        // 1. Toggle is completely inert while `enabled` is false (Steam Controller disconnected),
+    fn toggle_sprint_is_inert_while_disabled_and_does_not_latch_on_reconnect_with_paddle_held() {
+        // Toggle is completely inert while `enabled` is false (Steam Controller disconnected),
         // and reconnecting with the paddle already physically held must NOT spuriously latch.
+        let mut ctrl = SprintDodgeController::new();
+        let base = sprint_input(true);
+
         assert_eq!(
-            ctrl.step(SprintDodgeInput {
-                enabled: false,
-                sprint_paddle_held: false,
-                ..base
-            }),
+            ctrl.step(SprintDodgeInput { enabled: false, ..base }),
             SprintDodgeAction::default()
         );
-        let reconnect_held = ctrl.step(SprintDodgeInput {
-            enabled: true,
-            sprint_paddle_held: true,
-            ..base
-        });
+        let paddle_held = SprintDodgeInput { sprint_paddle_held: true, ..base };
+        let reconnect_held = ctrl.step(paddle_held);
         assert!(!reconnect_held.sprint_active);
         assert_eq!(reconnect_held.sprint_state, SprintState::Idle);
-        let _ = ctrl.step(base);
 
-        // 2. Tap paddle ON -> stays toggled ON after release while moving -> second tap toggles OFF.
-        let on = ctrl.step(SprintDodgeInput {
-            sprint_paddle_held: true,
-            ..base
-        });
+        // Releasing the paddle and pressing it again is a fresh tap, which latches.
+        assert!(!ctrl.step(base).sprint_active);
+        assert!(ctrl.step(paddle_held).sprint_active);
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn toggle_sprint_tap_latches_on_and_second_tap_latches_off() {
+        // Tap paddle ON -> stays toggled ON after release while moving -> second tap toggles OFF.
+        let base = sprint_input(true);
+        let mut ctrl = sprint_ctrl_in_gameplay(base);
+        let tap = SprintDodgeInput { sprint_paddle_held: true, ..base };
+
+        let on = ctrl.step(tap);
         assert!(on.sprint_active);
         assert!(on.set_on_foot_dash);
         assert_eq!(on.sprint_state, SprintState::ToggledSprint);
@@ -4812,141 +3969,167 @@ mod tests {
         assert!(held_after_release.set_on_foot_dash);
         assert_eq!(held_after_release.sprint_state, SprintState::ToggledSprint);
 
-        let off = ctrl.step(SprintDodgeInput {
-            sprint_paddle_held: true,
-            ..base
-        });
+        let off = ctrl.step(tap);
         assert!(!off.sprint_active);
         assert!(!off.set_on_foot_dash);
         assert_eq!(off.sprint_state, SprintState::Idle);
-        let _ = ctrl.step(base);
 
-        // 3. Neutral stick grace window (~150 ms): brief 100 ms direction change preserves sprint;
+        // A third tap latches on again.
+        let _ = ctrl.step(base);
+        assert!(ctrl.step(tap).sprint_active);
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn toggle_sprint_survives_a_brief_stop_and_cancels_after_the_stop_grace() {
+        // Neutral stick grace window (~150 ms): brief 100 ms direction change preserves sprint;
         // staying stopped for >= 150 ms auto-cancels sprint cleanly.
-        let _ = ctrl.step(SprintDodgeInput {
-            sprint_paddle_held: true,
-            ..base
-        });
-        // 50 ms neutral -> still sprinting.
-        let g1 = ctrl.step(SprintDodgeInput { is_moving: false, ..base });
-        assert!(g1.sprint_active);
-        // 100 ms neutral -> still sprinting.
-        let g2 = ctrl.step(SprintDodgeInput { is_moving: false, ..base });
-        assert!(g2.sprint_active);
-        // Resume moving -> resets grace counter!
-        let resume = ctrl.step(base);
-        assert!(resume.sprint_active);
-        // Now stop for 3 * 50 ms = 150 ms -> auto-cancels!
-        assert!(ctrl.step(SprintDodgeInput { is_moving: false, ..base }).sprint_active);
-        assert!(ctrl.step(SprintDodgeInput { is_moving: false, ..base }).sprint_active);
-        let stopped = ctrl.step(SprintDodgeInput { is_moving: false, ..base });
-        assert!(!stopped.sprint_active);
-        assert_eq!(stopped.sprint_state, SprintState::Idle);
+        let base = sprint_input(true);
+        let mut ctrl = sprint_ctrl_in_gameplay(base);
+        let stopped = SprintDodgeInput { is_moving: false, ..base };
 
-        // 4. Auto-cancel on Dodge (B/Circle).
         let _ = ctrl.step(SprintDodgeInput { sprint_paddle_held: true, ..base });
-        let _ = ctrl.step(base);
-        let dodged = ctrl.step(SprintDodgeInput {
-            physical_face_dodge_held: true,
-            ..base
-        });
+        // 50 ms neutral -> still sprinting.
+        assert!(ctrl.step(stopped).sprint_active);
+        // 100 ms neutral -> still sprinting.
+        assert!(ctrl.step(stopped).sprint_active);
+        // Resume moving -> resets grace counter!
+        assert!(ctrl.step(base).sprint_active);
+        // Now stop for 3 * 50 ms = 150 ms -> auto-cancels!
+        assert!(ctrl.step(stopped).sprint_active);
+        assert!(ctrl.step(stopped).sprint_active);
+        let cancelled = ctrl.step(stopped);
+        assert!(!cancelled.sprint_active);
+        assert_eq!(cancelled.sprint_state, SprintState::Idle);
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn toggle_sprint_cancels_on_dodge() {
+        let (mut ctrl, base) = toggled_sprint_ctrl();
+
+        let dodged = ctrl.step(SprintDodgeInput { physical_face_dodge_held: true, ..base });
         assert!(dodged.trigger_instant_dodge);
         assert!(!dodged.sprint_active);
-        let _ = ctrl.step(base);
 
-        // 5. Auto-cancel on Crouch (L3).
-        let _ = ctrl.step(SprintDodgeInput { sprint_paddle_held: true, ..base });
+        // The cancel is not sticky: once B is released, a new tap latches again.
         let _ = ctrl.step(base);
-        let crouched = ctrl.step(SprintDodgeInput {
-            crouch_pressed: true,
-            ..base
-        });
-        assert!(!crouched.sprint_active);
-        let _ = ctrl.step(base);
+        assert!(ctrl.step(SprintDodgeInput { sprint_paddle_held: true, ..base }).sprint_active);
+    }
 
-        // 6. Auto-cancel on menu open (!allow_gameplay) and controller disconnect (enabled=false).
-        let _ = ctrl.step(SprintDodgeInput { sprint_paddle_held: true, ..base });
-        let _ = ctrl.step(base);
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn toggle_sprint_cancels_on_crouch() {
+        let (mut ctrl, base) = toggled_sprint_ctrl();
+
+        assert!(!ctrl.step(SprintDodgeInput { crouch_pressed: true, ..base }).sprint_active);
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn toggle_sprint_cancels_when_a_menu_opens_and_stays_off_after_it_closes() {
+        let (mut ctrl, base) = toggled_sprint_ctrl();
+
         assert!(!ctrl.step(SprintDodgeInput { allow_gameplay: false, ..base }).sprint_active);
         assert!(!ctrl.step(base).sprint_active);
+    }
 
-        let _ = ctrl.step(SprintDodgeInput { sprint_paddle_held: true, ..base });
-        let _ = ctrl.step(base);
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn toggle_sprint_cancels_on_disconnect_and_stays_off_after_reconnect() {
+        let (mut ctrl, base) = toggled_sprint_ctrl();
+
         assert!(!ctrl.step(SprintDodgeInput { enabled: false, ..base }).sprint_active);
         assert!(!ctrl.step(base).sprint_active);
+        // The paddle was released across the reconnect, so the next tap is deliberate and latches.
+        assert!(ctrl.step(SprintDodgeInput { sprint_paddle_held: true, ..base }).sprint_active);
+    }
 
-        // 7. Torrent toggle gallop + auto-cancel on dismount (with sp_move suppression on exit frame).
-        let mount_on = ctrl.step(SprintDodgeInput {
-            sprint_paddle_held: true,
-            is_mounted: true,
-            ..base
-        });
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn toggle_sprint_gallops_on_torrent_and_cancels_on_dismount() {
+        // Torrent toggle gallop + auto-cancel on dismount (with sp_move suppression on exit frame).
+        let base = sprint_input(true);
+        let mut ctrl = sprint_ctrl_in_gameplay(base);
+        let mounted = SprintDodgeInput { is_mounted: true, ..base };
+
+        let mount_on = ctrl.step(SprintDodgeInput { sprint_paddle_held: true, ..mounted });
         assert!(mount_on.sprint_active);
         assert!(!mount_on.set_on_foot_dash);
         assert!(mount_on.inject_backstep_for_mount_or_ladder);
         assert!(mount_on.suppress_sp_move);
-        let mount_keep = ctrl.step(SprintDodgeInput {
-            is_mounted: true,
-            ..base
-        });
+        let mount_keep = ctrl.step(mounted);
         assert!(mount_keep.sprint_active);
         assert!(mount_keep.inject_backstep_for_mount_or_ladder);
         let dismounted = ctrl.step(base);
         assert!(!dismounted.sprint_active);
         assert!(dismounted.suppress_sp_move);
 
-        // 8. Ladder toggle fast-climb/slide + suppress sp_move (survives stationary slide),
-        // auto-cancel on ladder exit, and explicit B tap cancels toggle cleanly for ladder drop-off.
-        let lad_on = ctrl.step(SprintDodgeInput {
-            sprint_paddle_held: true,
-            is_moving: false,
-            on_ladder: true,
-            ..base
-        });
+        // The dismount cancel is not sticky: a new tap on foot latches again.
+        assert!(ctrl.step(SprintDodgeInput { sprint_paddle_held: true, ..base }).sprint_active);
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn toggle_sprint_on_ladder_survives_a_stationary_slide_and_cancels_on_exit() {
+        // Ladder toggle fast-climb/slide + suppress sp_move (survives stationary slide) and
+        // auto-cancel on ladder exit.
+        let base = sprint_input(true);
+        let mut ctrl = sprint_ctrl_in_gameplay(base);
+        let sliding = SprintDodgeInput { is_moving: false, on_ladder: true, ..base };
+
+        let lad_on = ctrl.step(SprintDodgeInput { sprint_paddle_held: true, ..sliding });
         assert!(lad_on.sprint_active);
         assert!(!lad_on.set_on_foot_dash);
         assert!(lad_on.inject_backstep_for_mount_or_ladder);
         assert!(lad_on.suppress_sp_move);
         // Stationary slide on ladder does NOT auto-cancel after >= 150 ms.
         for _ in 0..4 {
-            let lad_slide = ctrl.step(SprintDodgeInput {
-                is_moving: false,
-                on_ladder: true,
-                ..base
-            });
+            let lad_slide = ctrl.step(sliding);
             assert!(lad_slide.sprint_active);
             assert!(lad_slide.suppress_sp_move);
         }
         let lad_exit = ctrl.step(base);
         assert!(!lad_exit.sprint_active);
         assert!(lad_exit.suppress_sp_move);
+    }
 
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn toggle_sprint_b_tap_on_ladder_cancels_and_allows_drop_off() {
         // Explicit B tap on ladder cancels toggled sprint immediately and allows drop-off.
-        let _ = ctrl.step(SprintDodgeInput {
-            sprint_paddle_held: true,
-            on_ladder: true,
-            ..base
-        });
-        let lad_b_drop = ctrl.step(SprintDodgeInput {
-            physical_face_dodge_held: true,
-            on_ladder: true,
-            ..base
-        });
+        let base = sprint_input(true);
+        let mut ctrl = sprint_ctrl_in_gameplay(base);
+        let on_ladder = SprintDodgeInput { on_ladder: true, ..base };
+
+        let _ = ctrl.step(SprintDodgeInput { sprint_paddle_held: true, ..on_ladder });
+        let lad_b_drop =
+            ctrl.step(SprintDodgeInput { physical_face_dodge_held: true, ..on_ladder });
         assert!(!lad_b_drop.sprint_active);
         assert!(lad_b_drop.trigger_instant_dodge);
         assert!(!lad_b_drop.suppress_sp_move);
+    }
 
-        // 9. Entering a ladder while toggled sprinting on foot cancels cleanly (no accidental slide).
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn toggle_sprint_cancels_when_grabbing_a_ladder() {
+        // Entering a ladder while toggled sprinting on foot cancels cleanly (no accidental slide).
+        let (mut ctrl, base) = toggled_sprint_ctrl();
+
+        assert!(!ctrl.step(SprintDodgeInput { on_ladder: true, ..base }).sprint_active);
+
+        // Stepping off again, a new tap latches as usual.
         let _ = ctrl.step(base);
         assert!(ctrl.step(SprintDodgeInput { sprint_paddle_held: true, ..base }).sprint_active);
-        assert!(ctrl.step(base).sprint_active);
-        let grabbed_ladder = ctrl.step(SprintDodgeInput { on_ladder: true, ..base });
-        assert!(!grabbed_ladder.sprint_active);
-        let _ = ctrl.step(base);
+    }
 
-        // 10. Standstill tap on foot latches without forcing dash while idle, engages dash on move,
-        // and holding paddle across menu close does NOT latch Toggle Sprint; turning toggle_sprint
-        // off while latched immediately falls back to hold semantics.
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn toggle_sprint_standstill_tap_latches_without_dash_until_movement_starts() {
+        // Standstill tap on foot latches without forcing dash while idle, engages dash on move.
+        let base = sprint_input(true);
+        let mut ctrl = sprint_ctrl_in_gameplay(base);
+
         let standstill = ctrl.step(SprintDodgeInput {
             sprint_paddle_held: true,
             is_moving: false,
@@ -4957,23 +4140,27 @@ mod tests {
         let started_moving = ctrl.step(base);
         assert!(started_moving.sprint_active);
         assert!(started_moving.set_on_foot_dash);
-        let switched_to_hold = ctrl.step(SprintDodgeInput {
-            toggle_sprint: false,
-            sprint_paddle_held: false,
-            ..base
-        });
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn turning_toggle_sprint_off_while_latched_falls_back_to_hold() {
+        // Turning toggle_sprint off while latched immediately falls back to hold semantics.
+        let (mut ctrl, base) = toggled_sprint_ctrl();
+
+        let switched_to_hold = ctrl.step(SprintDodgeInput { toggle_sprint: false, ..base });
         assert!(!switched_to_hold.sprint_active);
         assert_eq!(switched_to_hold.sprint_state, SprintState::Idle);
-        let _ = ctrl.step(SprintDodgeInput {
-            allow_gameplay: false,
-            sprint_paddle_held: true,
-            ..base
-        });
-        let closed_menu_held = ctrl.step(SprintDodgeInput {
-            allow_gameplay: true,
-            sprint_paddle_held: true,
-            ..base
-        });
-        assert!(!closed_menu_held.sprint_active);
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn toggle_sprint_paddle_held_across_menu_close_does_not_latch() {
+        let base = sprint_input(true);
+        let mut ctrl = sprint_ctrl_in_gameplay(base);
+        let paddle_held = SprintDodgeInput { sprint_paddle_held: true, ..base };
+
+        let _ = ctrl.step(SprintDodgeInput { allow_gameplay: false, ..paddle_held });
+        assert!(!ctrl.step(paddle_held).sprint_active);
     }
 }
