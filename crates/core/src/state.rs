@@ -6,7 +6,7 @@ use crate::layout::{
     DEFAULT_CENTER_DEADZONE, DEFAULT_HARDSWAP_MAX_WEAPONS, DEFAULT_PRIMARY_PAD_MAX_CONSUMABLES,
     DEFAULT_PRIMARY_PAD_MAX_SPELLS, HardswapHand, MAX_CENTER_DEADZONE, MAX_HARDSWAP_WEAPONS,
     MAX_PRIMARY_PAD_CONSUMABLES, MAX_PRIMARY_PAD_SPELLS, PadAssignment, PadCategory, PadSide,
-    TriggerMode, pad_consumable_indices, pad_hardswap_indices, pad_spell_indices,
+    PerPad, TriggerMode, pad_consumable_indices, pad_hardswap_indices, pad_spell_indices,
     preferred_pad_for_category, priority_pad, resolve_zone,
 };
 use crate::triton::{BackPaddles, HapticEvent};
@@ -94,8 +94,7 @@ pub struct TouchpadState {
     /// Raw 32-bit button bitmask from the last HID state packet (for Live Diagnostics; low word
     /// `buttons_lo` on legacy Steam Deck reports where L4/R4 live in `buttons_hi`).
     pub raw_buttons: u32,
-    pub left: PadSample,
-    pub right: PadSample,
+    pub pads: PerPad<PadSample>,
 }
 
 /// Pad roles and trigger/charge tuning read by the state machine.
@@ -190,10 +189,19 @@ impl StateConfig {
             .clamp(MIN_FULL_CHARGE_HOLD_MS, MAX_FULL_CHARGE_HOLD_MS);
     }
 
-    pub fn pad_assignment(&self, side: PadSide) -> PadAssignment {
+    /// The two pad roles, indexed by side.
+    pub fn assignments(&self) -> PerPad<PadAssignment> {
+        PerPad {
+            left: self.left_pad_assignment,
+            right: self.right_pad_assignment,
+        }
+    }
+
+    /// `side`'s role, for the settings panel to edit in place.
+    pub fn assignment_mut(&mut self, side: PadSide) -> &mut PadAssignment {
         match side {
-            PadSide::Left => self.left_pad_assignment,
-            PadSide::Right => self.right_pad_assignment,
+            PadSide::Left => &mut self.left_pad_assignment,
+            PadSide::Right => &mut self.right_pad_assignment,
         }
     }
 
@@ -209,15 +217,11 @@ impl StateConfig {
 
     /// Pad that wins same-frame trigger and hover-tick ties: a lone primary Left pad, else Right.
     pub fn priority_pad(&self) -> PadSide {
-        priority_pad(self.left_pad_assignment, self.right_pad_assignment)
+        priority_pad(self.assignments())
     }
 
     pub fn primary_spell_pad(&self) -> Option<PadSide> {
-        preferred_pad_for_category(
-            self.left_pad_assignment,
-            self.right_pad_assignment,
-            PadCategory::Spells,
-        )
+        preferred_pad_for_category(self.assignments(), PadCategory::Spells)
     }
 
     /// Returns the lower bound for Stage 2's pressure threshold.
@@ -283,6 +287,28 @@ pub enum PadActionTarget {
     },
 }
 
+impl PadActionTarget {
+    /// The compacted index into the target's own list (spells, Quick Items or recent weapons).
+    pub fn index(self) -> usize {
+        match self {
+            PadActionTarget::Spell(index)
+            | PadActionTarget::Consumable(index)
+            | PadActionTarget::Hardswap {
+                weapon_index: index,
+                ..
+            } => index,
+        }
+    }
+
+    pub fn category(self) -> PadCategory {
+        match self {
+            PadActionTarget::Spell(_) => PadCategory::Spells,
+            PadActionTarget::Consumable(_) => PadCategory::Consumables,
+            PadActionTarget::Hardswap { .. } => PadCategory::Hardswaps,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PadRuntimeState {
     pub sample: PadSample,
@@ -309,38 +335,15 @@ pub struct PadRuntimeState {
     touch_release_stage2_zone_consumed: bool,
 }
 
-impl PadRuntimeState {
-    pub fn hovered_spell_index(&self) -> Option<usize> {
-        match self.hovered_target {
-            Some(PadActionTarget::Spell(idx)) => Some(idx),
-            _ => None,
-        }
-    }
-
-    pub fn hovered_consumable_index(&self) -> Option<usize> {
-        match self.hovered_target {
-            Some(PadActionTarget::Consumable(idx)) => Some(idx),
-            _ => None,
-        }
-    }
-
-    pub fn hovered_hardswap_index(&self) -> Option<usize> {
-        match self.hovered_target {
-            Some(PadActionTarget::Hardswap { weapon_index, .. }) => Some(weapon_index),
-            _ => None,
-        }
-    }
-}
-
 /// Inputs to [`select_frame_haptic`] for a single game tick.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 pub struct FrameHapticInput {
     pub intent: Option<CastIntent>,
     pub cast_succeeded: bool,
     pub cast_blocked: bool,
-    pub primary_pad: Option<PadSide>,
-    pub left_zone_crossed: bool,
-    pub right_zone_crossed: bool,
+    /// Pad whose hover tick wins when both pads cross a zone on the same frame.
+    pub primary_pad: PadSide,
+    pub zone_crossed: PerPad<bool>,
     pub haptics_enabled: bool,
     pub hover_ticks_enabled: bool,
 }
@@ -370,26 +373,10 @@ pub fn select_frame_haptic(input: FrameHapticInput) -> Option<(PadSide, HapticEv
         return None;
     }
 
-    match input.primary_pad.unwrap_or(PadSide::Right) {
-        PadSide::Right => {
-            if input.right_zone_crossed {
-                Some((PadSide::Right, HapticEvent::HoverTick))
-            } else if input.left_zone_crossed {
-                Some((PadSide::Left, HapticEvent::HoverTick))
-            } else {
-                None
-            }
-        }
-        PadSide::Left => {
-            if input.left_zone_crossed {
-                Some((PadSide::Left, HapticEvent::HoverTick))
-            } else if input.right_zone_crossed {
-                Some((PadSide::Right, HapticEvent::HoverTick))
-            } else {
-                None
-            }
-        }
-    }
+    [input.primary_pad, input.primary_pad.other()]
+        .into_iter()
+        .find(|&pad| input.zone_crossed[pad])
+        .map(|pad| (pad, HapticEvent::HoverTick))
 }
 
 /// Active cast, item-use, or hardswap command emitted by [`CastStateMachine::step_all_categories`]
@@ -404,22 +391,6 @@ pub struct CastIntent {
     /// True only on the single frame that Stage 2 full-charge lock engages (either on an
     /// immediate hard press or when escalating mid-cast from Stage 1 to Stage 2).
     pub charge_lock_engaged: bool,
-}
-
-impl CastIntent {
-    pub fn spell_index(self) -> Option<usize> {
-        match self.target {
-            PadActionTarget::Spell(idx) => Some(idx),
-            _ => None,
-        }
-    }
-
-    pub fn consumable_index(self) -> Option<usize> {
-        match self.target {
-            PadActionTarget::Consumable(idx) => Some(idx),
-            _ => None,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -789,18 +760,44 @@ impl HeavySlot2Controller {
     }
 }
 
+/// Hover-to-select tracking for one category's wheels (Spells or Consumables).
+#[derive(Debug, Default)]
+struct HoverTrack {
+    /// The hovered compacted index as of the previous connected frame.
+    prev: Option<usize>,
+    /// The index to select this frame: `HoverOnly`, on the frame the hover changes.
+    select: Option<usize>,
+    /// The hovered index while actions are enabled.
+    active: Option<usize>,
+}
+
+impl HoverTrack {
+    /// Starts a frame with nothing hovered or selected; `prev` carries over.
+    fn begin_frame(&mut self) {
+        self.select = None;
+        self.active = None;
+    }
+
+    /// Records this frame's hover `candidate`. `prev` follows it while actions are disabled
+    /// too (menus, settings), so a thumb that stayed put is not an edge when they come back.
+    fn track(&mut self, candidate: Option<usize>, actions_enabled: bool, hover_selects: bool) {
+        if actions_enabled {
+            self.active = candidate;
+            if hover_selects && candidate != self.prev {
+                self.select = candidate;
+            }
+        }
+        self.prev = candidate;
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct CastStateMachine {
-    pub left: PadRuntimeState,
-    pub right: PadRuntimeState,
+    pub pads: PerPad<PadRuntimeState>,
     active_cast: Option<ActiveCast>,
     pending_cast: Option<PendingCast>,
-    prev_hover_spell: Option<usize>,
-    hover_select_spell: Option<usize>,
-    active_hover_spell: Option<usize>,
-    prev_hover_consumable: Option<usize>,
-    hover_select_consumable: Option<usize>,
-    active_hover_consumable: Option<usize>,
+    spell_hover: HoverTrack,
+    consumable_hover: HoverTrack,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -824,33 +821,32 @@ impl CastStateMachine {
     pub fn cancel_active_cast(&mut self) {
         self.active_cast = None;
         self.pending_cast = None;
-        self.left.is_charge_locked = false;
-        self.right.is_charge_locked = false;
+        self.sync_pad_charge_flags();
     }
 
     /// Returns a compacted spell index to select as Elden Ring's active default spell on this
     /// frame when [`TriggerMode::HoverOnly`] is active and the hovered spell just changed.
     pub fn hover_select_spell(&self) -> Option<usize> {
-        self.hover_select_spell
+        self.spell_hover.select
     }
 
     /// Returns the currently hovered compacted spell index (respecting primary-pad precedence)
     /// when polling is enabled and a controller is connected, or `None` when resting in the
     /// center deadzone or lifted off the pads.
     pub fn active_hover_spell(&self) -> Option<usize> {
-        self.active_hover_spell
+        self.spell_hover.active
     }
 
     /// Returns a compacted Quick Item index to select as Elden Ring's active Quick Item on this
     /// frame when [`TriggerMode::HoverOnly`] is active and the hovered consumable just changed.
     pub fn hover_select_consumable(&self) -> Option<usize> {
-        self.hover_select_consumable
+        self.consumable_hover.select
     }
 
     /// Returns the currently hovered compacted Quick Item index (respecting primary-pad precedence)
     /// when polling is enabled and a controller is connected.
     pub fn active_hover_consumable(&self) -> Option<usize> {
-        self.active_hover_consumable
+        self.consumable_hover.active
     }
 
     /// Progress (`0.0..=1.0`) of an active Stage 2 full-charge hold, if one is engaged.
@@ -880,10 +876,8 @@ impl CastStateMachine {
     where
         F: Fn(usize) -> bool,
     {
-        self.hover_select_spell = None;
-        self.active_hover_spell = None;
-        self.hover_select_consumable = None;
-        self.active_hover_consumable = None;
+        self.spell_hover.begin_frame();
+        self.consumable_hover.begin_frame();
         let dt_ms = if dt_ms.is_finite() {
             dt_ms.clamp(0.0, MAX_STEP_DT_MS)
         } else {
@@ -892,99 +886,69 @@ impl CastStateMachine {
         let charge_target_ms = cfg.full_charge_hold_ms as f32;
 
         if !input.connected {
-            self.left = PadRuntimeState::default();
-            self.right = PadRuntimeState::default();
+            self.pads = PerPad::default();
             self.cancel_active_cast();
             return CastAction::None;
         }
 
-        let right_update = Self::update_pad(
-            &mut self.right,
-            PadSide::Right,
-            input.right,
-            cfg,
-            attuned_spell_count,
-            equipped_consumable_count,
-            recent_weapon_count,
-            actions_enabled,
-        );
-        let left_update = Self::update_pad(
-            &mut self.left,
-            PadSide::Left,
-            input.left,
-            cfg,
-            attuned_spell_count,
-            equipped_consumable_count,
-            recent_weapon_count,
-            actions_enabled,
-        );
+        let updates = PerPad::from_fn(|side| {
+            Self::update_pad(
+                &mut self.pads[side],
+                side,
+                input.pads[side],
+                cfg,
+                attuned_spell_count,
+                equipped_consumable_count,
+                recent_weapon_count,
+                actions_enabled,
+            )
+        });
 
-        let spell_hover = Self::category_hover_candidate(
-            &self.left,
-            &self.right,
+        let hover_selects = !cfg.trigger_mode.casts_from_touchpad();
+        let spell_hover = self.category_hover_candidate(
             cfg,
             PadCategory::Spells,
             attuned_spell_count,
             equipped_consumable_count,
         );
-        let consumable_hover = Self::category_hover_candidate(
-            &self.left,
-            &self.right,
+        self.spell_hover.track(spell_hover, actions_enabled, hover_selects);
+        let consumable_hover = self.category_hover_candidate(
             cfg,
             PadCategory::Consumables,
             attuned_spell_count,
             equipped_consumable_count,
         );
+        self.consumable_hover.track(consumable_hover, actions_enabled, hover_selects);
 
         if !actions_enabled {
             self.cancel_active_cast();
-            // Track stationary hover while menus/settings are open so closing a menu never triggers
-            // an unexpected switch until the thumb moves to a fresh zone.
-            self.prev_hover_spell = spell_hover;
-            self.prev_hover_consumable = consumable_hover;
             return CastAction::None;
         }
 
-        self.active_hover_spell = spell_hover;
-        self.active_hover_consumable = consumable_hover;
-
-        if !cfg.trigger_mode.casts_from_touchpad() {
+        if hover_selects {
             // Spells & Consumables use hover-to-select in HoverOnly mode, while Hardswaps pads
             // continue executing on Click (soft-press / hardware click) below.
             if self
                 .active_cast
-                .is_some_and(|a| !matches!(a.target, PadActionTarget::Hardswap { .. }))
+                .is_some_and(|a| a.target.category() != PadCategory::Hardswaps)
             {
                 self.active_cast = None;
-                self.left.is_charge_locked = false;
-                self.right.is_charge_locked = false;
+                self.sync_pad_charge_flags();
             }
             if self
                 .pending_cast
-                .is_some_and(|p| !matches!(p.target, PadActionTarget::Hardswap { .. }))
+                .is_some_and(|p| p.target.category() != PadCategory::Hardswaps)
             {
                 self.pending_cast = None;
             }
-            if spell_hover != self.prev_hover_spell {
-                self.prev_hover_spell = spell_hover;
-                self.hover_select_spell = spell_hover;
-            }
-            if consumable_hover != self.prev_hover_consumable {
-                self.prev_hover_consumable = consumable_hover;
-                self.hover_select_consumable = consumable_hover;
-            }
-        } else {
-            self.prev_hover_spell = spell_hover;
-            self.prev_hover_consumable = consumable_hover;
         }
 
-        let left_priority = cfg.priority_pad() == PadSide::Left;
+        let priority = cfg.priority_pad();
+        let by_priority = [priority, priority.other()];
         let pending = self.pending_cast.take();
-        let pad_trigger = if left_priority {
-            left_update.trigger.or(right_update.trigger)
-        } else {
-            right_update.trigger.or(left_update.trigger)
-        };
+        let pad_trigger = by_priority
+            .into_iter()
+            .find_map(|side| updates[side].trigger);
         let new_trigger = pad_trigger.or(pending);
 
         if let Some(trig) = new_trigger {
@@ -994,8 +958,8 @@ impl CastStateMachine {
                 self.sync_pad_charge_flags();
                 // The requeued action will emit its CastClick/ChargeLock on the next frame;
                 // suppress HoverTick on this release-gap frame so the two cues never double-fire.
-                self.left.zone_crossed = false;
-                self.right.zone_crossed = false;
+                self.pads.left.zone_crossed = false;
+                self.pads.right.zone_crossed = false;
                 return CastAction::None;
             }
             let lock = match trig.target {
@@ -1017,13 +981,9 @@ impl CastStateMachine {
             // If no cast is active (e.g. thumb clicked in deadzone, slid into a zone, then
             // pressed past Stage 2, or pressed Stage 2 after a TouchImmediate pulse ended),
             // start a fresh spell cast on Stage 2 rising edge.
-            let stage2_candidate = if left_priority {
-                Self::stage2_start_candidate(PadSide::Left, left_update)
-                    .or_else(|| Self::stage2_start_candidate(PadSide::Right, right_update))
-            } else {
-                Self::stage2_start_candidate(PadSide::Right, right_update)
-                    .or_else(|| Self::stage2_start_candidate(PadSide::Left, left_update))
-            };
+            let stage2_candidate = by_priority
+                .into_iter()
+                .find_map(|side| Self::stage2_start_candidate(side, updates[side]));
             if let Some((pad, PadActionTarget::Spell(spell_index))) = stage2_candidate {
                 let lock = is_chargeable(spell_index);
                 self.active_cast = Some(ActiveCast {
@@ -1049,10 +1009,8 @@ impl CastStateMachine {
             active.elapsed_ms += dt_ms;
         }
 
-        let (pad_still_clicked, pad_stage2_rising) = match active.source_pad {
-            PadSide::Left => (self.left.effective_clicked, left_update.stage2_rising),
-            PadSide::Right => (self.right.effective_clicked, right_update.stage2_rising),
-        };
+        let pad_still_clicked = self.pads[active.source_pad].effective_clicked;
+        let pad_stage2_rising = updates[active.source_pad].stage2_rising;
 
         // Escalate an in-flight Stage 1 spell cast into a latched Stage 2 full charge if the player
         // squeezes past the Stage 2 threshold before full charge would already have completed.
@@ -1104,29 +1062,25 @@ impl CastStateMachine {
     }
 
     fn category_hover_candidate(
-        left: &PadRuntimeState,
-        right: &PadRuntimeState,
+        &self,
         cfg: &StateConfig,
         category: PadCategory,
         spell_count: usize,
         consumable_count: usize,
     ) -> Option<usize> {
-        let primary_side =
-            preferred_pad_for_category(cfg.left_pad_assignment, cfg.right_pad_assignment, category)?;
-        let (primary_pad, secondary_pad) = match primary_side {
-            PadSide::Left => (left, right),
-            PadSide::Right => (right, left),
-        };
-        let extract = |pad: &PadRuntimeState| match category {
-            PadCategory::Spells => pad.hovered_spell_index(),
-            PadCategory::Consumables => pad.hovered_consumable_index(),
-            PadCategory::Hardswaps => pad.hovered_hardswap_index(),
+        let assignments = cfg.assignments();
+        let primary_side = preferred_pad_for_category(assignments, category)?;
+        let primary_pad = &self.pads[primary_side];
+        let secondary_pad = &self.pads[primary_side.other()];
+        let extract = |pad: &PadRuntimeState| {
+            pad.hovered_target
+                .filter(|target| target.category() == category)
+                .map(PadActionTarget::index)
         };
         let primary_count = match category {
             PadCategory::Spells => pad_spell_indices(
                 primary_side,
-                cfg.left_pad_assignment,
-                cfg.right_pad_assignment,
+                assignments,
                 spell_count,
                 cfg.primary_pad_max_spells,
                 cfg.lock_slot1_default_spell,
@@ -1135,8 +1089,7 @@ impl CastStateMachine {
             .len(),
             PadCategory::Consumables => pad_consumable_indices(
                 primary_side,
-                cfg.left_pad_assignment,
-                cfg.right_pad_assignment,
+                assignments,
                 consumable_count,
                 cfg.primary_pad_max_consumables,
                 cfg.lock_slot1_default_consumable,
@@ -1165,12 +1118,11 @@ impl CastStateMachine {
     }
 
     fn sync_pad_charge_flags(&mut self) {
-        self.left.is_charge_locked = self
-            .active_cast
-            .is_some_and(|a| a.source_pad == PadSide::Left && a.charge_locked);
-        self.right.is_charge_locked = self
-            .active_cast
-            .is_some_and(|a| a.source_pad == PadSide::Right && a.charge_locked);
+        for side in PadSide::BOTH {
+            self.pads[side].is_charge_locked = self
+                .active_cast
+                .is_some_and(|a| a.source_pad == side && a.charge_locked);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1190,8 +1142,8 @@ impl CastStateMachine {
         let prev_clicked = state.prev_clicked;
         let prev_charge_pressed = state.effective_charge_pressed;
 
-        let assignment = cfg.pad_assignment(side);
-        let Some(category) = assignment.category() else {
+        let assignments = cfg.assignments();
+        let Some(category) = assignments[side].category() else {
             *state = PadRuntimeState {
                 sample,
                 prev_touched: sample.touched,
@@ -1248,8 +1200,7 @@ impl CastStateMachine {
             PadCategory::Spells => (
                 pad_spell_indices(
                     side,
-                    cfg.left_pad_assignment,
-                    cfg.right_pad_assignment,
+                    assignments,
                     attuned_spell_count,
                     cfg.primary_pad_max_spells,
                     cfg.lock_slot1_default_spell,
@@ -1260,8 +1211,7 @@ impl CastStateMachine {
             PadCategory::Consumables => (
                 pad_consumable_indices(
                     side,
-                    cfg.left_pad_assignment,
-                    cfg.right_pad_assignment,
+                    assignments,
                     equipped_consumable_count,
                     cfg.primary_pad_max_consumables,
                     cfg.lock_slot1_default_consumable,
@@ -1271,8 +1221,7 @@ impl CastStateMachine {
             PadCategory::Hardswaps => (
                 pad_hardswap_indices(
                     side,
-                    cfg.left_pad_assignment,
-                    cfg.right_pad_assignment,
+                    assignments,
                     recent_weapon_count,
                     cfg.hardswap_max_weapons,
                     cfg.primary_pad_max_hardswaps,
@@ -1721,7 +1670,7 @@ mod tests {
 
     /// Connected controller with the given pad samples (`PadSample::default()` = thumb lifted).
     fn pads(left: PadSample, right: PadSample) -> TouchpadState {
-        TouchpadState { connected: true, left, right, ..Default::default() }
+        TouchpadState { connected: true, pads: PerPad { left, right }, ..Default::default() }
     }
 
     fn right(sample: PadSample) -> TouchpadState {
@@ -1768,10 +1717,13 @@ mod tests {
     /// `select_frame_haptic` input with haptics and hover ticks on and Right as the primary pad.
     fn haptics_on() -> FrameHapticInput {
         FrameHapticInput {
-            primary_pad: Some(Right),
+            intent: None,
+            cast_succeeded: false,
+            cast_blocked: false,
+            primary_pad: Right,
+            zone_crossed: PerPad::default(),
             haptics_enabled: true,
             hover_ticks_enabled: true,
-            ..Default::default()
         }
     }
 
@@ -1854,9 +1806,8 @@ mod tests {
                     Inject(intent) => Some(intent),
                     CastAction::None => None,
                 },
-                primary_pad: Some(primary_pad),
-                left_zone_crossed: self.sm.left.zone_crossed,
-                right_zone_crossed: self.sm.right.zone_crossed,
+                primary_pad,
+                zone_crossed: PerPad::from_fn(|side| self.sm.pads[side].zone_crossed),
                 ..haptics_on()
             }
         }
@@ -1882,7 +1833,7 @@ mod tests {
         let mut rig = Rig::new(mode_cfg(TriggerMode::Click, 2), 10);
 
         assert_eq!(rig.frame(right(touch(NORTH))), CastAction::None);
-        assert_eq!(rig.sm.right.hovered_spell_index(), Some(0));
+        assert_eq!(rig.sm.pads.right.hovered_target, Some(Spell(0)));
 
         assert_eq!(rig.frame(right(click(NORTH))), Inject(press(Right, Spell(0))));
         for _ in 0..5 {
@@ -1947,7 +1898,7 @@ mod tests {
         // haptic (never a HoverTick followed by the requeued spell's CastClick).
         let gap = rig.frame(right(touch(EAST)));
         assert_eq!(gap, CastAction::None);
-        assert!(!rig.sm.right.zone_crossed);
+        assert!(!rig.sm.pads.right.zone_crossed);
         assert_eq!(select_frame_haptic(rig.haptic_input(gap, Right)), None);
 
         // Next frame fires the requeued spell with a single CastClick.
@@ -1979,8 +1930,8 @@ mod tests {
 
         // Touch while suppressed (e.g. menu or settings open).
         assert_eq!(rig.frame_disabled(right(touch(NORTH))), CastAction::None);
-        assert_eq!(rig.sm.right.hovered_zone, Some(0));
-        assert_eq!(rig.sm.right.hovered_spell_index(), Some(0));
+        assert_eq!(rig.sm.pads.right.hovered_zone, Some(0));
+        assert_eq!(rig.sm.pads.right.hovered_target, Some(Spell(0)));
 
         // Lift on the very first frame after resuming casting -> must not cast.
         assert_eq!(rig.frame(lifted()), CastAction::None);
@@ -1992,7 +1943,7 @@ mod tests {
         let mut rig = Rig::new(mode_cfg(TriggerMode::TouchImmediate, 2), 10);
 
         assert_eq!(rig.frame_disabled(right(touch(NORTH))), CastAction::None);
-        assert_eq!(rig.sm.right.hovered_zone, Some(0));
+        assert_eq!(rig.sm.pads.right.hovered_zone, Some(0));
 
         // Keeping thumb stationary on the first enabled frame must NOT cast.
         assert_eq!(rig.frame(right(touch(NORTH))), CastAction::None);
@@ -2047,8 +1998,8 @@ mod tests {
         rig.cfg.left_pad_assignment = PadAssignment::Disabled;
         assert_eq!(rig.frame(lifted()), CastAction::None);
         assert_eq!(rig.frame(left(click(SOUTH))), CastAction::None);
-        assert_eq!(rig.sm.left.hovered_zone, None);
-        assert!(!rig.sm.left.zone_crossed);
+        assert_eq!(rig.sm.pads.left.hovered_zone, None);
+        assert!(!rig.sm.pads.left.zone_crossed);
         // Right pad with 6 spells uncapped -> South (180 deg) is spell 3 (index 3 of 6: 0, 60,
         // 120, 180, 240, 300).
         assert_eq!(rig.frame(right(click(SOUTH))), Inject(press(Right, Spell(3))));
@@ -2075,14 +2026,14 @@ mod tests {
         let mut rig = Rig::new(cfg, 6);
         // Resting thumb at r = 0.35 stays safely inside the 0.40 center deadzone.
         assert_eq!(rig.frame(right(touch((0.0, -0.35)).p(0.10))), CastAction::None);
-        assert_eq!(rig.sm.right.hovered_zone, None);
-        assert_eq!(rig.sm.right.hovered_spell_index(), None);
+        assert_eq!(rig.sm.pads.right.hovered_zone, None);
+        assert_eq!(rig.sm.pads.right.hovered_target, None);
 
         // Moving outside 0.40 with light touch (p=0.10 < 0.20) previews North (Slot 3 / index 2,
         // since Slots 1 and 2 are reserved by default) without casting.
         assert_eq!(rig.frame(right(touch((0.0, -0.50)).p(0.10))), CastAction::None);
-        assert_eq!(rig.sm.right.hovered_zone, Some(0));
-        assert_eq!(rig.sm.right.hovered_spell_index(), Some(2));
+        assert_eq!(rig.sm.pads.right.hovered_zone, Some(0));
+        assert_eq!(rig.sm.pads.right.hovered_target, Some(Spell(2)));
 
         // Soft press (p=0.25 >= 0.20, < 0.40) triggers Stage 1 cast of Slot 3 (index 2).
         assert_eq!(
@@ -2155,7 +2106,7 @@ mod tests {
         let entered = rig.frame(right(touch(NORTH)));
         assert_eq!(entered, CastAction::None);
         assert_eq!(rig.sm.hover_select_spell(), Some(0));
-        assert!(rig.sm.right.zone_crossed);
+        assert!(rig.sm.pads.right.zone_crossed);
         assert_eq!(
             select_frame_haptic(rig.haptic_input(entered, Right)),
             Some((Right, HapticEvent::HoverTick))
@@ -2173,9 +2124,9 @@ mod tests {
         // click/charge flags.
         assert_eq!(rig.frame(right(click(EAST).p(1.35))), CastAction::None);
         assert_eq!(rig.sm.hover_select_spell(), Some(2));
-        assert!(!rig.sm.right.effective_clicked);
-        assert!(!rig.sm.right.effective_charge_pressed);
-        assert!(!rig.sm.right.is_charge_locked);
+        assert!(!rig.sm.pads.right.effective_clicked);
+        assert!(!rig.sm.pads.right.effective_charge_pressed);
+        assert!(!rig.sm.pads.right.is_charge_locked);
         assert_eq!(rig.frame(lifted()), CastAction::None);
         assert_eq!(rig.sm.hover_select_spell(), None);
 
@@ -2215,7 +2166,7 @@ mod tests {
         rig.cfg = hover_only_cfg();
         assert_eq!(rig.frame(right(click(EAST))), CastAction::None);
         assert_eq!(rig.sm.hover_select_spell(), Some(2));
-        assert!(!rig.sm.right.is_charge_locked);
+        assert!(!rig.sm.pads.right.is_charge_locked);
     }
 
     // Bugs caught: 0, False positives: 0
@@ -2230,10 +2181,10 @@ mod tests {
         let mut rig = Rig::new(cfg, 4);
 
         assert_eq!(rig.frame(right(touch((0.6, -0.6)))), CastAction::None);
-        assert_eq!(rig.sm.right.hovered_spell_index(), Some(0));
+        assert_eq!(rig.sm.pads.right.hovered_target, Some(Spell(0)));
         assert_eq!(rig.sm.hover_select_spell(), Some(0));
         assert_eq!(rig.frame(right(touch((-0.6, -0.6)))), CastAction::None);
-        assert_eq!(rig.sm.right.hovered_spell_index(), Some(3));
+        assert_eq!(rig.sm.pads.right.hovered_target, Some(Spell(3)));
         assert_eq!(rig.sm.hover_select_spell(), Some(3));
     }
 
@@ -2338,6 +2289,25 @@ mod tests {
             let _ = rig.frame(pads(touch(EAST).p(0.08), touch(NORTH).p(0.08)));
             assert_eq!(hover_edge(&rig.sm), Some(0), "{right_pad:?}");
         }
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn config_assignments_index_the_flat_pad_role_fields_by_side() {
+        let mut cfg = StateConfig {
+            left_pad_assignment: PadAssignment::Consumables,
+            right_pad_assignment: PadAssignment::Spells,
+            ..StateConfig::default()
+        };
+        assert_eq!(
+            cfg.assignments(),
+            PerPad { left: PadAssignment::Consumables, right: PadAssignment::Spells }
+        );
+
+        *cfg.assignment_mut(Left) = PadAssignment::Disabled;
+        *cfg.assignment_mut(Right) = PadAssignment::Hardswaps;
+        assert_eq!(cfg.left_pad_assignment, PadAssignment::Disabled);
+        assert_eq!(cfg.right_pad_assignment, PadAssignment::Hardswaps);
     }
 
     // Bugs caught: 0, False positives: 0
@@ -2451,7 +2421,7 @@ mod tests {
                 rig.frame(right(click(NORTH).p(1.05))),
                 Inject(press(Right, Spell(0)).lock_engaged())
             );
-            assert!(rig.sm.right.is_charge_locked);
+            assert!(rig.sm.pads.right.is_charge_locked);
 
             // Lift thumb immediately; charge must remain latched for ~1000ms regardless of FPS.
             let mut held_ms = 0.0_f32;
@@ -2466,7 +2436,7 @@ mod tests {
                 (held_ms - 1000.0).abs() <= dt_ms + 1.0,
                 "dt_ms={dt_ms}: expected ~1000ms hold, got {held_ms}ms"
             );
-            assert!(!rig.sm.right.is_charge_locked);
+            assert!(!rig.sm.pads.right.is_charge_locked);
             assert_eq!(rig.sm.active_charge_progress(), 0.0);
         }
     }
@@ -2489,7 +2459,7 @@ mod tests {
         // Escalate into Stage 2 on tick 9 (elapsed = 450ms) -> locks in-flight cast with NO
         // release gap.
         assert_eq!(rig.frame(stage2), Inject(hold(Right, Spell(0)).lock_engaged()));
-        assert!(rig.sm.right.is_charge_locked);
+        assert!(rig.sm.pads.right.is_charge_locked);
 
         // Lift immediately; should only hold for the remaining ~550ms (10 ticks x 50ms ->
         // elapsed 950ms, then ends at 1000ms).
@@ -2502,7 +2472,7 @@ mod tests {
             assert!(remaining_ticks < 30);
         }
         assert_eq!(remaining_ticks, 10);
-        assert!(!rig.sm.right.is_charge_locked);
+        assert!(!rig.sm.pads.right.is_charge_locked);
     }
 
     // Bugs caught: 0, False positives: 0
@@ -2512,7 +2482,7 @@ mod tests {
 
         // Spell 1 is NOT chargeable -> must NOT latch full-charge hold.
         assert_eq!(rig.frame(right(click(EAST).p(1.20))), Inject(press(Right, Spell(1))));
-        assert!(!rig.sm.right.is_charge_locked);
+        assert!(!rig.sm.pads.right.is_charge_locked);
         assert_eq!(rig.frame(lifted()), Inject(hold(Right, Spell(1))));
         // Releases cleanly after min_cast_pulse_frames (2).
         assert_eq!(rig.frame(lifted()), CastAction::None);
@@ -2550,7 +2520,7 @@ mod tests {
 
         // Opening a menu immediately cancels the latched hold.
         assert_eq!(rig.frame_disabled(lifted()), CastAction::None);
-        assert!(!rig.sm.right.is_charge_locked);
+        assert!(!rig.sm.pads.right.is_charge_locked);
         assert_eq!(rig.frame(lifted()), CastAction::None);
         // The cancel leaves nothing behind: a new hard press latches again.
         assert_eq!(
@@ -2566,7 +2536,7 @@ mod tests {
         // every charge flag clears, and reconnecting with the thumb lifted casts nothing.
         let mut rig = rig_with_latched_north();
         let hard_north = right(click(NORTH).p(1.10));
-        assert!(rig.sm.right.is_charge_locked);
+        assert!(rig.sm.pads.right.is_charge_locked);
         assert_eq!(rig.frame(hard_north), Inject(hold(Right, Spell(0)).locked()));
         assert!(rig.sm.active_charge_progress() > 0.0);
 
@@ -2574,7 +2544,7 @@ mod tests {
             rig.frame(TouchpadState { connected: false, ..hard_north }),
             CastAction::None
         );
-        assert!(!rig.sm.left.is_charge_locked && !rig.sm.right.is_charge_locked);
+        assert!(!rig.sm.pads.left.is_charge_locked && !rig.sm.pads.right.is_charge_locked);
         assert_eq!(rig.sm.active_charge_progress(), 0.0);
         for _ in 0..3 {
             assert_eq!(rig.frame(lifted()), CastAction::None);
@@ -2613,7 +2583,8 @@ mod tests {
             if let Inject(i) = rig.frame(frame)
                 && i.is_new_press
             {
-                fired.push(i.spell_index().unwrap());
+                let Spell(index) = i.target else { panic!("not a spell: {i:?}") };
+                fired.push(index);
             }
         }
         fired
@@ -2711,21 +2682,21 @@ mod tests {
 
         // Resting in deadzone does not cross a zone.
         let _ = rig.frame(right(touch(CENTER)));
-        assert!(!rig.sm.right.zone_crossed);
+        assert!(!rig.sm.pads.right.zone_crossed);
 
         // Moving into North crosses a zone once; staying stationary does not re-emit.
         let _ = rig.frame(right(touch(NORTH)));
-        assert!(rig.sm.right.zone_crossed);
+        assert!(rig.sm.pads.right.zone_crossed);
         let _ = rig.frame(right(touch(NORTH)));
-        assert!(!rig.sm.right.zone_crossed);
+        assert!(!rig.sm.pads.right.zone_crossed);
 
         // Moving into center deadzone while still touching crosses; lifting off does not.
         let _ = rig.frame(right(touch(CENTER)));
-        assert!(rig.sm.right.zone_crossed);
+        assert!(rig.sm.pads.right.zone_crossed);
         let _ = rig.frame(right(touch(EAST)));
-        assert!(rig.sm.right.zone_crossed);
+        assert!(rig.sm.pads.right.zone_crossed);
         let _ = rig.frame(lifted());
-        assert!(!rig.sm.right.zone_crossed);
+        assert!(!rig.sm.pads.right.zone_crossed);
     }
 
     // Bugs caught: 0, False positives: 0
@@ -2734,7 +2705,7 @@ mod tests {
         let mut rig = Rig::new(test_base_cfg(), 4);
 
         let _ = rig.frame_disabled(right(touch(NORTH)));
-        assert!(!rig.sm.right.zone_crossed);
+        assert!(!rig.sm.pads.right.zone_crossed);
     }
 
     // Bugs caught: 0, False positives: 0
@@ -2742,8 +2713,7 @@ mod tests {
     fn frame_haptic_successful_cast_cues_outrank_hover_ticks() {
         // select_frame_haptic precedence: ChargeLock > CastClick > BlockedSoft > HoverTick.
         let both_crossed = FrameHapticInput {
-            left_zone_crossed: true,
-            right_zone_crossed: true,
+            zone_crossed: PerPad { left: true, right: true },
             ..haptics_on()
         };
         let succeeded = |intent, base| {
@@ -2762,7 +2732,10 @@ mod tests {
         assert_eq!(
             succeeded(
                 press(Right, Spell(0)).lock_engaged(),
-                FrameHapticInput { right_zone_crossed: true, ..haptics_on() }
+                FrameHapticInput {
+                    zone_crossed: PerPad { left: false, right: true },
+                    ..haptics_on()
+                }
             ),
             Some((Right, HapticEvent::ChargeLock))
         );
@@ -2795,18 +2768,20 @@ mod tests {
     #[test]
     fn frame_haptic_hover_ticks_follow_primary_pad_and_honor_toggles() {
         let both_crossed = FrameHapticInput {
-            left_zone_crossed: true,
-            right_zone_crossed: true,
+            zone_crossed: PerPad { left: true, right: true },
             ..haptics_on()
         };
 
         assert_eq!(select_frame_haptic(both_crossed), Some((Right, HapticEvent::HoverTick)));
         assert_eq!(
-            select_frame_haptic(FrameHapticInput { primary_pad: Some(Left), ..both_crossed }),
+            select_frame_haptic(FrameHapticInput { primary_pad: Left, ..both_crossed }),
             Some((Left, HapticEvent::HoverTick))
         );
         assert_eq!(
-            select_frame_haptic(FrameHapticInput { left_zone_crossed: true, ..haptics_on() }),
+            select_frame_haptic(FrameHapticInput {
+                zone_crossed: PerPad { left: true, right: false },
+                ..haptics_on()
+            }),
             Some((Left, HapticEvent::HoverTick))
         );
         assert_eq!(
@@ -2850,7 +2825,7 @@ mod tests {
         // With only 1 attuned spell and Slot 1 locked, the wheel stays cleanly empty/inert.
         rig.spells = 1;
         assert_eq!(rig.frame(right(click(NORTH))), CastAction::None);
-        assert_eq!(rig.sm.right.hovered_spell_index(), None);
+        assert_eq!(rig.sm.pads.right.hovered_target, None);
         assert_eq!(rig.sm.active_hover_spell(), None);
     }
 
@@ -3005,9 +2980,9 @@ mod tests {
         let mut rig = Rig::new(heavy_slot2_wheel_cfg(), 5);
 
         let _ = rig.frame(right(touch(NORTH)));
-        assert_eq!(rig.sm.right.hovered_spell_index(), Some(0));
+        assert_eq!(rig.sm.pads.right.hovered_target, Some(Spell(0)));
         let _ = rig.frame(right(touch(EAST)));
-        assert_eq!(rig.sm.right.hovered_spell_index(), Some(2));
+        assert_eq!(rig.sm.pads.right.hovered_target, Some(Spell(2)));
     }
 
     // Bugs caught: 0, False positives: 0
@@ -3016,14 +2991,14 @@ mod tests {
         let mut rig = Rig::new(heavy_slot2_wheel_cfg(), 6);
         // Only Slot 2 is excluded at first, so the Slot 1 lock turns on under a pad in use.
         let _ = rig.frame(right(touch(NORTH)));
-        assert_eq!(rig.sm.right.hovered_spell_index(), Some(0));
+        assert_eq!(rig.sm.pads.right.hovered_target, Some(Spell(0)));
 
         // With BOTH Slot 1 and Slot 2 excluded, 6 spells -> Right pad has [2, 3, 4, 5].
         rig.cfg.lock_slot1_default_spell = true;
         let _ = rig.frame(right(touch(NORTH)));
-        assert_eq!(rig.sm.right.hovered_spell_index(), Some(2));
+        assert_eq!(rig.sm.pads.right.hovered_target, Some(Spell(2)));
         let _ = rig.frame(right(touch(EAST)));
-        assert_eq!(rig.sm.right.hovered_spell_index(), Some(3));
+        assert_eq!(rig.sm.pads.right.hovered_target, Some(Spell(3)));
     }
 
     /// Idle `HeavySlot2Input` for an eligible catalyst with 5 attuned spells, Slot 2 at raw slot
@@ -3360,8 +3335,7 @@ mod tests {
 
         // Light touch on North (p=0.10) previews item 1 without activating.
         assert_eq!(rig.frame(left(touch(NORTH).p(0.10))), CastAction::None);
-        assert_eq!(rig.sm.left.hovered_consumable_index(), Some(1));
-        assert_eq!(rig.sm.left.hovered_spell_index(), None);
+        assert_eq!(rig.sm.pads.left.hovered_target, Some(Consumable(1)));
         assert_eq!(rig.sm.active_hover_consumable(), Some(1));
 
         // Hard press past Stage 2 threshold (p=0.95 >= 0.40) triggers a single tap pulse
@@ -3369,8 +3343,8 @@ mod tests {
         // stays held down.
         let hard = left(click(NORTH).p(0.95));
         assert_eq!(rig.frame(hard), Inject(press(Left, Consumable(1))));
-        assert!(!rig.sm.left.effective_charge_pressed);
-        assert!(!rig.sm.left.is_charge_locked);
+        assert!(!rig.sm.pads.left.effective_charge_pressed);
+        assert!(!rig.sm.pads.left.is_charge_locked);
         assert_eq!(rig.frame(hard), Inject(hold(Left, Consumable(1))));
         // Frame 3 while still holding click -> pulse ends cleanly (no held repeat!).
         assert_eq!(rig.frame(hard), CastAction::None);
@@ -3500,9 +3474,9 @@ mod tests {
 
         let action = rig.frame(pads(touch(NORTH).p(0.2), click(NORTH).p(0.9)));
         assert_eq!(action, CastAction::None);
-        assert!(rig.sm.left.zone_crossed);
-        assert!(!rig.sm.right.zone_crossed);
-        assert_eq!(rig.sm.right.hovered_target, None);
+        assert!(rig.sm.pads.left.zone_crossed);
+        assert!(!rig.sm.pads.right.zone_crossed);
+        assert_eq!(rig.sm.pads.right.hovered_target, None);
         assert_eq!(
             select_frame_haptic(rig.haptic_input(action, Left)),
             Some((Left, HapticEvent::HoverTick))
@@ -3524,7 +3498,7 @@ mod tests {
             rig.frame(pads(click(NORTH).p(0.5), click(NORTH).p(0.5))),
             Inject(press(Left, Consumable(0)))
         );
-        assert_eq!(rig.sm.right.hovered_consumable_index(), Some(4));
+        assert_eq!(rig.sm.pads.right.hovered_target, Some(Consumable(4)));
         // The losing overflow click is dropped, not queued behind the winning pulse: nothing
         // fires on the frame the pulse ends or on the one after it.
         assert_eq!(rig.frame(lifted()), Inject(hold(Left, Consumable(0))));
@@ -3548,12 +3522,12 @@ mod tests {
             rig.frame(right(click(NORTH).p(0.90))),
             Inject(press(Right, Spell(0)).lock_engaged())
         );
-        assert!(rig.sm.right.is_charge_locked);
+        assert!(rig.sm.pads.right.is_charge_locked);
 
         let left_interrupt = pads(click(EAST).p(0.50), click(NORTH).p(0.90));
         // Frame 1: 1-frame release gap cancels spell charge and queues consumable.
         assert_eq!(rig.frame(left_interrupt), CastAction::None);
-        assert!(!rig.sm.right.is_charge_locked);
+        assert!(!rig.sm.pads.right.is_charge_locked);
         // Frame 2: queued consumable fires cleanly.
         assert_eq!(rig.frame(left_interrupt), Inject(press(Left, Consumable(1))));
     }
@@ -3586,7 +3560,7 @@ mod tests {
             let mut rig = Rig::new(match_pad_hardswap_cfg(), 4).consumables(4).weapons(8);
             // Light touch previews without swapping.
             assert_eq!(rig.frame(right(touch(NORTH).p(0.10))), CastAction::None);
-            assert_eq!(rig.sm.right.hovered_hardswap_index(), Some(0));
+            assert_eq!(rig.sm.pads.right.hovered_target, Some(right_hand_weapon0));
 
             // Heavy press past Stage 2 executes a crisp single Hardswap to Right Hand with NO
             // charge lock.
@@ -3634,18 +3608,19 @@ mod tests {
         // falls back to Click (both soft-press and hardware click) and executes cleanly!
         let mut rig = Rig::new(hover_only_hardswap_cfg(), 4).consumables(4).weapons(6);
         let right_click = click(EAST).p(0.80);
+        let left_hand_weapon1 = Hardswap { weapon_index: 1, is_right_hand: false };
 
         // Spells pad updates hover_select_spell(1) without casting; light touch on Hardswaps
         // previews only.
         assert_eq!(rig.frame(pads(touch(EAST).p(0.08), right_click)), CastAction::None);
         assert_eq!(rig.sm.hover_select_spell(), Some(1));
-        assert_eq!(rig.sm.left.hovered_hardswap_index(), Some(1));
+        assert_eq!(rig.sm.pads.left.hovered_target, Some(left_hand_weapon1));
 
         // Soft-press on Left Hardswaps pad executes weapon 1 into Active Left Hand even in
         // HoverOnly!
         assert_eq!(
             rig.frame(pads(touch(EAST).p(0.25), right_click)),
-            Inject(press(Left, Hardswap { weapon_index: 1, is_right_hand: false }))
+            Inject(press(Left, left_hand_weapon1))
         );
     }
 

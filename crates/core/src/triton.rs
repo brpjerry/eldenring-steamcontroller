@@ -7,7 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::layout::PadSide;
+use crate::layout::{PadSide, PerPad};
 use crate::state::{PadSample, TouchpadState};
 
 pub const VALVE_VENDOR_ID: u16 = 0x28de;
@@ -301,16 +301,14 @@ fn parse_triton_pads(buttons: u32, data: &[u8], pad_offset: usize) -> ParsedRepo
     let right_touched = (buttons & TRITON_RIGHT_TOUCHPAD_TOUCH) != 0;
     let right_clicked = (buttons & TRITON_RIGHT_TOUCHPAD_CLICK) != 0;
 
+    let left =
+        PadSample::from_triton_raw(left_touched, left_clicked, left_x, left_y, left_pressure);
+    let right =
+        PadSample::from_triton_raw(right_touched, right_clicked, right_x, right_y, right_pressure);
+
     ParsedReport::State(TouchpadState {
         connected: true,
-        left: PadSample::from_triton_raw(left_touched, left_clicked, left_x, left_y, left_pressure),
-        right: PadSample::from_triton_raw(
-            right_touched,
-            right_clicked,
-            right_x,
-            right_y,
-            right_pressure,
-        ),
+        pads: PerPad { left, right },
         back_paddles: BackPaddles {
             l4: (buttons & TRITON_BUTTON_L4) != 0,
             l5: (buttons & TRITON_BUTTON_L5) != 0,
@@ -386,8 +384,10 @@ fn parse_legacy_valve_report(data: &[u8]) -> ParsedReport {
     };
     ParsedReport::State(TouchpadState {
         connected: true,
-        left: pad(LEGACY_LEFT_PAD_TOUCH, LEGACY_LEFT_PAD_CLICK, 16, left_pressure),
-        right: pad(LEGACY_RIGHT_PAD_TOUCH, LEGACY_RIGHT_PAD_CLICK, 20, right_pressure),
+        pads: PerPad {
+            left: pad(LEGACY_LEFT_PAD_TOUCH, LEGACY_LEFT_PAD_CLICK, 16, left_pressure),
+            right: pad(LEGACY_RIGHT_PAD_TOUCH, LEGACY_RIGHT_PAD_CLICK, 20, right_pressure),
+        },
         back_paddles,
         raw_buttons: buttons_lo,
     })
@@ -476,8 +476,7 @@ mod tests {
 
         match parse_report(PID_TRITON_PUCK, &pkt) {
             ParsedReport::State(TouchpadState {
-                left,
-                right,
+                pads: PerPad { left, right },
                 back_paddles,
                 raw_buttons,
                 ..
@@ -595,7 +594,7 @@ mod tests {
             [(PID_SC1_DONGLE, 1, [0.0, 0.0]), (PID_STEAM_DECK, 9, [0.5, 1.0])]
         {
             match parse_report(pid, &legacy(report_type)) {
-                ParsedReport::State(TouchpadState { left, right, .. }) => {
+                ParsedReport::State(TouchpadState { pads: PerPad { left, right }, .. }) => {
                     assert!(left.touched && left.clicked, "type {report_type}");
                     assert!(right.touched && !right.clicked, "type {report_type}");
                     assert!((left.x - 0.5).abs() < 1e-3 && (left.y - 0.5).abs() < 1e-3);
@@ -611,7 +610,7 @@ mod tests {
         let mut right_click = legacy(1);
         right_click[8..12].copy_from_slice(&(1u32 << 18).to_le_bytes());
         match parse_report(PID_SC1_DONGLE, &right_click) {
-            ParsedReport::State(TouchpadState { left, right, .. }) => {
+            ParsedReport::State(TouchpadState { pads: PerPad { left, right }, .. }) => {
                 assert!(right.clicked && !right.touched && !left.clicked && !left.touched);
             }
             other => panic!("expected SC1 State, got {other:?}"),
@@ -646,7 +645,7 @@ mod tests {
         pkt[24..26].copy_from_slice(&(16384u16).to_le_bytes());
 
         match parse_report(PID_TRITON_PUCK, &pkt) {
-            ParsedReport::State(TouchpadState { left, .. }) => {
+            ParsedReport::State(TouchpadState { pads: PerPad { left, .. }, .. }) => {
                 assert!(left.touched);
                 assert!(left.clicked);
                 assert!(left.x.abs() < 0.001);
@@ -669,7 +668,7 @@ mod tests {
         pkt[27..29].copy_from_slice(&(32767i16).to_le_bytes()); // North -> y = -1.0
 
         match parse_report(PID_TRITON_PUCK, &pkt) {
-            ParsedReport::State(TouchpadState { right, .. }) => {
+            ParsedReport::State(TouchpadState { pads: PerPad { right, .. }, .. }) => {
                 assert!(right.touched);
                 assert!(right.y < -0.99);
             }

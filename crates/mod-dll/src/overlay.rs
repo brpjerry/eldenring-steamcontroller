@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use er_sc_core::{
     BackPaddle, CastHand, HapticEvent, HardswapHand, MAX_FULL_CHARGE_HOLD_MS, MAX_HARDSWAP_WEAPONS,
     MAX_PRESSURE, MAX_PRIMARY_PAD_CONSUMABLES, MAX_PRIMARY_PAD_SPELLS, MIN_FULL_CHARGE_HOLD_MS,
-    PadAssignment, PadCategory, PadOverlayActivity, PadSample, PadSide, PadZoneSpec, TriggerMode,
+    PadAssignment, PadCategory, PadOverlayActivity, PadSide, PadZoneSpec, PerPad, TriggerMode,
     ZoneGeometry, clamp_to_rounded_square, clamp_wheel_center_to_viewport,
     compute_banner_placement, compute_icon_layout, dynamic_zones, ease_out_fade_alpha,
     pad_consumable_indices, pad_hardswap_indices, pad_spell_indices, preferred_pad_for_category,
@@ -62,11 +62,9 @@ pub struct SpellWheelOverlay {
     font_init_height: f32,
     prev_toggle_down: bool,
     prev_settings_open: bool,
-    prev_left_touched: bool,
-    prev_right_touched: bool,
+    prev_touched: PerPad<bool>,
     touch_seq_counter: u64,
-    left_touch_seq: u64,
-    right_touch_seq: u64,
+    touch_seq: PerPad<u64>,
     preview_category: Option<PadCategory>,
     /// Optional hand override while previewing Hardswaps anchor sliders (`Some(true)` = RH,
     /// `Some(false)` = LH) so dragging either weapon anchor previews that exact hand's slot.
@@ -89,11 +87,9 @@ impl SpellWheelOverlay {
             font_init_height: 1080.0,
             prev_toggle_down: false,
             prev_settings_open: false,
-            prev_left_touched: false,
-            prev_right_touched: false,
+            prev_touched: PerPad::default(),
             touch_seq_counter: 0,
-            left_touch_seq: 0,
-            right_touch_seq: 0,
+            touch_seq: PerPad::default(),
             preview_category: None,
             preview_hardswap_right: None,
             first_mousemove_packed: AtomicU64::new(NO_MOUSEMOVE_SENTINEL),
@@ -247,8 +243,8 @@ impl ImguiRenderLoop for SpellWheelOverlay {
         let mut icon_ids = Vec::new();
         if let Ok(snap) = self.shared.hud.lock() {
             let reserve_slot2 = slot2_reserved_for_heavy(&cfg, &snap);
-            for side in [PadSide::Right, PadSide::Left] {
-                let Some(category) = cfg.state.pad_assignment(side).category() else {
+            for side in PadSide::BOTH {
+                let Some(category) = cfg.state.assignments()[side].category() else {
                     continue;
                 };
                 for idx in pad_slot_indices(side, category, &cfg, &snap, reserve_slot2) {
@@ -278,16 +274,16 @@ impl ImguiRenderLoop for SpellWheelOverlay {
             Err(_) => return,
         };
 
-        if snap.left_sample.touched && !self.prev_left_touched {
-            self.touch_seq_counter = self.touch_seq_counter.wrapping_add(1);
-            self.left_touch_seq = self.touch_seq_counter;
+        // Left before Right: when both pads are first touched on the same frame, Right gets the
+        // later sequence number.
+        for side in [PadSide::Left, PadSide::Right] {
+            let touched = snap.pads[side].state.sample.touched;
+            if touched && !self.prev_touched[side] {
+                self.touch_seq_counter = self.touch_seq_counter.wrapping_add(1);
+                self.touch_seq[side] = self.touch_seq_counter;
+            }
+            self.prev_touched[side] = touched;
         }
-        if snap.right_sample.touched && !self.prev_right_touched {
-            self.touch_seq_counter = self.touch_seq_counter.wrapping_add(1);
-            self.right_touch_seq = self.touch_seq_counter;
-        }
-        self.prev_left_touched = snap.left_sample.touched;
-        self.prev_right_touched = snap.right_sample.touched;
 
         let mut settings_open = self.shared.settings_open.load(Ordering::Acquire);
 
@@ -362,20 +358,17 @@ impl SpellWheelOverlay {
         // currently active pure catalyst.
         let reserve_slot2 = slot2_reserved_for_heavy(cfg, snap);
 
+        let assignments = cfg.state.assignments();
         if cfg.overlay.always_show {
-            for side in [PadSide::Right, PadSide::Left] {
-                let assignment = cfg.state.pad_assignment(side);
-                let Some(category) = assignment.category() else {
+            for side in PadSide::BOTH {
+                let Some(category) = assignments[side].category() else {
                     continue;
                 };
                 let slot_indices = pad_slot_indices(side, category, cfg, snap, reserve_slot2);
                 if slot_indices.is_empty() && !force_preview {
                     continue;
                 }
-                let (anchor_x, anchor_y) = match side {
-                    PadSide::Right => (cfg.overlay.right_anchor_x, cfg.overlay.right_anchor_y),
-                    PadSide::Left => (cfg.overlay.left_anchor_x, cfg.overlay.left_anchor_y),
-                };
+                let [anchor_x, anchor_y] = cfg.overlay.pad_anchors()[side];
                 let alpha = cfg.overlay.opacity.clamp(0.0, 1.0);
                 if alpha > 0.01 {
                     let center = [disp_w * anchor_x, disp_h * anchor_y];
@@ -403,61 +396,30 @@ impl SpellWheelOverlay {
         // Tap-to-show mode: render at most one pad at a time, anchored at its own category's
         // stock bottom-left HUD slot (Top Spell slot vs Bottom Quick Item slot) so adjacent
         // wheels never collide.
-        let r_slots = cfg
-            .state
-            .right_pad_assignment
-            .category()
-            .map(|cat| pad_slot_indices(PadSide::Right, cat, cfg, snap, reserve_slot2))
-            .unwrap_or_default();
-        let l_slots = cfg
-            .state
-            .left_pad_assignment
-            .category()
-            .map(|cat| pad_slot_indices(PadSide::Left, cat, cfg, snap, reserve_slot2))
-            .unwrap_or_default();
+        let slots = PerPad::from_fn(|side| {
+            assignments[side]
+                .category()
+                .map(|cat| pad_slot_indices(side, cat, cfg, snap, reserve_slot2))
+                .unwrap_or_default()
+        });
         let base_opacity = cfg.overlay.opacity.clamp(0.0, 1.0);
-        let acting_on = |side: PadSide| match cfg.state.pad_assignment(side).category() {
-            Some(PadCategory::Spells) => snap.active_cast.is_some_and(|(p, _)| p == side),
-            Some(PadCategory::Consumables) => snap.active_item.is_some_and(|(p, _)| p == side),
-            Some(PadCategory::Hardswaps) => snap.active_hardswap.is_some_and(|(p, _)| p == side),
-            None => false,
-        };
-        let right_acting = acting_on(PadSide::Right);
-        let left_acting = acting_on(PadSide::Left);
-        let right_activity = PadOverlayActivity {
-            has_items: !r_slots.is_empty(),
-            touched: snap.right_sample.touched,
-            acting: right_acting,
-            fade_alpha: if force_preview {
-                0.0
-            } else {
-                compute_pad_alpha(
-                    snap.right_sample.touched,
-                    snap.last_right_touch,
-                    fade_dur,
-                    false,
-                    base_opacity,
-                )
-            },
-            last_touch_seq: self.right_touch_seq,
-        };
-        let left_activity = PadOverlayActivity {
-            has_items: !l_slots.is_empty(),
-            touched: snap.left_sample.touched,
-            acting: left_acting,
-            fade_alpha: if force_preview {
-                0.0
-            } else {
-                compute_pad_alpha(
-                    snap.left_sample.touched,
-                    snap.last_left_touch,
-                    fade_dur,
-                    false,
-                    base_opacity,
-                )
-            },
-            last_touch_seq: self.left_touch_seq,
-        };
+        let activity = PerPad::from_fn(|side| {
+            let pad = &snap.pads[side];
+            let touched = pad.state.sample.touched;
+            PadOverlayActivity {
+                has_items: !slots[side].is_empty(),
+                touched,
+                acting: assignments[side]
+                    .category()
+                    .is_some_and(|cat| snap.acting_slot(side, cat).is_some()),
+                fade_alpha: if force_preview {
+                    0.0
+                } else {
+                    compute_pad_alpha(touched, pad.last_touch, fade_dur, false, base_opacity)
+                },
+                last_touch_seq: self.touch_seq[side],
+            }
+        });
 
         let preview_pad = self
             .preview_category
@@ -471,51 +433,31 @@ impl SpellWheelOverlay {
                     } else {
                         PadSide::Left
                     };
-                    if cfg.state.pad_assignment(target_side).category()
-                        == Some(PadCategory::Hardswaps)
-                    {
+                    if assignments[target_side].category() == Some(PadCategory::Hardswaps) {
                         return Some(target_side);
                     }
                 }
-                preferred_pad_for_category(
-                    cfg.state.left_pad_assignment,
-                    cfg.state.right_pad_assignment,
-                    cat,
-                )
+                preferred_pad_for_category(assignments, cat)
             })
             .or_else(|| cfg.state.primary_spell_pad())
             .or_else(|| {
-                if !cfg.state.right_pad_assignment.is_disabled() {
-                    Some(PadSide::Right)
-                } else if !cfg.state.left_pad_assignment.is_disabled() {
-                    Some(PadSide::Left)
-                } else {
-                    None
-                }
+                PadSide::BOTH
+                    .into_iter()
+                    .find(|&side| !assignments[side].is_disabled())
             });
 
-        let chosen = select_shared_overlay_pad(
-            cfg.state.left_pad_assignment,
-            cfg.state.right_pad_assignment,
-            left_activity,
-            right_activity,
-            base_opacity,
-        )
-        .or_else(|| {
-            force_preview
-                .then_some(preview_pad)
-                .flatten()
-                .map(|pad| (pad, base_opacity))
-        });
+        let chosen =
+            select_shared_overlay_pad(assignments, activity, base_opacity).or_else(|| {
+                force_preview
+                    .then_some(preview_pad)
+                    .flatten()
+                    .map(|pad| (pad, base_opacity))
+            });
 
         if let Some((side, alpha)) = chosen
             && alpha > 0.01
-            && let Some(category) = cfg.state.pad_assignment(side).category()
+            && let Some(category) = assignments[side].category()
         {
-            let slot_indices = match side {
-                PadSide::Right => r_slots.as_slice(),
-                PadSide::Left => l_slots.as_slice(),
-            };
             let (anchor_x, anchor_y) = match category {
                 PadCategory::Spells => (cfg.overlay.spell_anchor_x, cfg.overlay.spell_anchor_y),
                 PadCategory::Consumables => (
@@ -544,7 +486,7 @@ impl SpellWheelOverlay {
                 banner_font,
                 side,
                 category,
-                slot_indices,
+                &slots[side],
                 cfg,
                 snap,
                 center,
@@ -599,50 +541,37 @@ impl SpellWheelOverlay {
                 ui.separator();
 
                 ui.text("Pad Setup");
-                if let Some(_combo) =
-                    ui.begin_combo("Right Pad", cfg.state.right_pad_assignment.label())
-                {
-                    for role in PadAssignment::ALL {
-                        let selected = cfg.state.right_pad_assignment == role;
-                        if ui.selectable_config(role.label()).selected(selected).build() {
-                            cfg.state.right_pad_assignment = role;
-                            if let Some(cat) = role.category() {
-                                self.preview_category = Some(cat);
+                for side in PadSide::BOTH {
+                    let assignment = cfg.state.assignment_mut(side);
+                    if let Some(_combo) =
+                        ui.begin_combo(format!("{} Pad", side.label()), assignment.label())
+                    {
+                        for role in PadAssignment::ALL {
+                            let selected = *assignment == role;
+                            if ui.selectable_config(role.label()).selected(selected).build() {
+                                *assignment = role;
+                                if let Some(cat) = role.category() {
+                                    self.preview_category = Some(cat);
+                                }
+                                *dirty = true;
                             }
-                            *dirty = true;
-                        }
-                    }
-                }
-                if let Some(_combo) =
-                    ui.begin_combo("Left Pad", cfg.state.left_pad_assignment.label())
-                {
-                    for role in PadAssignment::ALL {
-                        let selected = cfg.state.left_pad_assignment == role;
-                        if ui.selectable_config(role.label()).selected(selected).build() {
-                            cfg.state.left_pad_assignment = role;
-                            if let Some(cat) = role.category() {
-                                self.preview_category = Some(cat);
-                            }
-                            *dirty = true;
                         }
                     }
                 }
 
+                let assignments = cfg.state.assignments();
+                let has_role = |role| assignments.left == role || assignments.right == role;
                 let has_spells = cfg.state.has_category(PadCategory::Spells);
-                let has_spell_primary = cfg.state.left_pad_assignment == PadAssignment::Spells
-                    || cfg.state.right_pad_assignment == PadAssignment::Spells;
+                let has_spell_primary = has_role(PadAssignment::Spells);
                 let has_spell_overflow = cfg.state.has_overflow_for(PadCategory::Spells);
                 let has_consumables = cfg.state.has_category(PadCategory::Consumables);
-                let has_consumable_primary = cfg.state.left_pad_assignment
-                    == PadAssignment::Consumables
-                    || cfg.state.right_pad_assignment == PadAssignment::Consumables;
+                let has_consumable_primary = has_role(PadAssignment::Consumables);
                 let has_consumable_overflow = cfg.state.has_overflow_for(PadCategory::Consumables);
                 let has_hardswaps = cfg.state.has_category(PadCategory::Hardswaps);
-                let has_hardswap_primary = cfg.state.left_pad_assignment == PadAssignment::Hardswaps
-                    || cfg.state.right_pad_assignment == PadAssignment::Hardswaps;
+                let has_hardswap_primary = has_role(PadAssignment::Hardswaps);
                 let has_hardswap_overflow = cfg.state.has_overflow_for(PadCategory::Hardswaps);
-                let any_pad_enabled = !cfg.state.left_pad_assignment.is_disabled()
-                    || !cfg.state.right_pad_assignment.is_disabled();
+                let any_pad_enabled =
+                    !assignments.left.is_disabled() || !assignments.right.is_disabled();
 
                 if !any_pad_enabled {
                     let _col = ui.push_style_color(StyleColor::Text, [0.95, 0.78, 0.35, 0.95]);
@@ -906,10 +835,10 @@ impl SpellWheelOverlay {
                         [0.82, 0.76, 0.62, 1.0],
                         format!(
                             "Pressure  R: {:.2} (peak {:.2})  |  L: {:.2} (peak {:.2})",
-                            snap.right_sample.pressure,
-                            snap.right_peak_pressure,
-                            snap.left_sample.pressure,
-                            snap.left_peak_pressure,
+                            snap.pads.right.state.sample.pressure,
+                            snap.pads.right.peak_pressure,
+                            snap.pads.left.state.sample.pressure,
+                            snap.pads.left.peak_pressure,
                         ),
                     );
                     ui.same_line();
@@ -942,29 +871,17 @@ impl SpellWheelOverlay {
                     {
                         *dirty = true;
                     }
-                    if ui.small_button("Test Left") {
-                        self.shared.send_haptic(
-                            PadSide::Left,
-                            HapticEvent::CastClick,
-                            cfg.haptic_strength,
-                            None,
-                        );
+                    for side in [PadSide::Left, PadSide::Right] {
+                        if ui.small_button(format!("Test {}", side.label())) {
+                            let strength = cfg.haptic_strength;
+                            self.shared.send_haptic(side, HapticEvent::CastClick, strength, None);
+                        }
+                        ui.same_line();
                     }
-                    ui.same_line();
-                    if ui.small_button("Test Right") {
-                        self.shared.send_haptic(
-                            PadSide::Right,
-                            HapticEvent::CastClick,
-                            cfg.haptic_strength,
-                            None,
-                        );
-                    }
-                    ui.same_line();
-                    ui.text_colored(haptics_col, &snap.diag.hid_haptics_status);
                 } else {
                     ui.same_line();
-                    ui.text_colored(haptics_col, &snap.diag.hid_haptics_status);
                 }
+                ui.text_colored(haptics_col, &snap.diag.hid_haptics_status);
 
                 ui.separator();
                 ui.text("Movement (Split Sprint / Dodge)");
@@ -1044,36 +961,20 @@ impl SpellWheelOverlay {
                     *dirty = true;
                 }
                 if cfg.overlay.always_show {
-                    if !cfg.state.right_pad_assignment.is_disabled() {
-                        if ui
-                            .slider_config("Right Anchor X", 0.020, 0.980)
-                            .display_format("%.3f")
-                            .build(&mut cfg.overlay.right_anchor_x)
-                        {
-                            *dirty = true;
+                    for side in PadSide::BOTH {
+                        if assignments[side].is_disabled() {
+                            continue;
                         }
-                        if ui
-                            .slider_config("Right Anchor Y", 0.020, 0.980)
-                            .display_format("%.3f")
-                            .build(&mut cfg.overlay.right_anchor_y)
-                        {
-                            *dirty = true;
-                        }
-                    }
-                    if !cfg.state.left_pad_assignment.is_disabled() {
-                        if ui
-                            .slider_config("Left Anchor X", 0.020, 0.980)
-                            .display_format("%.3f")
-                            .build(&mut cfg.overlay.left_anchor_x)
-                        {
-                            *dirty = true;
-                        }
-                        if ui
-                            .slider_config("Left Anchor Y", 0.020, 0.980)
-                            .display_format("%.3f")
-                            .build(&mut cfg.overlay.left_anchor_y)
-                        {
-                            *dirty = true;
+                        let anchor = cfg.overlay.pad_anchor_mut(side);
+                        for (axis, value) in ["X", "Y"].into_iter().zip(anchor) {
+                            let label = format!("{} Anchor {axis}", side.label());
+                            if ui
+                                .slider_config(label, 0.020, 0.980)
+                                .display_format("%.3f")
+                                .build(value)
+                            {
+                                *dirty = true;
+                            }
                         }
                     }
                 } else {
@@ -1138,12 +1039,12 @@ impl SpellWheelOverlay {
                         }
                     }
                     if has_hardswaps {
-                        let targets_rh = [PadSide::Left, PadSide::Right].into_iter().any(|s| {
-                            cfg.state.pad_assignment(s).category() == Some(PadCategory::Hardswaps)
+                        let targets_rh = PadSide::BOTH.into_iter().any(|s| {
+                            assignments[s].category() == Some(PadCategory::Hardswaps)
                                 && cfg.state.hardswap_hand.resolve_is_right_hand(s)
                         });
-                        let targets_lh = [PadSide::Left, PadSide::Right].into_iter().any(|s| {
-                            cfg.state.pad_assignment(s).category() == Some(PadCategory::Hardswaps)
+                        let targets_lh = PadSide::BOTH.into_iter().any(|s| {
+                            assignments[s].category() == Some(PadCategory::Hardswaps)
                                 && !cfg.state.hardswap_hand.resolve_is_right_hand(s)
                         });
                         if targets_rh {
@@ -1235,30 +1136,22 @@ impl SpellWheelOverlay {
                         "FP: {}/{} | Memory Slots: {} | Active Raw Slot: {}",
                         snap.current_fp, snap.max_fp, snap.unlocked_magic_slots, snap.active_raw_slot
                     ));
-                    ui.text(format!(
-                        "R Pad: t={} c={} s2={} lk={} ({:+.2},{:+.2}) p={:.2} pk={:.2} z={:?}",
-                        snap.right_sample.touched as u8,
-                        snap.right_sample.clicked as u8,
-                        snap.right_charge_pressed as u8,
-                        snap.right_charge_locked as u8,
-                        snap.right_sample.x,
-                        snap.right_sample.y,
-                        snap.right_sample.pressure,
-                        snap.right_peak_pressure,
-                        snap.right_hovered_zone,
-                    ));
-                    ui.text(format!(
-                        "L Pad: t={} c={} s2={} lk={} ({:+.2},{:+.2}) p={:.2} pk={:.2} z={:?}",
-                        snap.left_sample.touched as u8,
-                        snap.left_sample.clicked as u8,
-                        snap.left_charge_pressed as u8,
-                        snap.left_charge_locked as u8,
-                        snap.left_sample.x,
-                        snap.left_sample.y,
-                        snap.left_sample.pressure,
-                        snap.left_peak_pressure,
-                        snap.left_hovered_zone,
-                    ));
+                    for side in PadSide::BOTH {
+                        let pad = &snap.pads[side];
+                        ui.text(format!(
+                            "{} Pad: t={} c={} s2={} lk={} ({:+.2},{:+.2}) p={:.2} pk={:.2} z={:?}",
+                            side.letter(),
+                            pad.state.sample.touched as u8,
+                            pad.state.sample.clicked as u8,
+                            pad.state.effective_charge_pressed as u8,
+                            pad.state.is_charge_locked as u8,
+                            pad.state.sample.x,
+                            pad.state.sample.y,
+                            pad.state.sample.pressure,
+                            pad.peak_pressure,
+                            pad.state.hovered_zone,
+                        ));
+                    }
                     ui.text(format!(
                         "Stance: {} | R Wep {} (S:{}/I:{}/W:{}) | L Wep {} (S:{}/I:{}/W:{})",
                         snap.diag.stance.label(),
@@ -1466,8 +1359,7 @@ fn pad_slot_indices(
     match category {
         PadCategory::Spells => pad_spell_indices(
             side,
-            cfg.state.left_pad_assignment,
-            cfg.state.right_pad_assignment,
+            cfg.state.assignments(),
             snap.attuned_spells.len(),
             cfg.state.primary_pad_max_spells,
             cfg.state.lock_slot1_default_spell,
@@ -1475,16 +1367,14 @@ fn pad_slot_indices(
         ),
         PadCategory::Consumables => pad_consumable_indices(
             side,
-            cfg.state.left_pad_assignment,
-            cfg.state.right_pad_assignment,
+            cfg.state.assignments(),
             snap.equipped_consumables.len(),
             cfg.state.primary_pad_max_consumables,
             cfg.state.lock_slot1_default_consumable,
         ),
         PadCategory::Hardswaps => pad_hardswap_indices(
             side,
-            cfg.state.left_pad_assignment,
-            cfg.state.right_pad_assignment,
+            cfg.state.assignments(),
             snap.recent_weapons.len(),
             cfg.state.hardswap_max_weapons,
             cfg.state.primary_pad_max_hardswaps,
@@ -1579,14 +1469,6 @@ fn draw_pad_overlay(
     alpha: f32,
     show_top_pad_badge: bool,
 ) {
-    let sample = match side {
-        PadSide::Left => snap.left_sample,
-        PadSide::Right => snap.right_sample,
-    };
-    let hovered_zone = match side {
-        PadSide::Left => snap.left_hovered_zone,
-        PadSide::Right => snap.right_hovered_zone,
-    };
     let rotate_half_step = match category {
         PadCategory::Spells => cfg.state.rotate_spell_zones_half_step,
         PadCategory::Consumables => cfg.state.rotate_consumable_zones_half_step,
@@ -1605,8 +1487,6 @@ fn draw_pad_overlay(
         &zones,
         cfg,
         snap,
-        sample,
-        hovered_zone,
         center,
         radius,
         scale,
@@ -1627,14 +1507,14 @@ fn draw_trackpad_overlay(
     zones: &[PadZoneSpec],
     cfg: &ModConfig,
     snap: &HudSnapshot,
-    sample: PadSample,
-    hovered_zone: Option<usize>,
     center: [f32; 2],
     half: f32,
     scale: f32,
     alpha: f32,
     show_top_pad_badge: bool,
 ) {
+    let pad = &snap.pads[side].state;
+    let (sample, hovered_zone) = (pad.sample, pad.hovered_zone);
     let corner_ratio = cfg.overlay.pad_corner_ratio.clamp(0.0, 0.5);
     let corner_px = half * 2.0 * corner_ratio;
     let pulse = 0.5 + 0.5 * (ui.time() as f32 * 14.0).sin();
@@ -1747,17 +1627,13 @@ fn draw_trackpad_overlay(
     }
 
     if zones.is_empty() {
-        let side_prefix = match side {
-            PadSide::Right => "R",
-            PadSide::Left => "L",
-        };
-        let assignment = cfg.state.pad_assignment(side);
+        let assignment = cfg.state.assignments()[side];
         let state = if assignment.is_overflow() {
             "overflow"
         } else {
             "empty"
         };
-        let empty_label = format!("{side_prefix} {} ({state})", assignment.short_tag());
+        let empty_label = format!("{} {} ({state})", side.letter(), assignment.short_tag());
         draw_centered_text(
             draw,
             ui,
@@ -1781,6 +1657,7 @@ fn draw_trackpad_overlay(
 
     let hardswap_target_is_right = cfg.state.hardswap_hand.resolve_is_right_hand(side);
     let hardswap_available = snap.diag.hardswap_ready && snap.hardswap_lockout.is_none();
+    let acting_slot = snap.acting_slot(side, category);
 
     // `zones` is built from `slot_indices`, which only holds indices into the snapshot lists,
     // so every zone has a slot; `filter_map` keeps a stale index from panicking the render.
@@ -1802,17 +1679,7 @@ fn draw_trackpad_overlay(
                 },
             };
             let is_hovered = hovered_zone == Some(i);
-            let is_acting = match category {
-                PadCategory::Spells => snap
-                    .active_cast
-                    .is_some_and(|(p, si)| p == side && slot_idx == si),
-                PadCategory::Consumables => snap
-                    .active_item
-                    .is_some_and(|(p, ci)| p == side && slot_idx == ci),
-                PadCategory::Hardswaps => snap
-                    .active_hardswap
-                    .is_some_and(|(p, wi)| p == side && slot_idx == wi),
-            };
+            let is_acting = acting_slot == Some(slot_idx);
             let is_selected_in_game = match slot {
                 WheelSlot::Spell(s) => s.raw_slot_index as i32 == snap.active_raw_slot,
                 WheelSlot::Consumable(c) => c.raw_slot_index as i32 == snap.active_quick_raw_slot,
@@ -1978,11 +1845,7 @@ fn draw_trackpad_overlay(
         draw_diamond(draw, pt, diamond_r, diamond_col);
     }
 
-    let pad_acting = match category {
-        PadCategory::Spells => snap.active_cast.is_some_and(|(p, _)| p == side),
-        PadCategory::Consumables => snap.active_item.is_some_and(|(p, _)| p == side),
-        PadCategory::Hardswaps => snap.active_hardswap.is_some_and(|(p, _)| p == side),
-    };
+    let pad_acting = acting_slot.is_some();
     let pad_charge_locked =
         category == PadCategory::Spells && pad_acting && snap.active_cast_charge_locked;
 
@@ -2027,15 +1890,11 @@ fn draw_trackpad_overlay(
                     rgb_a(COL_GOLD_BRIGHT, 0.80 * center_alpha),
                 );
             } else {
-                let emblem = match side {
-                    PadSide::Right => "R",
-                    PadSide::Left => "L",
-                };
                 draw_centered_text(
                     draw,
                     ui,
                     center,
-                    emblem,
+                    side.letter(),
                     rgb_a(COL_GOLD_BRIGHT, 0.85 * center_alpha),
                     center_alpha,
                 );
@@ -2089,66 +1948,33 @@ fn draw_trackpad_overlay(
     }
 
     // Layer 7 & 8: Role-aware top ribbon + Elden Ring vignette banner with smart bottom-edge flip.
-    let side_prefix = match side {
-        PadSide::Right => "R",
-        PadSide::Left => "L",
-    };
-    let role_badge = format!("{side_prefix} {}", cfg.state.pad_assignment(side).short_tag());
+    let role_badge = format!("{} {}", side.letter(), cfg.state.assignments()[side].short_tag());
 
-    let hovered_spell_info = if category == PadCategory::Spells {
-        match side {
-            PadSide::Left => snap.left_hovered_spell,
-            PadSide::Right => snap.right_hovered_spell,
-        }
-        .and_then(|i| snap.attuned_spells.get(i))
-    } else {
-        None
-    };
-    let hovered_item_info = if category == PadCategory::Consumables {
-        match side {
-            PadSide::Left => snap.left_hovered_consumable,
-            PadSide::Right => snap.right_hovered_consumable,
-        }
-        .and_then(|i| snap.equipped_consumables.get(i))
-    } else {
-        None
-    };
-    let hovered_weapon_info = if category == PadCategory::Hardswaps {
-        match side {
-            PadSide::Left => snap.left_hovered_hardswap,
-            PadSide::Right => snap.right_hovered_hardswap,
-        }
-        .and_then(|i| snap.recent_weapons.get(i))
-    } else {
-        None
-    };
+    // The banner names the hovered slot, else the wheel slot selected in game. Every slot of a
+    // wheel is of the wheel's category.
+    let hovered_slot = prepared.iter().find(|z| z.is_hovered).map(|z| z.slot);
+    let selected_slot = prepared.iter().find(|z| z.is_selected_in_game).map(|z| z.slot);
+    let banner_slot = hovered_slot.or(selected_slot);
+    let title_is_hovered = hovered_slot.is_some();
 
-    let (title_line, sub_line, title_unusable, title_is_hovered) = match category {
+    let (title_line, sub_line, title_unusable) = match category {
         PadCategory::Spells => {
-            let banner_spell = hovered_spell_info
-                .or_else(|| {
-                    prepared
-                        .iter()
-                        .find(|z| z.is_selected_in_game)
-                        .and_then(|z| match z.slot {
-                            WheelSlot::Spell(s) => Some(s),
-                            _ => None,
-                        })
-                })
-                .or_else(|| {
-                    snap.attuned_spells
-                        .first()
-                        .filter(|s| {
-                            cfg.state.lock_slot1_default_spell
+            let banner_spell = match banner_slot {
+                Some(WheelSlot::Spell(s)) => Some(s),
+                _ => snap
+                    .attuned_spells
+                    .first()
+                    .filter(|s| {
+                        cfg.state.lock_slot1_default_spell
+                            && s.raw_slot_index as i32 == snap.active_raw_slot
+                    })
+                    .or_else(|| {
+                        snap.attuned_spells.get(1).filter(|s| {
+                            cfg.state.catalyst_heavy_casts_slot2
                                 && s.raw_slot_index as i32 == snap.active_raw_slot
                         })
-                        .or_else(|| {
-                            snap.attuned_spells.get(1).filter(|s| {
-                                cfg.state.catalyst_heavy_casts_slot2
-                                    && s.raw_slot_index as i32 == snap.active_raw_slot
-                            })
-                        })
-                });
+                    }),
+            };
             let hand_hint: String = if banner_spell.is_some_and(|s| {
                 cfg.state.catalyst_heavy_casts_slot2
                     && s.compact_index == 1
@@ -2213,25 +2039,16 @@ fn draw_trackpad_overlay(
                 }
             });
             let unusable = banner_spell.is_some_and(|sp| !sp.has_enough_fp);
-            (title, sub, unusable, hovered_spell_info.is_some())
+            (title, sub, unusable)
         }
         PadCategory::Consumables => {
-            let banner_item = hovered_item_info
-                .or_else(|| {
-                    prepared
-                        .iter()
-                        .find(|z| z.is_selected_in_game)
-                        .and_then(|z| match z.slot {
-                            WheelSlot::Consumable(c) => Some(c),
-                            _ => None,
-                        })
-                })
-                .or_else(|| {
-                    snap.equipped_consumables.first().filter(|c| {
-                        cfg.state.lock_slot1_default_consumable
-                            && c.raw_slot_index as i32 == snap.active_quick_raw_slot
-                    })
-                });
+            let banner_item = match banner_slot {
+                Some(WheelSlot::Consumable(c)) => Some(c),
+                _ => snap.equipped_consumables.first().filter(|c| {
+                    cfg.state.lock_slot1_default_consumable
+                        && c.raw_slot_index as i32 == snap.active_quick_raw_slot
+                }),
+            };
             let action_hint = if banner_item.is_some_and(|it| it.is_consumable && it.quantity == 0)
             {
                 "EMPTY"
@@ -2259,18 +2076,13 @@ fn draw_trackpad_overlay(
                 }
             });
             let unusable = banner_item.is_some_and(|it| !it.can_use);
-            (title, sub, unusable, hovered_item_info.is_some())
+            (title, sub, unusable)
         }
         PadCategory::Hardswaps => {
-            let banner_wep = hovered_weapon_info.or_else(|| {
-                prepared
-                    .iter()
-                    .find(|z| z.is_selected_in_game)
-                    .and_then(|z| match z.slot {
-                        WheelSlot::Weapon { info, .. } => Some(info),
-                        _ => None,
-                    })
-            });
+            let banner_wep = match banner_slot {
+                Some(WheelSlot::Weapon { info, .. }) => Some(info),
+                _ => None,
+            };
             let already_in_target = banner_wep.is_some_and(|w| {
                 if hardswap_target_is_right {
                     w.equipped_right_active
@@ -2293,7 +2105,7 @@ fn draw_trackpad_overlay(
             let sub = format!("{role_badge}  |  {action_hint}");
             let title = banner_wep.map(|w| w.name.clone());
             let unusable = !hardswap_available;
-            (title, sub, unusable, hovered_weapon_info.is_some())
+            (title, sub, unusable)
         }
     };
 
@@ -2387,23 +2199,21 @@ fn draw_trackpad_overlay(
 
     // Layer 9: Tactile thumb cursor dot + golden active pulse & Stage 2 force-gauge ring (Spells only).
     if sample.touched {
-        let (effective_clicked, charge_pressed) = match side {
-            PadSide::Left => (snap.left_effective_clicked, snap.left_charge_pressed),
-            PadSide::Right => (snap.right_effective_clicked, snap.right_charge_pressed),
-        };
         let [tx, ty] = clamp_to_rounded_square(sample.x, sample.y, corner_ratio);
         let dot = [center[0] + tx * half, center[1] + ty * half];
-        let active_press = effective_clicked || pad_acting;
-        let stage2_flare =
-            category == PadCategory::Spells && (pad_charge_locked || charge_pressed);
+        let active_press = pad.effective_clicked || pad_acting;
+        let stage2_flare = category == PadCategory::Spells
+            && (pad_charge_locked || pad.effective_charge_pressed);
 
         if category == PadCategory::Spells
             && cfg.state.trigger_mode.casts_from_touchpad()
             && cfg.state.hard_press_charge_enabled
         {
-            let show_gauge = stage2_flare
-                || hovered_spell_info.is_some_and(|sp| sp.chargeable && sp.has_enough_fp);
-            if show_gauge {
+            let hover_chargeable = matches!(
+                hovered_slot,
+                Some(WheelSlot::Spell(sp)) if sp.chargeable && sp.has_enough_fp
+            );
+            if stage2_flare || hover_chargeable {
                 let stage2_thresh = cfg.state.effective_charge_pressure_threshold();
                 let frac = if stage2_flare {
                     1.0

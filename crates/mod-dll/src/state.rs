@@ -6,9 +6,9 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use er_sc_core::{
-    BackPaddles, CatalystCapabilities, HapticEvent, PadSample, PadSide, ParsedReport, SprintState,
-    TouchpadState, WeaponStance, encode_triton_haptic_command, haptic_strength_to_gain_db,
-    is_triton_pid,
+    BackPaddles, CatalystCapabilities, HapticEvent, PadActionTarget, PadCategory, PadRuntimeState,
+    PadSide, ParsedReport, PerPad, SprintState, TouchpadState, WeaponStance,
+    encode_triton_haptic_command, haptic_strength_to_gain_db, is_triton_pid,
 };
 
 use crate::config::ModConfig;
@@ -121,6 +121,17 @@ pub struct DiagnosticsInfo {
     pub hid_haptics_status: String,
 }
 
+/// One trackpad's part of [`HudSnapshot`].
+#[derive(Debug, Clone, Default)]
+pub struct PadHud {
+    /// The state machine's view of the pad as of this game tick.
+    pub state: PadRuntimeState,
+    /// Highest pressure seen on the pad since the last "Reset Peak".
+    pub peak_pressure: f32,
+    /// When the pad was last touched in game; times the tap-to-show fade-out.
+    pub last_touch: Option<Instant>,
+}
+
 /// Read-only snapshot published each game tick for the DX12 ImGui overlay thread.
 /// Keeping this completely decoupled from FromSoftware pointers prevents any
 /// cross-thread memory races between `GameFlowStep` and DX12 `Present`.
@@ -143,41 +154,29 @@ pub struct HudSnapshot {
     /// Top recent-acquisition equippable weapons (`sort_id` descending, up to 10) for Hardswaps.
     pub recent_weapons: Vec<HardswapWeaponInfo>,
 
-    pub left_sample: PadSample,
-    pub right_sample: PadSample,
-    pub left_effective_clicked: bool,
-    pub right_effective_clicked: bool,
-    pub left_charge_pressed: bool,
-    pub right_charge_pressed: bool,
-    pub left_charge_locked: bool,
-    pub right_charge_locked: bool,
-    pub left_peak_pressure: f32,
-    pub right_peak_pressure: f32,
-    pub left_hovered_zone: Option<usize>,
-    pub right_hovered_zone: Option<usize>,
-    pub left_hovered_spell: Option<usize>,
-    pub right_hovered_spell: Option<usize>,
-    pub left_hovered_consumable: Option<usize>,
-    pub right_hovered_consumable: Option<usize>,
-    pub left_hovered_hardswap: Option<usize>,
-    pub right_hovered_hardswap: Option<usize>,
+    pub pads: PerPad<PadHud>,
 
-    /// Currently casting `(source_pad, compacted_spell_index)`, if any.
-    pub active_cast: Option<(PadSide, usize)>,
-    /// Currently activating `(source_pad, compacted_consumable_index)`, if any.
-    pub active_item: Option<(PadSide, usize)>,
-    /// Currently pulsing a completed Hardswap `(source_pad, compacted_weapon_index)`, if any.
-    pub active_hardswap: Option<(PadSide, usize)>,
+    /// The `(source_pad, target)` being cast, used, or pulsed after a completed Hardswap on
+    /// this tick, if any.
+    pub active: Option<(PadSide, PadActionTarget)>,
     /// Current vanilla menu-swap lockout reason (mid-dodge, ladder, mid-throw, etc.), if any.
     pub hardswap_lockout: Option<&'static str>,
-    /// True while `active_cast` is latched into a Stage 2 full-charge hold.
+    /// True while an `active` spell cast is latched into a Stage 2 full-charge hold.
     pub active_cast_charge_locked: bool,
     /// Normalized `0.0..=1.0` elapsed progress of the latched Stage 2 full-charge hold.
     pub active_cast_charge_progress: f32,
-    pub last_left_touch: Option<Instant>,
-    pub last_right_touch: Option<Instant>,
 
     pub diag: DiagnosticsInfo,
+}
+
+impl HudSnapshot {
+    /// The compacted slot index `side`'s wheel of `category` is acting on (casting, using or
+    /// swapping), if any.
+    pub fn acting_slot(&self, side: PadSide, category: PadCategory) -> Option<usize> {
+        self.active
+            .filter(|&(pad, target)| pad == side && target.category() == category)
+            .map(|(_, target)| target.index())
+    }
 }
 
 /// Live in-process HID reader state updated by the background HID reader threads.
@@ -595,7 +594,7 @@ impl SharedState {
 #[cfg(test)]
 mod tests {
     use er_sc_core::triton::{PID_STEAM_DECK, PID_TRITON_PUCK, PID_TRITON_WIRED};
-    use er_sc_core::{CastAction, CastStateMachine, StateConfig, TriggerMode};
+    use er_sc_core::{CastAction, CastStateMachine, PadSample, StateConfig, TriggerMode};
 
     use super::*;
 
@@ -619,8 +618,7 @@ mod tests {
         };
         ParsedReport::State(TouchpadState {
             connected: true,
-            left: pad,
-            right: pad,
+            pads: PerPad { left: pad, right: pad },
             back_paddles: BackPaddles {
                 l4: true,
                 l5: true,
@@ -652,7 +650,7 @@ mod tests {
 
         assert_eq!(hid.apply_report(&triton, held(1), t0), HidEffect::Probe);
         assert_eq!(hid.active_target.as_ref(), Some(&triton));
-        assert!(hid.state.connected && hid.state.left.clicked && hid.state.back_paddles.r5);
+        assert!(hid.state.connected && hid.state.pads.left.clicked && hid.state.back_paddles.r5);
         assert_eq!(hid.last_report_at, Some(t0));
 
         let t1 = t0 + Duration::from_millis(4);
@@ -716,7 +714,7 @@ mod tests {
         for ms in (4..3000).step_by(4) {
             let now = t0 + Duration::from_millis(ms);
             assert_eq!(hid.apply_report(&b, untouched, now), HidEffect::None);
-            assert!(hid.state.left.touched, "non-owner report leaked at {ms} ms");
+            assert!(hid.state.pads.left.touched, "non-owner report leaked at {ms} ms");
             assert_eq!(hid.apply_report(&a, held(7), now), HidEffect::None);
         }
         assert_eq!(owner_path(&hid), Some("a"));
@@ -807,7 +805,7 @@ mod tests {
     fn right_pad(right: PadSample) -> ParsedReport {
         ParsedReport::State(TouchpadState {
             connected: true,
-            right,
+            pads: PerPad { left: PadSample::default(), right },
             ..TouchpadState::default()
         })
     }
@@ -878,6 +876,24 @@ mod tests {
         }
         // Only the owner that was touching may complete its own release.
         assert_eq!(fired_cases, ["same owner lifts"]);
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn acting_slot_needs_the_active_target_on_that_pad_and_of_that_category() {
+        let mut hud = HudSnapshot::default();
+        assert_eq!(hud.acting_slot(PadSide::Right, PadCategory::Spells), None);
+
+        hud.active = Some((PadSide::Right, PadActionTarget::Spell(3)));
+        assert_eq!(hud.acting_slot(PadSide::Right, PadCategory::Spells), Some(3));
+        assert_eq!(hud.acting_slot(PadSide::Left, PadCategory::Spells), None);
+        // A Diagnostics test cast reports the Right pad whatever that pad's role is.
+        assert_eq!(hud.acting_slot(PadSide::Right, PadCategory::Consumables), None);
+
+        let weapon = PadActionTarget::Hardswap { weapon_index: 2, is_right_hand: false };
+        hud.active = Some((PadSide::Left, weapon));
+        assert_eq!(hud.acting_slot(PadSide::Left, PadCategory::Hardswaps), Some(2));
+        assert_eq!(hud.acting_slot(PadSide::Left, PadCategory::Spells), None);
     }
 
     // Bugs caught: 0, False positives: 0
