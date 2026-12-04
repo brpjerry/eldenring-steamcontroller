@@ -2446,6 +2446,19 @@ mod tests {
                 assert_eq!(hover_edge(&sm), None, "{right_pad:?}");
                 assert_eq!(sm.active_hover_spell().or(sm.active_hover_consumable()), Some(1));
             }
+
+            // A disconnect also cancels: reconnecting on the same zone stays quiet, while moving
+            // to another zone (North, index 0) still emits an edge.
+            let disconnected = TouchpadState { connected: false, ..frame(0.08) };
+            let _ = sm.step_all_categories(&disconnected, &cfg, 4, 4, 6, true, 16.0, |_| true);
+            let _ = sm.step_all_categories(&frame(0.08), &cfg, 4, 4, 6, true, 16.0, |_| true);
+            assert_eq!(hover_edge(&sm), None, "{right_pad:?}");
+            let north = TouchpadState {
+                right: PadSample { x: 0.0, y: -0.8, ..frame(0.08).right },
+                ..frame(0.08)
+            };
+            let _ = sm.step_all_categories(&north, &cfg, 4, 4, 6, true, 16.0, |_| true);
+            assert_eq!(hover_edge(&sm), Some(0), "{right_pad:?}");
         }
     }
 
@@ -2689,6 +2702,11 @@ mod tests {
             CastAction::Inject(i) if i.target == PadActionTarget::Spell(0) && i.is_charge_locked && i.charge_lock_engaged
         ));
         assert!(sm.right.is_charge_locked);
+        assert!(matches!(
+            sm.step_with_timing(&hard_north, &cfg, 4, true, 16.67, |_| true),
+            CastAction::Inject(i) if i.target == PadActionTarget::Spell(0) && !i.is_new_press && i.is_charge_locked
+        ));
+        assert!(sm.active_charge_progress() > 0.0);
         let disconnected = TouchpadState {
             connected: false,
             ..hard_north
