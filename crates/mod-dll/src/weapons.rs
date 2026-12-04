@@ -521,6 +521,48 @@ mod tests {
         assert_eq!(lookup_weapon_name(99_990_000, &fmg, &custom), "Weapon #99990000");
     }
 
+    // Pins each (source, id candidate) branch of the weapon name lookup on the same infused,
+    // upgraded weapon `3_000_125` (Heavy Claymore +25): an exact-id hit is used verbatim, an
+    // unupgraded hit gains `+N`, and a base hit gains `+N` plus, for the FMG only, the affinity.
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn lookup_weapon_name_formats_each_source_and_id_candidate() {
+        let none = BTreeMap::new();
+        let name = |fmg: &[(i32, &str)], custom: &[(i32, &str)]| {
+            let to_map = |rows: &[(i32, &str)]| {
+                rows.iter()
+                    .map(|&(id, s)| (id, s.to_string()))
+                    .collect::<BTreeMap<_, _>>()
+            };
+            lookup_weapon_name(3_000_125, &to_map(fmg), &to_map(custom))
+        };
+
+        // Custom names: exact, unupgraded, base. A custom base name gets no affinity prefix.
+        assert_eq!(name(&[], &[(3_000_125, "Mine")]), "Mine");
+        assert_eq!(name(&[], &[(3_000_100, "Mine")]), "Mine +25");
+        assert_eq!(name(&[], &[(3_000_000, "Mine")]), "Mine +25");
+        // Native names: exact, unupgraded, base (affinity prefix only on the base fallback).
+        assert_eq!(name(&[(3_000_125, "Native")], &[]), "Native");
+        assert_eq!(name(&[(3_000_100, "Native")], &[]), "Native +25");
+        assert_eq!(name(&[(3_000_000, "Native")], &[]), "Heavy Native +25");
+        // A custom name at any candidate beats a native name at a more specific one.
+        assert_eq!(
+            name(&[(3_000_125, "Native")], &[(3_000_000, "Mine")]),
+            "Mine +25"
+        );
+        // Within one source the more specific id wins.
+        assert_eq!(
+            name(&[(3_000_100, "Unup"), (3_000_000, "Base")], &[]),
+            "Unup +25"
+        );
+        // An unupgraded, uninfused weapon matches its base row with neither suffix nor prefix.
+        let fmg = BTreeMap::from([(3_000_000, "Claymore".to_string())]);
+        assert_eq!(lookup_weapon_name(3_000_000, &fmg, &none), "Claymore");
+        // An infused +0 weapon gets the prefix but no suffix.
+        assert_eq!(lookup_weapon_name(3_000_100, &none, &none), "Weapon #3000100");
+        assert_eq!(lookup_weapon_name(3_000_100, &fmg, &none), "Heavy Claymore");
+    }
+
     // Bugs caught: 0, False positives: 0
     #[test]
     fn find_equip_gear_offset_requires_unique_match_and_valid_prologue_offset() {

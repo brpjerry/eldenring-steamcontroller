@@ -155,5 +155,10 @@ mod tests {
             "Flask of Wondrous Physick"
         );
         assert_eq!(lookup_item_name(99999, &fmg, &custom), "Item #99999");
+        // Ids above `i32::MAX` cannot be map keys and fall back without panicking.
+        assert_eq!(
+            lookup_item_name(u32::MAX, &fmg, &custom),
+            format!("Item #{}", u32::MAX)
+        );
     }
 }
