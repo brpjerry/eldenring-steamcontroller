@@ -227,7 +227,7 @@ Notable non-`MIT`-only / non-`MIT OR Apache-2.0` transitive crates:
 
 ---
 
-## 6. Protocol, Data & Format References
+## 6. Protocol & Format References
 
 ### Protocol & Binary Format Specifications (no code copied)
 

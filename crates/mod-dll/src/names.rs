@@ -1,5 +1,5 @@
-//! Native localized item and weapon names: the `GoodsName` and `WeaponName` FMG tables inside
-//! Elden Ring's `item*.msgbnd.dcx` binders, loaded once on a background thread.
+//! Native localized spell, item and weapon names: the `GoodsName` and `WeaponName` FMG tables
+//! inside Elden Ring's `item*.msgbnd.dcx` binders, loaded once on a background thread.
 
 use std::collections::BTreeMap;
 
@@ -113,7 +113,7 @@ mod runtime {
                     return;
                 };
                 let (goods, weapons) = load_item_names(files);
-                publish("GoodsName", "item", goods, &shared.goods_names);
+                publish("GoodsName", "item and spell", goods, &shared.goods_names);
                 publish("WeaponName", "weapon", weapons, &shared.weapon_names);
             });
         if let Err(e) = spawn {
