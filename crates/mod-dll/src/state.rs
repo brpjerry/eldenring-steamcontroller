@@ -449,11 +449,13 @@ impl<H> HapticWriter<H> {
     /// Plays `req` through the handle `ensure` left open, one `write` per Triton command,
     /// unless the cue is from an older owner or is a hover tick older than
     /// `STALE_HOVER_TICK_MAX_AGE`. A failed write closes the handle for
-    /// `HAPTIC_WRITE_RETRY_BACKOFF` and is returned for logging.
+    /// `HAPTIC_WRITE_RETRY_BACKOFF` from when it returned, and is returned for logging. `now`
+    /// is read at each of those points, since opening the handle and a failing write can
+    /// each block.
     pub fn emit(
         &mut self,
         req: &HapticRequest,
-        now: Instant,
+        now: impl Fn() -> Instant,
         mut write: impl FnMut(&H, &[u8]) -> Result<(), String>,
     ) -> Result<(), String> {
         let Some(handle) = &self.handle else {
@@ -461,7 +463,7 @@ impl<H> HapticWriter<H> {
         };
         if req.generation.is_some_and(|g| g != self.generation)
             || (req.event == HapticEvent::HoverTick
-                && now.saturating_duration_since(req.created_at) > STALE_HOVER_TICK_MAX_AGE)
+                && now().saturating_duration_since(req.created_at) > STALE_HOVER_TICK_MAX_AGE)
         {
             return Ok(());
         }
@@ -482,7 +484,7 @@ impl<H> HapticWriter<H> {
             Ok(()) => {}
             Err(_) => {
                 self.reset("Read-Only (write failed)", false);
-                self.retry_after = Some(now + HAPTIC_WRITE_RETRY_BACKOFF);
+                self.retry_after = Some(now() + HAPTIC_WRITE_RETRY_BACKOFF);
             }
         }
         result
@@ -959,7 +961,7 @@ mod tests {
                 (!self.deny.contains(&target.path.as_str())).then(|| target.path.clone())
             });
             if let Some(cue) = cue {
-                let _ = self.writer.emit(&cue, now, |handle, report| {
+                let _ = self.writer.emit(&cue, || now, |handle, report| {
                     if self.fail_writes {
                         return Err("device gone".to_string());
                     }
@@ -1124,6 +1126,36 @@ mod tests {
         h.wake(true, 1, Some(&a), t0 + HAPTIC_WRITE_RETRY_BACKOFF, None);
         assert_eq!(h.opened, ["a", "a"]);
         assert_eq!(h.status(), "Read-Write (untested)");
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn haptic_write_backoff_starts_when_a_slow_write_fails() {
+        let t0 = Instant::now();
+        let clock = std::cell::Cell::new(t0);
+        let a = device("a", PID_TRITON_PUCK);
+        let mut writer = HapticWriter::default();
+        writer.ensure(true, 1, Some(&a), t0, |_| Some(()));
+        let click = cue(HapticEvent::CastClick, t0, Some(1));
+        let failed = writer.emit(&click, || clock.get(), |_, _| {
+            // The write blocks for a whole backoff period before it fails.
+            clock.set(t0 + HAPTIC_WRITE_RETRY_BACKOFF);
+            Err("timed out".to_string())
+        });
+        assert!(failed.is_err());
+
+        let mut opens = 0;
+        let after_write = t0 + HAPTIC_WRITE_RETRY_BACKOFF;
+        writer.ensure(true, 1, Some(&a), after_write, |_| {
+            opens += 1;
+            Some(())
+        });
+        assert_eq!(opens, 0, "backoff measured from before the write");
+        writer.ensure(true, 1, Some(&a), after_write + HAPTIC_WRITE_RETRY_BACKOFF, |_| {
+            opens += 1;
+            Some(())
+        });
+        assert_eq!(opens, 1);
     }
 
     // Bugs caught: 0, False positives: 0

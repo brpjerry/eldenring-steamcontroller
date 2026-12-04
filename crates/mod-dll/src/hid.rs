@@ -549,7 +549,7 @@ fn spawn_haptic_worker(shared: Arc<SharedState>) {
                 writer.ensure(enabled, generation, target.as_ref(), now, open_write_handle);
                 if let HapticMessage::Trigger(req) = msg
                     && let Some(target) = &target
-                    && let Err(err) = writer.emit(&req, now, |file, payload| {
+                    && let Err(err) = writer.emit(&req, Instant::now, |file, payload| {
                         write_hid_output_report(file, target, payload)
                     })
                 {
