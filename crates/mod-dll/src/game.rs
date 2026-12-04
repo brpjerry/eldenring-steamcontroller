@@ -188,7 +188,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
 
     let dt_ms = local
         .last_frame_at
-        .map_or(1000.0 / 60.0, |t| t.elapsed().as_secs_f32() * 1000.0);
+        .map_or(1000.0 / 60.0, |t| now.duration_since(t).as_secs_f32() * 1000.0);
     local.last_frame_at = Some(now);
 
     if shared.reset_peak_pressure.swap(false, Ordering::AcqRel) {
