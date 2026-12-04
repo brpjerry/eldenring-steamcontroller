@@ -1041,9 +1041,9 @@ impl SpellWheelOverlay {
                 if snap.diag.hardswap_ready {
                     let (index, gaitem_handle) = (wep.compact_index, wep.gaitem_handle);
                     let queue = &self.shared.manual_test;
-                    let swap = |is_right_hand| ManualTest::Hardswap { gaitem_handle, is_right_hand };
-                    test_button(ui, format!("Equip RH##wep_r_{index}"), queue, swap(true));
-                    test_button(ui, format!("Equip LH##wep_l_{index}"), queue, swap(false));
+                    let to = |is_right_hand| ManualTest::Hardswap { gaitem_handle, is_right_hand };
+                    test_button(ui, format!("Equip RH##wep_r_{index}"), queue, to(true));
+                    test_button(ui, format!("Equip LH##wep_l_{index}"), queue, to(false));
                 }
             }
         }

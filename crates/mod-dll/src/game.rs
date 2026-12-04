@@ -845,9 +845,9 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
 
     // The writes: the action first, then each controller knowing what ran before it.
     let acted = local.dispatch(&frame, &mut game, &mut loadout, action);
-    let heavy_cast =
-        local.step_heavy_slot2(&frame, &mut game, &loadout, &pad, heavy_button, acted.cast_injected);
-    let cast_active = acted.cast_injected || heavy_cast;
+    let pad_cast = acted.cast_injected;
+    let r2_cast = local.step_heavy_slot2(&frame, &mut game, &loadout, &pad, heavy_button, pad_cast);
+    let cast_active = pad_cast || r2_cast;
     local.step_slot_locks(&frame, &mut game, &loadout, &pad, cast_active, acted.item_injected);
     if let Some((side, event)) = select_frame_haptic(FrameHapticInput {
         intent: sm_intent,
@@ -972,7 +972,8 @@ fn extract_attuned_spells(
     fmg_names: &BTreeMap<i32, String>,
     custom_names: &BTreeMap<i32, String>,
 ) -> Vec<AttunedSpellInfo> {
-    let raw_ids: [i32; 14] = std::array::from_fn(|i| equipment.equip_magic_data.entries[i].param_id);
+    let raw_ids: [i32; 14] =
+        std::array::from_fn(|i| equipment.equip_magic_data.entries[i].param_id);
     // Skip `-1` empty and multi-slot continuation holes so every zone maps to a real spell.
     raw_ids
         .into_iter()
