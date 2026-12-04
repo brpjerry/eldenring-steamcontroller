@@ -2006,7 +2006,7 @@ fn draw_trackpad_overlay(
 
     // Layer 5: Center deadzone medallion (fill and R/L emblem fade with `center_opacity` so
     // Elden Ring's stock spell slot shows through cleanly at `0.0`, while keeping the gold
-    // deadzone border ring and Stage 2 charge progress arc clearly visible).
+    // deadzone border ring clearly visible).
     if inner_r > 0.0 {
         let center_alpha = alpha * cfg.overlay.center_opacity.clamp(0.0, 1.0);
         if center_alpha > 0.005 {
@@ -2034,17 +2034,6 @@ fn draw_trackpad_overlay(
             .thickness((0.9 * scale).max(0.8))
             .num_segments(40)
             .build();
-        }
-        if pad_charge_locked {
-            draw_arc(
-                draw,
-                center,
-                inner_r + 1.5 * scale,
-                snap.active_cast_charge_progress.clamp(0.05, 1.0),
-                rgba(1.0, 0.89 + 0.07 * pulse, 0.46 + 0.10 * pulse, 0.96 * alpha),
-                (2.8 * scale).max(2.0),
-                36,
-            );
         }
 
         if center_alpha > 0.005 {
@@ -2098,6 +2087,26 @@ fn draw_trackpad_overlay(
             z.is_selected_in_game,
             pulse,
             alpha,
+        );
+    }
+
+    // Stage 2 charge progress arc, drawn after the icons so a centered single-slot icon cannot
+    // hide it. It hugs the deadzone medallion, or rings a small fixed radius at the wheel center
+    // when there is no medallion (single-slot pad or `center_deadzone = 0`).
+    if pad_charge_locked {
+        let arc_r = if inner_r > 0.0 {
+            inner_r + 1.5 * scale
+        } else {
+            12.0 * scale
+        };
+        draw_arc(
+            draw,
+            center,
+            arc_r,
+            snap.active_cast_charge_progress.clamp(0.05, 1.0),
+            rgba(1.0, 0.89 + 0.07 * pulse, 0.46 + 0.10 * pulse, 0.96 * alpha),
+            (2.8 * scale).max(2.0),
+            36,
         );
     }
 
@@ -2516,7 +2525,6 @@ fn draw_slot_content(
         } else {
             1.0
         };
-        let has_caption = cfg.overlay.show_fp_cost || cfg.overlay.show_slot_badges;
         let icon_side = (base_side * hover_boost).min(max_boosted_side).max(1.0);
         let half_icon = icon_side * 0.5;
         let icon_center = anchor;
@@ -2556,20 +2564,18 @@ fn draw_slot_content(
             draw_diamond(draw, pip_pos, 3.6 * scale, rgb_a(COL_GOLD_BRIGHT, 0.95 * alpha));
         }
 
-        if has_caption {
-            // Align the compact slot/cost/quantity pill flush with the icon's bottom edge so
-            // North icons never hang into the transparent center deadzone or collide with banners.
-            draw_slot_sub_caption(
-                draw,
-                ui,
-                [icon_center[0], img_max[1]],
-                true,
-                slot,
-                cfg,
-                scale,
-                alpha,
-            );
-        }
+        // Align the compact slot/cost/quantity pill flush with the icon's bottom edge so
+        // North icons never hang into the transparent center deadzone or collide with banners.
+        draw_slot_sub_caption(
+            draw,
+            ui,
+            [icon_center[0], img_max[1]],
+            true,
+            slot,
+            cfg,
+            scale,
+            alpha,
+        );
         return;
     }
 
@@ -2635,20 +2641,21 @@ fn draw_slot_label(
         alpha,
     );
 
-    if cfg.overlay.show_fp_cost || cfg.overlay.show_slot_badges {
-        draw_slot_sub_caption(
-            draw,
-            ui,
-            [anchor[0], anchor[1] + 10.0 * scale],
-            false,
-            slot,
-            cfg,
-            scale,
-            alpha,
-        );
-    }
+    draw_slot_sub_caption(
+        draw,
+        ui,
+        [anchor[0], anchor[1] + 10.0 * scale],
+        false,
+        slot,
+        cfg,
+        scale,
+        alpha,
+    );
 }
 
+/// Draws the compact pill under a slot: `#N` badge (Show Slot Badges), FP cost / quantity /
+/// `+N` (Show Cost / Qty / +Lvl), and, independent of both toggles, the `RH`/`LH` tag on a
+/// weapon equipped in the opposite hand. Draws nothing when the pill would be empty.
 #[allow(clippy::too_many_arguments)]
 fn draw_slot_sub_caption(
     draw: &DrawListMut<'_>,
