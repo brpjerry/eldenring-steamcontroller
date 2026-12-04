@@ -106,6 +106,9 @@ pub struct ModConfig {
     pub split_sprint_dodge: bool,
     /// Rear Steam Controller paddle assigned to Sprint when `split_sprint_dodge` is enabled.
     pub sprint_back_paddle: BackPaddle,
+    /// When true (and `split_sprint_dodge` is enabled), tapping the sprint back paddle toggles
+    /// continuous sprinting ON/OFF with automatic cancel on stop, dodge, crouch, or menu/disconnect.
+    pub toggle_sprint: bool,
     /// Virtual-key code to toggle the in-game settings panel (default: 0x21 = Page Up).
     pub settings_toggle_vk: i32,
     /// Overlay appearance and placement settings.
@@ -151,6 +154,7 @@ impl Default for ModConfig {
             haptic_strength: DEFAULT_HAPTIC_STRENGTH,
             split_sprint_dodge: false,
             sprint_back_paddle: BackPaddle::R5,
+            toggle_sprint: false,
             settings_toggle_vk: 0x21, // VK_PRIOR (Page Up)
             overlay: OverlayConfig::default(),
             custom_spell_names: Arc::default(),
@@ -767,19 +771,23 @@ mod tests {
         let def = ModConfig::default();
         assert!(!def.split_sprint_dodge);
         assert_eq!(def.sprint_back_paddle, BackPaddle::R5);
+        assert!(!def.toggle_sprint);
 
         let parsed = ModConfig::from_toml_str(
-            "split_sprint_dodge = true\nsprint_back_paddle = \"L4\"\n",
+            "split_sprint_dodge = true\nsprint_back_paddle = \"L4\"\ntoggle_sprint = true\n",
         )
         .expect("split_sprint_dodge TOML should parse cleanly");
         assert!(parsed.split_sprint_dodge);
         assert_eq!(parsed.sprint_back_paddle, BackPaddle::L4);
+        assert!(parsed.toggle_sprint);
 
         let serialized = toml::to_string_pretty(&parsed).expect("serialize ModConfig");
         assert!(serialized.contains("split_sprint_dodge = true"));
         assert!(serialized.contains("sprint_back_paddle = \"L4\""));
+        assert!(serialized.contains("toggle_sprint = true"));
         let reparsed = ModConfig::from_toml_str(&serialized).expect("reparse serialized TOML");
         assert!(reparsed.split_sprint_dodge);
         assert_eq!(reparsed.sprint_back_paddle, BackPaddle::L4);
+        assert!(reparsed.toggle_sprint);
     }
 }
