@@ -185,7 +185,8 @@ mod runtime {
     use windows::core::{PCSTR, PCWSTR, s};
 
     use crate::bhd::{
-        Bhd5Archive, DcxPayload, MAX_ICON_TPF_BYTES, SoloEntry, decode_dds_rgba, decode_png_rgba,
+        Bhd5Archive, DcxPayload, MAX_DCX_UNCOMPRESSED_BYTES, SoloEntry, decode_dds_rgba,
+        decode_png_rgba,
         decrypt_bhd5, decompress_dcx_deflate, extract_rsa_keys_from_reader, extract_tpf_dds,
         parse_bhf4_knowledge_index, parse_dcx,
     };
@@ -459,7 +460,7 @@ mod runtime {
             let Some(&entry) = self.index.get(&icon_id) else {
                 return Ok(None);
             };
-            if entry.size == 0 || entry.size > MAX_ICON_TPF_BYTES {
+            if entry.size == 0 || entry.size > MAX_DCX_UNCOMPRESSED_BYTES {
                 return Err(format!(
                     "icon {icon_id} entry size {} out of bounds",
                     entry.size

@@ -5,6 +5,7 @@
 //! - `DCX` (`DFLT` zlib / `KRAK` Oodle framing), `TPF` container, `DDS` (BC1–BC7/RGBA),
 //!   and optional loose `PNG` overrides
 //! - Premultiplied-alpha area-average downscaling to icon display resolution.
+//! - `BND4` binders and `FMG` string tables (`item.msgbnd` / `GoodsName`).
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Cursor, Read, Seek, SeekFrom};
@@ -19,7 +20,7 @@ use num_bigint::BigUint;
 const PEM_BEGIN: &[u8] = b"-----BEGIN RSA PUBLIC KEY-----";
 const PEM_END: &[u8] = b"-----END RSA PUBLIC KEY-----";
 const MAX_BHD_ENTRY_BYTES: usize = 16 * 1024 * 1024;
-pub const MAX_ICON_TPF_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_DCX_UNCOMPRESSED_BYTES: usize = 16 * 1024 * 1024;
 const MAX_TEXTURE_DIM: u32 = 4096;
 
 /// Decoded tightly packed `RGBA8` (`width * height * 4`) icon image.
@@ -427,7 +428,8 @@ pub fn parse_bnd4(data: &[u8]) -> Result<Vec<Bnd4Entry<'_>>, String> {
     if big_endian {
         return Err("big-endian BND4 is not supported".to_string());
     }
-    let bit_big_endian = data[10] != 0;
+    // Stored inverted: 1 (as in Elden Ring's files) means the format byte is bit-reversed.
+    let bit_big_endian = data[10] == 0;
     let file_count = read_u32_le(data, 12)? as usize;
     let header_size = read_u64_le(data, 16)? as usize;
     let entry_size = read_u64_le(data, 32)? as usize;
@@ -692,7 +694,7 @@ pub fn parse_dcx(data: &[u8]) -> Result<DcxPayload<'_>, String> {
 
     let uncompressed_size = read_u32_be(data, dcs_off + 4)? as usize;
     let compressed_size = read_u32_be(data, dcs_off + 8)? as usize;
-    if uncompressed_size == 0 || uncompressed_size > MAX_ICON_TPF_BYTES {
+    if uncompressed_size == 0 || uncompressed_size > MAX_DCX_UNCOMPRESSED_BYTES {
         return Err(format!(
             "DCX uncompressed size out of bounds ({uncompressed_size})"
         ));
@@ -731,12 +733,12 @@ pub fn parse_dcx(data: &[u8]) -> Result<DcxPayload<'_>, String> {
 /// Decompresses a `DFLT` zlib DCX payload.
 pub fn decompress_dcx_deflate(compressed: &[u8], expected_size: usize) -> Result<Vec<u8>, String> {
     let decoder = ZlibDecoder::new(compressed);
-    let mut out = Vec::with_capacity(expected_size.min(MAX_ICON_TPF_BYTES));
+    let mut out = Vec::with_capacity(expected_size.min(MAX_DCX_UNCOMPRESSED_BYTES));
     decoder
-        .take((MAX_ICON_TPF_BYTES + 1) as u64)
+        .take((MAX_DCX_UNCOMPRESSED_BYTES + 1) as u64)
         .read_to_end(&mut out)
         .map_err(|e| format!("DCX DFLT zlib decode failed: {e}"))?;
-    if out.len() > MAX_ICON_TPF_BYTES {
+    if out.len() > MAX_DCX_UNCOMPRESSED_BYTES {
         return Err("DCX DFLT output exceeded size limit".to_string());
     }
     Ok(out)
@@ -1338,7 +1340,7 @@ mod tests {
 
         let mut bnd4 = vec![0u8; header_size];
         bnd4[0..4].copy_from_slice(b"BND4");
-        bnd4[10] = 1; // bit_big_endian = true
+        bnd4[10] = 0; // bit_big_endian = true (header byte is stored inverted)
         bnd4[12..16].copy_from_slice(&1u32.to_le_bytes()); // file_count = 1
         bnd4[16..24].copy_from_slice(&(header_size as u64).to_le_bytes());
         bnd4[32..40].copy_from_slice(&(entry_size as u64).to_le_bytes());
@@ -1361,6 +1363,39 @@ mod tests {
         assert_eq!(entries[0].id, 10);
         assert!(entries[0].name.ends_with("GoodsName.fmg"));
         assert_eq!(parse_fmg(entries[0].data).expect("nested FMG"), parsed_fmg);
+
+        // Also test Elden Ring's real-world BND4 layout: data[10] = 1 (bit_big_endian = false),
+        // raw_format = 0x74 -> bit-reversed 0x2E (HasIDs | HasNames1 | HasNames2 | HasCompression),
+        // 36-byte entries where u32 data_offset sits at +24, i32 id at +28, u32 name_offset at +32.
+        let er_entry_size = 36usize;
+        let er_name_off = header_size + er_entry_size;
+        let er_data_off = er_name_off + name_bytes.len();
+        let mut er_bnd4 = vec![0u8; header_size];
+        er_bnd4[0..4].copy_from_slice(b"BND4");
+        er_bnd4[10] = 1; // stored inverted -> bit_big_endian = false
+        er_bnd4[12..16].copy_from_slice(&1u32.to_le_bytes());
+        er_bnd4[16..24].copy_from_slice(&(header_size as u64).to_le_bytes());
+        er_bnd4[32..40].copy_from_slice(&(er_entry_size as u64).to_le_bytes());
+        er_bnd4[48] = 1; // unicode = true
+        er_bnd4[49] = 0x74; // reverse_bits() == 0x2E (36-byte entry, 32-bit offsets + IDs + names + compression)
+
+        let mut er_entry = [0u8; 36];
+        er_entry[0] = 0x40;
+        er_entry[4..8].copy_from_slice(&(-1i32).to_le_bytes());
+        er_entry[8..16].copy_from_slice(&(fmg.len() as u64).to_le_bytes());
+        er_entry[16..24].copy_from_slice(&(fmg.len() as u64).to_le_bytes());
+        er_entry[24..28].copy_from_slice(&(er_data_off as u32).to_le_bytes());
+        er_entry[28..32].copy_from_slice(&10i32.to_le_bytes()); // non-zero file ID (would corrupt u64 offset if unreversed!)
+        er_entry[32..36].copy_from_slice(&(er_name_off as u32).to_le_bytes());
+        er_bnd4.extend_from_slice(&er_entry);
+        er_bnd4.extend_from_slice(&name_bytes);
+        er_bnd4.extend_from_slice(&fmg);
+
+        let er_entries = parse_bnd4(&er_bnd4).expect("Elden Ring 0x74 BND4 should parse");
+        assert_eq!(er_entries.len(), 1);
+        assert_eq!(er_entries[0].id, 10);
+        assert!(er_entries[0].name.ends_with("GoodsName.fmg"));
+        assert_eq!(parse_fmg(er_entries[0].data).expect("nested FMG"), parsed_fmg);
 
         // Truncated/corrupt inputs return Err cleanly instead of panicking.
         assert!(parse_bnd4(&bnd4[..20]).is_err());

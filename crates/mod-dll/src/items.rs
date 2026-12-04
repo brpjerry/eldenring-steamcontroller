@@ -163,25 +163,30 @@ pub mod runtime {
     /// strings from loose/me3 `msg/` overrides or `Data0.bhd`/`Data0.bdt` without ever
     /// blocking `GameFlowStep` or DX12 `Present`.
     pub fn spawn_goods_name_loader(shared: Arc<SharedState>) {
-        std::thread::spawn(move || {
-            let Some(exe_path) = resolve_exe_path() else {
-                warn!("Could not resolve eldenring.exe path for GoodsName FMG loader");
-                return;
-            };
-            let Some(game_dir) = exe_path.parent() else {
-                return;
-            };
-            let names = load_fmg_tables_from_game(game_dir, &exe_path, "goodsname");
-            let count = names.len();
-            if count > 0 {
-                if let Ok(mut guard) = shared.goods_names.write() {
-                    *guard = names;
+        let spawn = std::thread::Builder::new()
+            .name("er-sc-fmg".to_string())
+            .spawn(move || {
+                let Some(exe_path) = resolve_exe_path() else {
+                    warn!("Could not resolve eldenring.exe path for GoodsName FMG loader");
+                    return;
+                };
+                let Some(game_dir) = exe_path.parent() else {
+                    return;
+                };
+                let names = load_fmg_tables_from_game(game_dir, &exe_path, "goodsname");
+                let count = names.len();
+                if count > 0 {
+                    if let Ok(mut guard) = shared.goods_names.write() {
+                        *guard = names;
+                    }
+                    info!(count, "Loaded native Elden Ring GoodsName FMG entries");
+                } else {
+                    warn!("No native GoodsName FMG entries loaded; using fallback item names");
                 }
-                info!(count, "Loaded native Elden Ring GoodsName FMG entries");
-            } else {
-                warn!("No native GoodsName FMG entries loaded; using fallback item names");
-            }
-        });
+            });
+        if let Err(e) = spawn {
+            warn!("Failed to spawn GoodsName FMG loader thread: {e}");
+        }
     }
 
     pub(crate) fn load_fmg_tables_from_game(
@@ -215,26 +220,12 @@ pub mod runtime {
         }
 
         // 2. Load any missing base/DLC msgbnd files from packed `Data0.bhd` / `Data0.bdt`.
-        let Ok(exe_file) = File::open(exe_path) else {
-            return names;
-        };
-        let Ok(keys) = extract_rsa_keys_from_reader(exe_file) else {
-            return names;
-        };
-        if keys.is_empty() {
-            return names;
-        }
-        let Ok(bhd_raw) = fs::read(game_dir.join("Data0.bhd")) else {
-            return names;
-        };
-        let Ok(bhd_dec) = decrypt_bhd5(&bhd_raw, &keys) else {
-            return names;
-        };
-        let Ok(archive) = Bhd5Archive::parse(bhd_dec) else {
-            return names;
-        };
-        let Ok(mut bdt_file) = File::open(game_dir.join("Data0.bdt")) else {
-            return names;
+        let (archive, mut bdt_file) = match open_data0(game_dir, exe_path) {
+            Ok(opened) => opened,
+            Err(e) => {
+                warn!("Data0 archive unavailable for FMG names: {e}");
+                return names;
+            }
         };
 
         let mut packed_names = BTreeMap::new();
@@ -259,6 +250,21 @@ pub mod runtime {
         // Keep loose/me3 overrides higher priority than packed Data0 entries.
         packed_names.extend(names);
         packed_names
+    }
+
+    fn open_data0(game_dir: &Path, exe_path: &Path) -> Result<(Bhd5Archive, File), String> {
+        let exe_file =
+            File::open(exe_path).map_err(|e| format!("open eldenring.exe failed: {e}"))?;
+        let keys = extract_rsa_keys_from_reader(exe_file)?;
+        if keys.is_empty() {
+            return Err("no RSA public keys found in eldenring.exe".to_string());
+        }
+        let bhd_raw = fs::read(game_dir.join("Data0.bhd"))
+            .map_err(|e| format!("read Data0.bhd failed: {e}"))?;
+        let archive = Bhd5Archive::parse(decrypt_bhd5(&bhd_raw, &keys)?)?;
+        let bdt_file = File::open(game_dir.join("Data0.bdt"))
+            .map_err(|e| format!("open Data0.bdt failed: {e}"))?;
+        Ok((archive, bdt_file))
     }
 
     fn decompress_dcx_payload(
@@ -429,7 +435,7 @@ mod tests {
 
         let mut bnd4 = vec![0u8; header_size];
         bnd4[0..4].copy_from_slice(b"BND4");
-        bnd4[10] = 1;
+        bnd4[10] = 0; // bit_big_endian = true (header byte is stored inverted)
         bnd4[12..16].copy_from_slice(&(files.len() as u32).to_le_bytes());
         bnd4[16..24].copy_from_slice(&(header_size as u64).to_le_bytes());
         bnd4[32..40].copy_from_slice(&(entry_size as u64).to_le_bytes());
@@ -459,5 +465,26 @@ mod tests {
             Some("Flask of Cerulean Tears")
         );
         assert_eq!(merged.get(&2000).map(String::as_str), Some("Hefty Fire Pot"));
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires local Elden Ring install via ER_GAME_DIR"]
+    fn loads_real_goods_names_from_game_archive() {
+        let game_dir = std::path::PathBuf::from(
+            std::env::var("ER_GAME_DIR").expect("set ER_GAME_DIR to Elden Ring Game directory"),
+        );
+        let exe_path = game_dir.join("eldenring.exe");
+        let names = runtime::load_fmg_tables_from_game(&game_dir, &exe_path, "goodsname");
+        assert!(
+            names.len() > 500,
+            "expected >500 native GoodsName entries, got {}",
+            names.len()
+        );
+        assert!(
+            names.values().any(|v| v.contains("Flask of Crimson Tears")),
+            "expected Flask of Crimson Tears in loaded GoodsName entries"
+        );
     }
 }
