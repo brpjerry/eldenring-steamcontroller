@@ -940,7 +940,25 @@ impl CastStateMachine {
         let pad_trigger = by_priority
             .into_iter()
             .find_map(|side| updates[side].trigger);
-        let new_trigger = pad_trigger.or(pending);
+        // With no cast active, a Stage 2 rising edge also starts a spell cast (e.g. thumb clicked
+        // in the deadzone, slid into a zone, then pressed past Stage 2, or pressed Stage 2 after a
+        // TouchImmediate pulse ended).
+        let stage2_start = by_priority
+            .into_iter()
+            .find_map(|side| {
+                let update = updates[side];
+                update.stage2_target.filter(|_| update.stage2_rising).map(|t| (side, t))
+            })
+            .filter(|&(_, target)| {
+                self.active_cast.is_none() && matches!(target, PadActionTarget::Spell(_))
+            })
+            .map(|(source_pad, target)| PendingCast {
+                source_pad,
+                target,
+                hold_while_clicked: cfg.trigger_mode == TriggerMode::Click,
+                wants_charge_lock: true,
+            });
+        let new_trigger = pad_trigger.or(pending).or(stage2_start);
 
         if let Some(trig) = new_trigger {
             if self.active_cast.is_some() {
@@ -967,27 +985,6 @@ impl CastStateMachine {
                 charge_hold_target_ms: charge_target_ms,
                 emitted_charge_lock: false,
             });
-        } else if self.active_cast.is_none() {
-            // If no cast is active (e.g. thumb clicked in deadzone, slid into a zone, then
-            // pressed past Stage 2, or pressed Stage 2 after a TouchImmediate pulse ended),
-            // start a fresh spell cast on Stage 2 rising edge.
-            let stage2_candidate = by_priority
-                .into_iter()
-                .find_map(|side| Self::stage2_start_candidate(side, updates[side]));
-            if let Some((pad, PadActionTarget::Spell(spell_index))) = stage2_candidate {
-                let lock = is_chargeable(spell_index);
-                self.active_cast = Some(ActiveCast {
-                    source_pad: pad,
-                    target: PadActionTarget::Spell(spell_index),
-                    remaining_min_frames: cfg.min_cast_pulse_frames.max(1),
-                    hold_while_clicked: cfg.trigger_mode == TriggerMode::Click,
-                    emitted_first_frame: false,
-                    elapsed_ms: 0.0,
-                    charge_locked: lock,
-                    charge_hold_target_ms: charge_target_ms,
-                    emitted_charge_lock: false,
-                });
-            }
         }
 
         let Some(mut active) = self.active_cast else {
@@ -1063,17 +1060,6 @@ impl CastStateMachine {
             .hovered_target
             .filter(|target| target.category() == category)
             .map(PadActionTarget::index)
-    }
-
-    fn stage2_start_candidate(
-        side: PadSide,
-        update: PadUpdate,
-    ) -> Option<(PadSide, PadActionTarget)> {
-        if update.stage2_rising {
-            update.stage2_target.map(|t| (side, t))
-        } else {
-            None
-        }
     }
 
     fn update_pad(
