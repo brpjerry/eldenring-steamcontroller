@@ -28,8 +28,8 @@ pub use state::{
     HeavySlot2Action, HeavySlot2Controller, HeavySlot2Input, MAX_FULL_CHARGE_HOLD_MS, MAX_PRESSURE,
     MIN_FULL_CHARGE_HOLD_MS, MIN_STAGE2_PRESSURE_GAP, PadActionTarget, PadRuntimeState, PadSample,
     SLOT1_RESTORE_GRACE_MS, Slot1LockController, Slot1LockInput, SprintDodgeAction,
-    SprintDodgeController, SprintDodgeInput, SprintState, StateConfig, TouchpadState,
-    select_frame_haptic,
+    SprintDodgeController, SprintDodgeInput, SprintState, StateConfig, TOGGLE_SPRINT_STOP_GRACE_MS,
+    TouchpadState, select_frame_haptic,
 };
 pub use triton::{
     BackPaddle, BackPaddles, DEFAULT_HAPTIC_STRENGTH, HID_HAPTIC_COMMAND_REPORT_BYTES,

@@ -1016,6 +1016,9 @@ impl SpellWheelOverlay {
                             }
                         }
                     }
+                    if ui.checkbox("Toggle Sprint (Tap Paddle On/Off)", &mut cfg.toggle_sprint) {
+                        *dirty = true;
+                    }
                     let _col = ui.push_style_color(StyleColor::Text, [0.95, 0.80, 0.35, 0.95]);
                     ui.text_wrapped(
                         "Steam Input tip: leave the chosen back paddle Unbound in your Elden Ring controller layout so it does not send duplicate inputs.",

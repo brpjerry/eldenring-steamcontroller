@@ -476,6 +476,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         physical_strong_attack,
         physical_use_item_held,
         physical_face_dodge_held,
+        physical_crouch_pressed,
         pad_moving,
         attack_vidx,
         strong_attack_vidx,
@@ -495,6 +496,9 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
                 pad.poll_digital_input(UserInputKey::UseItem),
                 cfg.split_sprint_dodge && poll_raw_digital_key(pad, UserInputKey::Backstep),
                 cfg.split_sprint_dodge
+                    && cfg.toggle_sprint
+                    && pad.poll_digital_input(UserInputKey::Crouch),
+                cfg.split_sprint_dodge
                     && (pad.poll_digital_input(UserInputKey::MoveForwards)
                         || pad.poll_digital_input(UserInputKey::MoveBackwards)
                         || pad.poll_digital_input(UserInputKey::MoveLeft)
@@ -507,11 +511,11 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
                 resolve_digital_vidx(pad, UserInputKey::Backstep),
             ),
             None => (
-                false, false, false, false, false, false, None, None, None, None, None, None,
+                false, false, false, false, false, false, false, None, None, None, None, None, None,
             ),
         },
         _ => (
-            false, false, false, false, false, false, None, None, None, None, None, None,
+            false, false, false, false, false, false, false, None, None, None, None, None, None,
         ),
     };
 
@@ -997,12 +1001,15 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
             input.connected && cfg.sprint_back_paddle.is_pressed(input.back_paddles);
         local.sprint_dodge.step(SprintDodgeInput {
             enabled: input.connected,
+            toggle_sprint: cfg.toggle_sprint,
             allow_gameplay: allow_polling && !settings_open && !menu_popup_open,
             physical_face_dodge_held,
+            crouch_pressed: physical_crouch_pressed,
             sprint_paddle_held,
             is_moving,
             is_mounted,
             on_ladder,
+            dt_ms,
         })
     } else {
         local.sprint_dodge.reset();
