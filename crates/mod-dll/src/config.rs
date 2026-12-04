@@ -84,7 +84,7 @@ pub struct ModConfig {
     /// Angular hysteresis in degrees to prevent boundary flicker near diagonals.
     pub hysteresis_deg: f32,
     /// Optional Click-mode pressure threshold (0.0 = disabled, hardware click bit only).
-    /// Ignored in non-Click trigger modes.
+    /// Ignored in non-Click trigger modes, except by Hardswaps pads in `HoverOnly` (Click fallback).
     pub pressure_click_threshold: f32,
     /// When true, pressing harder past `charge_pressure_threshold` automatically latches a
     /// full-charge cast on chargeable spells.

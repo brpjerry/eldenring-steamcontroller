@@ -926,7 +926,9 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
 
     let active_raw_slot = player_data.equipment.equip_magic_data.selected_slot;
     let active_quick_raw_slot = player_data.equipment.equip_item_data.selected_quick_slot;
-    let hardswap_lockout = hardswap_lockout_reason(player_ins);
+    let hardswap_lockout = hardswaps_assigned
+        .then(|| hardswap_lockout_reason(player_ins))
+        .flatten();
     let active_charge_progress = if active_cast_charge_locked {
         local.sm.active_charge_progress()
     } else {

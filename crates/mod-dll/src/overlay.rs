@@ -858,6 +858,13 @@ impl SpellWheelOverlay {
                             self.preview_category = Some(PadCategory::Hardswaps);
                             *dirty = true;
                         }
+                        if max_weapons <= max_primary {
+                            let _col =
+                                ui.push_style_color(StyleColor::Text, [0.95, 0.78, 0.35, 0.95]);
+                            ui.text_wrapped(
+                                "Note: Hardswap Overflow stays empty until Max Hardswap Weapons exceeds Primary Pad Max Hardswaps.",
+                            );
+                        }
                     }
                     if ui.checkbox(
                         "Rotate Hardswap Zones Half-Step (4 -> Corners)",

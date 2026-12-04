@@ -1331,7 +1331,7 @@ mod tests {
 
     // Bugs caught: 0, False positives: 1
     #[test]
-    fn pad_category_slot_slice_covers_all_25_role_pairings_and_uncapped_primary() {
+    fn pad_category_slot_slice_covers_all_role_pairings_and_uncapped_primary() {
         // Primary + Overflow splits at primary_max.
         assert_eq!(
             pad_category_slot_slice(
@@ -2645,6 +2645,29 @@ mod tests {
                 4,
             ),
             (0..10).collect::<Vec<_>>()
+        );
+        // Default 4/4 split gives empty overflow, and fewer owned weapons than max_weapons shrinks pool.
+        assert!(
+            pad_hardswap_indices(
+                PadSide::Left,
+                PadAssignment::HardswapOverflow,
+                PadAssignment::Hardswaps,
+                10,
+                4,
+                4,
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            pad_hardswap_indices(
+                PadSide::Right,
+                PadAssignment::Disabled,
+                PadAssignment::Hardswaps,
+                2,
+                6,
+                4,
+            ),
+            vec![0, 1]
         );
     }
 }
