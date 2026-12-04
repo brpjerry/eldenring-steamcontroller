@@ -11,8 +11,8 @@ use std::time::Instant;
 
 use eldenring::cs::{
     CSInGamePad, CSMenuManImp, CSMouseMan, CSPad, CSTaskGroupIndex, CSTaskImp, ChrAsmArmStyle,
-    ChrAsmSlot, EquipGameData, EquipParamGoods, EquipParamWeapon, GaitemHandle, GameDataMan,
-    ItemCategory, LadderState, Magic, SoloParamRepository, UserInputKey, WorldChrMan,
+    ChrAsmSlot, EquipGameData, EquipParamGoods, GaitemHandle, GameDataMan, ItemCategory,
+    LadderState, Magic, SoloParamRepository, UserInputKey, WorldChrMan,
 };
 use eldenring::fd4::{FD4PadManager, FD4TaskData, InputType};
 use er_sc_core::{
@@ -26,15 +26,16 @@ use fromsoftware_shared::{FromStatic, SharedTaskImpExt};
 use tracing::{debug, info, warn};
 
 use crate::config::ModConfig;
-use crate::items::{EquippedConsumableInfo, classify_goods_state, lookup_item_name};
-use crate::spells::{AttunedSpellInfo, SpellSchool, lookup_spell_name};
-use crate::state::{DiagnosticsInfo, SharedState};
-use crate::weapons::runtime::{
+use crate::hardswap::runtime::{
     ARMAMENT_SLOTS, EquipGearFn, HardswapOutcome, execute_hardswap, hardswap_lockout_reason,
     resolve_equip_gear_fn,
 };
+use crate::items::{EquippedConsumableInfo, classify_goods_state, has_enough_fp, lookup_item_name};
+use crate::spells::{AttunedSpellInfo, SpellSchool, lookup_spell_name};
+use crate::state::{DiagnosticsInfo, SharedState};
 use crate::weapons::{
-    HardswapWeaponInfo, UNARMED_WEAPON_PARAM_ID, lookup_weapon_name, weapon_upgrade_level,
+    HardswapWeaponInfo, UNARMED_WEAPON_PARAM_ID, lookup_weapon_name, unupgraded_id, weapon_row,
+    weapon_upgrade_level,
 };
 
 /// `CSRideNode::ride_state` value while actively riding Torrent (`0 = none`, `3 = getting on`,
@@ -459,7 +460,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
                 fp_cost,
                 chargeable,
                 slot_length,
-                has_enough_fp: fp_cost <= 0 || current_fp >= fp_cost as u32,
+                has_enough_fp: has_enough_fp(fp_cost, current_fp),
             }
         })
         .collect();
@@ -1218,19 +1219,14 @@ fn extract_recent_weapons(
             continue;
         }
         let param_id = entry.item_id.param_id();
-        let unupgraded_id = (param_id / 100) * 100;
-        if param_id == 0 || unupgraded_id == UNARMED_WEAPON_PARAM_ID {
+        if param_id == 0 || unupgraded_id(param_id) == UNARMED_WEAPON_PARAM_ID {
             continue;
         }
 
         // Filter strictly to hand-equippable Armaments (melee, staves, seals, shields, bows,
         // crossbows, torches), excluding arrows and bolts which share `ItemCategory::Weapon`.
         if let Some(sp) = solo_param {
-            let base_id = (param_id / 10_000) * 10_000;
-            let wep = sp
-                .get::<EquipParamWeapon>(unupgraded_id)
-                .or_else(|| sp.get::<EquipParamWeapon>(base_id));
-            let Some(wep) = wep else {
+            let Some(wep) = weapon_row(sp, param_id) else {
                 continue;
             };
             if (!wep.right_hand_equipable() && !wep.left_hand_equipable())
@@ -1258,13 +1254,8 @@ fn extract_recent_weapons(
         .enumerate()
         .map(|(compact_index, cand)| {
             let param_id = cand.param_id();
-            let unupgraded_id = (param_id / 100) * 100;
-            let base_id = (param_id / 10_000) * 10_000;
             let icon_id = solo_param
-                .and_then(|sp| {
-                    sp.get::<EquipParamWeapon>(unupgraded_id)
-                        .or_else(|| sp.get::<EquipParamWeapon>(base_id))
-                })
+                .and_then(|sp| weapon_row(sp, param_id))
                 .map(|w| w.icon_id())
                 .filter(|&id| id != u16::MAX);
             let name = lookup_weapon_name(param_id, fmg_names, custom_names);
@@ -1303,8 +1294,7 @@ fn inspect_catalyst(
     let Some(sp) = solo_param else {
         return CatalystCapabilities::default();
     };
-    let base_id = ((raw_weapon_id as u32) / 100) * 100;
-    let Some(wep) = sp.get::<EquipParamWeapon>(base_id) else {
+    let Some(wep) = weapon_row(sp, raw_weapon_id as u32) else {
         return CatalystCapabilities::default();
     };
     CatalystCapabilities::from_weapon_param(

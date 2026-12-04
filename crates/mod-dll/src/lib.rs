@@ -1,5 +1,6 @@
 pub mod bhd;
 pub mod config;
+pub mod hardswap;
 pub mod icons;
 pub mod items;
 pub mod names;

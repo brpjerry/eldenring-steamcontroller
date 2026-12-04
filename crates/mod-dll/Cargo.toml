@@ -23,6 +23,8 @@ toml.workspace = true
 eldenring = { git = "https://github.com/vswarte/fromsoftware-rs", rev = "57023153d786c4b13fe95d9170e6dcd9d35093ea" }
 fromsoftware-shared = { git = "https://github.com/vswarte/fromsoftware-rs", rev = "57023153d786c4b13fe95d9170e6dcd9d35093ea" }
 hudhook = { version = "0.9.3", default-features = false, features = ["dx12"] }
+# Same version `fromsoftware-shared` uses; needed for the `Pe` trait on `Program`.
+pelite = "0.10"
 tracing.workspace = true
 tracing-appender = "0.2.3"
 tracing-panic = "0.1"

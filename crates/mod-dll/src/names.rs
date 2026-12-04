@@ -56,6 +56,34 @@ fn merge_fmg_tables(
     Ok(merged_count)
 }
 
+/// Which table [`resolve_name`] found a name in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NameSource {
+    /// A user `[custom_*_names]` override.
+    Custom,
+    /// The game's own name table.
+    Native,
+}
+
+/// Finds a display name for the first of `ids` present in `custom`, else the first present in
+/// `native`, so a custom name for any candidate beats a native one. Returns the name, the index
+/// in `ids` of the candidate that matched, and its table. An id that does not fit the `i32` map
+/// keys never matches.
+pub fn resolve_name<'a, I: Copy + TryInto<i32>>(
+    ids: &[I],
+    custom: &'a BTreeMap<i32, String>,
+    native: &'a BTreeMap<i32, String>,
+) -> Option<(&'a str, usize, NameSource)> {
+    [(custom, NameSource::Custom), (native, NameSource::Native)]
+        .into_iter()
+        .find_map(|(names, source)| {
+            ids.iter().enumerate().find_map(|(index, &id)| {
+                let name = names.get(&id.try_into().ok()?)?;
+                Some((name.as_str(), index, source))
+            })
+        })
+}
+
 #[cfg(windows)]
 mod runtime {
     use std::collections::BTreeMap;
@@ -177,6 +205,32 @@ pub use runtime::spawn_fmg_name_loader;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn resolve_name_tries_every_custom_candidate_before_native_and_reports_the_match() {
+        let custom = BTreeMap::from([(30, "custom 30".to_string())]);
+        let native = BTreeMap::from([(10, "native 10".to_string()), (30, "native 30".to_string())]);
+
+        assert_eq!(
+            resolve_name(&[10u32, 20, 30], &custom, &native),
+            Some(("custom 30", 2, NameSource::Custom))
+        );
+        assert_eq!(
+            resolve_name(&[20u32, 10], &custom, &native),
+            Some(("native 10", 1, NameSource::Native))
+        );
+        assert_eq!(resolve_name(&[20u32], &custom, &native), None);
+        // Signed ids work as-is; unsigned ids beyond the `i32` keys are skipped, not wrapped.
+        assert_eq!(
+            resolve_name(&[10i32], &custom, &native),
+            Some(("native 10", 0, NameSource::Native))
+        );
+        assert_eq!(
+            resolve_name(&[u32::MAX, 10], &custom, &native),
+            Some(("native 10", 1, NameSource::Native))
+        );
+    }
 
     // Bugs caught: 0, False positives: 0
     #[test]

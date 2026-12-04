@@ -6,6 +6,8 @@ use std::collections::BTreeMap;
 
 pub use er_sc_core::SpellSchool;
 
+use crate::names::resolve_name;
+
 /// Snapshot of a single attuned player spell, safely transferred from the game thread
 /// to the DX12 ImGui overlay thread.
 #[derive(Debug, Clone)]
@@ -35,8 +37,8 @@ pub struct AttunedSpellInfo {
 /// Looks up a human-readable display name for an Elden Ring spell `param_id`.
 /// Checks user overrides first, then the built-in Base + Shadow of the Erdtree table.
 pub fn lookup_spell_name(param_id: i32, custom_names: &BTreeMap<i32, String>) -> String {
-    if let Some(custom) = custom_names.get(&param_id) {
-        return custom.clone();
+    if let Some((custom, ..)) = resolve_name(&[param_id], custom_names, &BTreeMap::new()) {
+        return custom.to_string();
     }
     if let Ok(idx) = SPELL_NAMES.binary_search_by_key(&param_id, |&(id, _)| id) {
         return SPELL_NAMES[idx].1.to_string();
