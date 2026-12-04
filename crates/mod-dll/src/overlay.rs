@@ -5,14 +5,14 @@ use std::f32::consts::PI;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use er_sc_core::{
     BackPaddle, CastHand, HapticEvent, HardswapHand, MAX_FULL_CHARGE_HOLD_MS, MAX_HARDSWAP_WEAPONS,
     MAX_PRESSURE, MAX_PRIMARY_PAD_CONSUMABLES, MAX_PRIMARY_PAD_SPELLS, MIN_FULL_CHARGE_HOLD_MS,
     PadAssignment, PadCategory, PadOverlayActivity, PadSide, PadWheel, PadZoneSpec, PerPad,
-    TriggerMode, ZoneGeometry, clamp_to_rounded_square, clamp_wheel_center_to_viewport,
+    StateConfig, TriggerMode, ZoneGeometry, clamp_to_rounded_square, clamp_wheel_center_to_viewport,
     compute_banner_placement, compute_icon_layout, dynamic_zones, ease_out_fade_alpha,
     preferred_pad_for_category, resolve_cast_button, rounded_square_boundary_point,
     rounded_square_sector_samples, select_shared_overlay_pad,
@@ -51,6 +51,19 @@ const COL_CONSUMABLE_BRONZE: [f32; 3] = [0.84, 0.74, 0.56];
 const COL_WEAPON_RIM: [f32; 3] = [0.68, 0.75, 0.84];
 const COL_WEAPON_SILVER: [f32; 3] = [0.88, 0.84, 0.72];
 const COL_LOW_FP: [f32; 3] = [0.88, 0.38, 0.34];
+
+// Settings panel text colors.
+const PANEL_OK: [f32; 4] = [0.35, 0.90, 0.45, 1.0];
+const PANEL_WAITING: [f32; 4] = [0.95, 0.80, 0.30, 1.0];
+const PANEL_DISCONNECTED: [f32; 4] = [0.95, 0.35, 0.30, 1.0];
+const PANEL_ERROR: [f32; 4] = [0.95, 0.45, 0.40, 1.0];
+const PANEL_NOTE: [f32; 4] = [0.95, 0.78, 0.35, 0.95];
+const PANEL_TIP: [f32; 4] = [0.95, 0.80, 0.35, 0.95];
+const PANEL_HINT: [f32; 4] = [0.72, 0.67, 0.56, 0.92];
+const PANEL_HINT_FAINT: [f32; 4] = [0.72, 0.67, 0.56, 0.78];
+const PANEL_READOUT: [f32; 4] = [0.82, 0.76, 0.62, 1.0];
+const PANEL_SAVING: [f32; 4] = [0.82, 0.76, 0.62, 0.85];
+const PANEL_SAVED: [f32; 4] = [0.55, 0.86, 0.58, 0.90];
 
 pub struct SpellWheelOverlay {
     shared: Arc<SharedState>,
@@ -295,17 +308,11 @@ impl ImguiRenderLoop for SpellWheelOverlay {
 
         let mut force_save_now = false;
         if settings_open {
-            let mut config_dirty = false;
-            self.render_settings_window(
-                ui,
-                &mut cfg,
-                &snap,
-                &mut settings_open,
-                &mut config_dirty,
-                &mut force_save_now,
-            );
+            let panel = self.render_settings_window(ui, &mut cfg, &snap);
+            settings_open = panel.open;
+            force_save_now = panel.force_save;
 
-            if config_dirty {
+            if panel.dirty {
                 cfg.state.sanitize();
                 let now = Instant::now();
                 self.pending_save_since.get_or_insert(now);
@@ -497,850 +504,761 @@ impl SpellWheelOverlay {
         ui: &Ui,
         cfg: &mut ModConfig,
         snap: &HudSnapshot,
-        settings_open: &mut bool,
-        dirty: &mut bool,
-        force_save_now: &mut bool,
-    ) {
+    ) -> SettingsOutcome {
         let [disp_w, disp_h] = ui.io().display_size;
         let scale = overlay_ui_scale(disp_h);
         let win_w = 500.0 * scale;
         let win_h = 720.0 * scale;
         let pos_x = (disp_w - win_w - 40.0 * scale).max(20.0 * scale);
+        let mut open = true;
+        let mut force_save = false;
+        let mut p = Panel { ui, dirty: false };
         ui.window("Steam Controller Wheel")
-            .opened(settings_open)
+            .opened(&mut open)
             .size([win_w, win_h], Condition::FirstUseEver)
             .position([pos_x, 40.0 * scale], Condition::FirstUseEver)
             .build(|| {
-                let status_col = if snap.controller_connected {
-                    [0.35, 0.90, 0.45, 1.0]
-                } else if snap.hid_attached {
-                    [0.95, 0.80, 0.30, 1.0]
-                } else {
-                    [0.95, 0.35, 0.30, 1.0]
-                };
-                let status_text = if snap.controller_connected {
-                    format!(
-                        "HID: {} ({} iface) | Steam Controller: Active",
-                        snap.diag.hid_backend, snap.diag.hid_open_devices
-                    )
-                } else if snap.hid_attached {
-                    format!(
-                        "HID: {} ({} iface) | Waiting for controller state...",
-                        snap.diag.hid_backend, snap.diag.hid_open_devices
-                    )
-                } else {
-                    format!("HID: {} (no Steam Controller open)", snap.diag.hid_backend)
-                };
-                ui.text_colored(status_col, status_text);
-                ui.separator();
-
-                ui.text("Pad Setup");
-                for side in PadSide::BOTH {
-                    let assignment = cfg.state.assignment_mut(side);
-                    if let Some(_combo) =
-                        ui.begin_combo(format!("{} Pad", side.label()), assignment.label())
-                    {
-                        for role in PadAssignment::ALL {
-                            let selected = *assignment == role;
-                            if ui.selectable_config(role.label()).selected(selected).build() {
-                                *assignment = role;
-                                if let Some(cat) = role.category() {
-                                    self.preview_category = Some(cat);
-                                }
-                                *dirty = true;
-                            }
-                        }
+                settings_status_header(ui, snap);
+                self.pad_setup_section(&mut p, cfg);
+                for section in &CATEGORY_SECTIONS {
+                    if cfg.state.has_category(section.category) {
+                        self.category_section(&mut p, cfg, snap, section);
                     }
                 }
-
-                let assignments = cfg.state.assignments();
-                let has_role = |role| assignments.left == role || assignments.right == role;
-                let has_spells = cfg.state.has_category(PadCategory::Spells);
-                let has_spell_primary = has_role(PadAssignment::Spells);
-                let has_spell_overflow = cfg.state.has_overflow_for(PadCategory::Spells);
-                let has_consumables = cfg.state.has_category(PadCategory::Consumables);
-                let has_consumable_primary = has_role(PadAssignment::Consumables);
-                let has_consumable_overflow = cfg.state.has_overflow_for(PadCategory::Consumables);
-                let has_hardswaps = cfg.state.has_category(PadCategory::Hardswaps);
-                let has_hardswap_primary = has_role(PadAssignment::Hardswaps);
-                let has_hardswap_overflow = cfg.state.has_overflow_for(PadCategory::Hardswaps);
-                let any_pad_enabled =
-                    !assignments.left.is_disabled() || !assignments.right.is_disabled();
-
-                if !any_pad_enabled {
-                    let _col = ui.push_style_color(StyleColor::Text, [0.95, 0.78, 0.35, 0.95]);
-                    ui.text_wrapped("Both pads are Disabled; trackpad wheels are inactive.");
-                } else {
-                    if has_spell_overflow && !has_spell_primary {
-                        let _col =
-                            ui.push_style_color(StyleColor::Text, [0.95, 0.78, 0.35, 0.95]);
-                        ui.text_wrapped(
-                            "Note: Spell Overflow has no primary Spells pad; showing slots after Primary Pad Max Spells.",
-                        );
-                    }
-                    if has_consumable_overflow && !has_consumable_primary {
-                        let _col =
-                            ui.push_style_color(StyleColor::Text, [0.95, 0.78, 0.35, 0.95]);
-                        ui.text_wrapped(
-                            "Note: Consumable Overflow has no primary Consumables pad; showing slots after Primary Pad Max Consumables.",
-                        );
-                    }
-                    if has_hardswap_overflow && !has_hardswap_primary {
-                        let _col =
-                            ui.push_style_color(StyleColor::Text, [0.95, 0.78, 0.35, 0.95]);
-                        ui.text_wrapped(
-                            "Note: Hardswap Overflow has no primary Hardswaps pad; showing weapons after Primary Pad Max Hardswaps.",
-                        );
-                    }
-                }
-
-                if let Some(_combo) =
-                    ui.begin_combo("Trigger Mode", cfg.state.trigger_mode.label())
-                {
-                    for mode in TriggerMode::ALL {
-                        let selected = cfg.state.trigger_mode == mode;
-                        if ui.selectable_config(mode.label()).selected(selected).build() {
-                            cfg.state.trigger_mode = mode;
-                            *dirty = true;
-                        }
-                    }
-                }
-                if ui
-                    .slider_config("Center Deadzone", 0.0, 0.65)
-                    .display_format("%.2f")
-                    .build(&mut cfg.state.center_deadzone)
-                {
-                    *dirty = true;
-                }
-                if ui
-                    .slider_config("Angle Hysteresis (deg)", 0.0, 15.0)
-                    .display_format("%.1f")
-                    .build(&mut cfg.state.hysteresis_deg)
-                {
-                    *dirty = true;
-                }
-
-                if has_spells {
-                    ui.separator();
-                    ui.text("Spells");
-                    if cfg.state.trigger_mode.casts_from_touchpad() {
-                        if let Some(_combo) = ui.begin_combo("Cast Hand", cfg.cast_hand.label()) {
-                            for hand in CastHand::ALL {
-                                let selected = cfg.cast_hand == hand;
-                                if ui.selectable_config(hand.label()).selected(selected).build() {
-                                    cfg.cast_hand = hand;
-                                    *dirty = true;
-                                }
-                            }
-                        }
-                    } else {
-                        let hint = if cfg.state.lock_slot1_default_spell {
-                            "Hover selects spell; lifting reverts to Slot 1. Cast with R1/L1/R2/L2."
-                        } else {
-                            "Hover switches active spell; cast with R1/L1/R2/L2."
-                        };
-                        let _col =
-                            ui.push_style_color(StyleColor::Text, [0.72, 0.67, 0.56, 0.92]);
-                        ui.text_wrapped(hint);
-                    }
-                    if ui.checkbox(
-                        "Lock Slot 1 to Default Spell",
-                        &mut cfg.state.lock_slot1_default_spell,
-                    ) {
-                        self.preview_category = Some(PadCategory::Spells);
-                        *dirty = true;
-                    }
-                    if ui.checkbox(
-                        "Catalyst Heavy Attack (R2) Casts Slot 2",
-                        &mut cfg.state.catalyst_heavy_casts_slot2,
-                    ) {
-                        self.preview_category = Some(PadCategory::Spells);
-                        *dirty = true;
-                    }
-                    if has_spell_overflow
-                        && count_slider(
-                            ui,
-                            "Primary Pad Max Spells",
-                            MAX_PRIMARY_PAD_SPELLS,
-                            &mut cfg.state.primary_pad_max_spells,
-                        )
-                    {
-                        self.preview_category = Some(PadCategory::Spells);
-                        *dirty = true;
-                    }
-                    if ui.checkbox(
-                        "Rotate Spell Zones Half-Step (4 -> Corners)",
-                        &mut cfg.state.rotate_spell_zones_half_step,
-                    ) {
-                        self.preview_category = Some(PadCategory::Spells);
-                        *dirty = true;
-                    }
-                }
-
-                if has_consumables {
-                    ui.separator();
-                    ui.text("Consumables");
-                    if ui.checkbox(
-                        "Lock Slot 1 to Default Consumable",
-                        &mut cfg.state.lock_slot1_default_consumable,
-                    ) {
-                        self.preview_category = Some(PadCategory::Consumables);
-                        *dirty = true;
-                    }
-                    if has_consumable_overflow
-                        && count_slider(
-                            ui,
-                            "Primary Pad Max Consumables",
-                            MAX_PRIMARY_PAD_CONSUMABLES,
-                            &mut cfg.state.primary_pad_max_consumables,
-                        )
-                    {
-                        self.preview_category = Some(PadCategory::Consumables);
-                        *dirty = true;
-                    }
-                    if ui.checkbox(
-                        "Rotate Consumable Zones Half-Step (4 -> Corners)",
-                        &mut cfg.state.rotate_consumable_zones_half_step,
-                    ) {
-                        self.preview_category = Some(PadCategory::Consumables);
-                        *dirty = true;
-                    }
-                }
-
-                if has_hardswaps {
-                    ui.separator();
-                    ui.text("Hardswaps (Recent Weapons)");
-                    if !snap.diag.hardswap_ready {
-                        let _col = ui.push_style_color(StyleColor::Text, [0.95, 0.45, 0.40, 1.0]);
-                        ui.text_wrapped(format!(
-                            "Hardswaps unavailable: {}",
-                            snap.diag.hardswap_status
-                        ));
-                    }
-                    if cfg.state.trigger_mode == TriggerMode::HoverOnly {
-                        let _col = ui.push_style_color(StyleColor::Text, [0.95, 0.80, 0.35, 0.95]);
-                        ui.text_wrapped(
-                            "Hover Only mode: Hardswaps still execute on Click (soft-press or trackpad click).",
-                        );
-                    }
-                    if let Some(_combo) =
-                        ui.begin_combo("Target Hand", cfg.state.hardswap_hand.label())
-                    {
-                        for hand in HardswapHand::ALL {
-                            let selected = cfg.state.hardswap_hand == hand;
-                            if ui.selectable_config(hand.label()).selected(selected).build() {
-                                cfg.state.hardswap_hand = hand;
-                                self.preview_category = Some(PadCategory::Hardswaps);
-                                self.preview_hardswap_right = None;
-                                *dirty = true;
-                            }
-                        }
-                    }
-                    if count_slider(
-                        ui,
-                        "Max Hardswap Weapons",
-                        MAX_HARDSWAP_WEAPONS,
-                        &mut cfg.state.hardswap_max_weapons,
-                    ) {
-                        self.preview_category = Some(PadCategory::Hardswaps);
-                        *dirty = true;
-                    }
-                    if has_hardswap_overflow {
-                        if count_slider(
-                            ui,
-                            "Primary Pad Max Hardswaps",
-                            MAX_HARDSWAP_WEAPONS,
-                            &mut cfg.state.primary_pad_max_hardswaps,
-                        ) {
-                            self.preview_category = Some(PadCategory::Hardswaps);
-                            *dirty = true;
-                        }
-                        if cfg.state.hardswap_max_weapons <= cfg.state.primary_pad_max_hardswaps {
-                            let _col =
-                                ui.push_style_color(StyleColor::Text, [0.95, 0.78, 0.35, 0.95]);
-                            ui.text_wrapped(
-                                "Note: Hardswap Overflow stays empty until Max Hardswap Weapons exceeds Primary Pad Max Hardswaps.",
-                            );
-                        }
-                    }
-                    if ui.checkbox(
-                        "Rotate Hardswap Zones Half-Step (4 -> Corners)",
-                        &mut cfg.state.rotate_hardswap_zones_half_step,
-                    ) {
-                        self.preview_category = Some(PadCategory::Hardswaps);
-                        *dirty = true;
-                    }
-                }
-
-                let show_soft_press = cfg.state.trigger_mode == TriggerMode::Click
-                    || (has_hardswaps && cfg.state.trigger_mode == TriggerMode::HoverOnly);
-                let show_charge_tuning =
-                    has_spells && cfg.state.trigger_mode.casts_from_touchpad();
-                if any_pad_enabled && (show_soft_press || show_charge_tuning) {
-                    ui.separator();
-                    ui.text("Force & Charge Tuning");
-                    if show_soft_press
-                        && ui
-                            .slider_config("Soft-Press Threshold", 0.0, 1.50)
-                            .display_format("%.2f (0=click bit)")
-                            .build(&mut cfg.state.pressure_click_threshold)
-                    {
-                        *dirty = true;
-                    }
-                    if show_charge_tuning {
-                        if ui.checkbox(
-                            "Press Harder to Charge Cast (Spells)",
-                            &mut cfg.state.hard_press_charge_enabled,
-                        ) {
-                            *dirty = true;
-                        }
-                        if cfg.state.hard_press_charge_enabled {
-                            let min_stage2 = cfg.state.min_charge_pressure_threshold();
-                            let mut stage2_display =
-                                cfg.state.effective_charge_pressure_threshold();
-                            if ui
-                                .slider_config(
-                                    "Hard-Press Charge Threshold",
-                                    min_stage2,
-                                    MAX_PRESSURE,
-                                )
-                                .display_format("%.2f")
-                                .build(&mut stage2_display)
-                            {
-                                cfg.state.charge_pressure_threshold = stage2_display;
-                                *dirty = true;
-                            }
-                            let mut hold_ms = cfg.state.full_charge_hold_ms as i32;
-                            if ui
-                                .slider_config(
-                                    "Full-Charge Hold (ms)",
-                                    MIN_FULL_CHARGE_HOLD_MS as i32,
-                                    MAX_FULL_CHARGE_HOLD_MS as i32,
-                                )
-                                .display_format("%d ms")
-                                .build(&mut hold_ms)
-                            {
-                                cfg.state.full_charge_hold_ms = u32::try_from(hold_ms).unwrap_or(0);
-                                *dirty = true;
-                            }
-                        }
-                    }
-                    ui.text_colored(
-                        [0.82, 0.76, 0.62, 1.0],
-                        format!(
-                            "Pressure  R: {:.2} (peak {:.2})  |  L: {:.2} (peak {:.2})",
-                            snap.pads.right.state.sample.pressure,
-                            snap.pads.right.peak_pressure,
-                            snap.pads.left.state.sample.pressure,
-                            snap.pads.left.peak_pressure,
-                        ),
-                    );
-                    ui.same_line();
-                    if ui.small_button("Reset Peak") {
-                        self.shared
-                            .reset_peak_pressure
-                            .store(true, Ordering::Release);
-                    }
-                }
-
-                ui.separator();
-                ui.text("Haptics (Triton)");
-                let haptics_col = if snap.diag.hid_haptics_ok {
-                    [0.35, 0.90, 0.45, 1.0]
-                } else {
-                    [0.95, 0.80, 0.30, 1.0]
-                };
-                if ui.checkbox("Enable Aligned Haptics", &mut cfg.haptics_enabled) {
-                    *dirty = true;
-                }
-                if cfg.haptics_enabled {
-                    ui.same_line();
-                    if ui.checkbox("Zone-Crossing Ticks", &mut cfg.haptic_hover_ticks) {
-                        *dirty = true;
-                    }
-                    if ui
-                        .slider_config("Haptic Strength", 0.0, 1.0)
-                        .display_format("%.2f")
-                        .build(&mut cfg.haptic_strength)
-                    {
-                        *dirty = true;
-                    }
-                    for side in [PadSide::Left, PadSide::Right] {
-                        if ui.small_button(format!("Test {}", side.label())) {
-                            let strength = cfg.haptic_strength;
-                            self.shared.send_haptic(side, HapticEvent::CastClick, strength, None);
-                        }
-                        ui.same_line();
-                    }
-                } else {
-                    ui.same_line();
-                }
-                ui.text_colored(haptics_col, &snap.diag.hid_haptics_status);
-
-                ui.separator();
-                ui.text("Movement (Split Sprint / Dodge)");
-                if ui.checkbox(
-                    "Split Sprint / Dodge (Instant Dodge on B/Circle)",
-                    &mut cfg.split_sprint_dodge,
-                ) {
-                    *dirty = true;
-                }
-                if cfg.split_sprint_dodge {
-                    if let Some(_combo) =
-                        ui.begin_combo("Sprint Back Paddle", cfg.sprint_back_paddle.label())
-                    {
-                        for paddle in BackPaddle::ALL {
-                            let selected = cfg.sprint_back_paddle == paddle;
-                            if ui
-                                .selectable_config(paddle.label())
-                                .selected(selected)
-                                .build()
-                            {
-                                cfg.sprint_back_paddle = paddle;
-                                *dirty = true;
-                            }
-                        }
-                    }
-                    if ui.checkbox("Toggle Sprint (Tap Paddle On/Off)", &mut cfg.toggle_sprint) {
-                        *dirty = true;
-                    }
-                    let _col = ui.push_style_color(StyleColor::Text, [0.95, 0.80, 0.35, 0.95]);
-                    ui.text_wrapped(
-                        "Steam Input tip: leave the chosen back paddle Unbound in your Elden Ring controller layout so it does not send duplicate inputs.",
-                    );
-                }
-
-                ui.separator();
-                ui.text("Overlay");
-                if ui.checkbox("Enable Overlay", &mut cfg.overlay.enabled) {
-                    *dirty = true;
-                }
-                ui.same_line();
-                if ui.checkbox("Always Show", &mut cfg.overlay.always_show) {
-                    *dirty = true;
-                }
-                if ui.checkbox("Show Cost / Qty / +Lvl", &mut cfg.overlay.show_fp_cost) {
-                    *dirty = true;
-                }
-                ui.same_line();
-                if ui.checkbox("Show Slot Badges", &mut cfg.overlay.show_slot_badges) {
-                    *dirty = true;
-                }
-                if ui
-                    .slider_config("Overlay Size (1080p px)", 70.0, 260.0)
-                    .display_format("%.0f")
-                    .build(&mut cfg.overlay.wheel_radius_px)
-                {
-                    *dirty = true;
-                }
-                if ui
-                    .slider_config("Pad Corner Rounding", 0.0, 0.50)
-                    .display_format("%.2f")
-                    .build(&mut cfg.overlay.pad_corner_ratio)
-                {
-                    *dirty = true;
-                }
-                if ui
-                    .slider_config("Opacity", 0.25, 1.0)
-                    .display_format("%.2f")
-                    .build(&mut cfg.overlay.opacity)
-                {
-                    *dirty = true;
-                }
-                if ui
-                    .slider_config("Center Opacity", 0.0, 1.0)
-                    .display_format("%.2f")
-                    .build(&mut cfg.overlay.center_opacity)
-                {
-                    *dirty = true;
-                }
-                if cfg.overlay.always_show {
-                    for side in PadSide::BOTH {
-                        if assignments[side].is_disabled() {
-                            continue;
-                        }
-                        let anchor = cfg.overlay.pad_anchor_mut(side);
-                        for (axis, value) in ["X", "Y"].into_iter().zip(anchor) {
-                            let label = format!("{} Anchor {axis}", side.label());
-                            if ui
-                                .slider_config(label, 0.020, 0.980)
-                                .display_format("%.3f")
-                                .build(value)
-                            {
-                                *dirty = true;
-                            }
-                        }
-                    }
-                } else {
-                    let active_categories =
-                        (has_spells as u8) + (has_consumables as u8) + (has_hardswaps as u8);
-                    if active_categories >= 2 {
-                        ui.text("Preview Wheel:");
-                        if has_spells {
-                            ui.same_line();
-                            if ui.small_button("Spells##preview_spells") {
-                                self.preview_category = Some(PadCategory::Spells);
-                            }
-                        }
-                        if has_consumables {
-                            ui.same_line();
-                            if ui.small_button("Consumables##preview_consumables") {
-                                self.preview_category = Some(PadCategory::Consumables);
-                            }
-                        }
-                        if has_hardswaps {
-                            ui.same_line();
-                            if ui.small_button("Hardswaps##preview_hardswaps") {
-                                self.preview_category = Some(PadCategory::Hardswaps);
-                                self.preview_hardswap_right = None;
-                            }
-                        }
-                    }
-                    if has_spells {
-                        if ui
-                            .slider_config("Spell Anchor X", 0.020, 0.980)
-                            .display_format("%.3f")
-                            .build(&mut cfg.overlay.spell_anchor_x)
-                        {
-                            self.preview_category = Some(PadCategory::Spells);
-                            *dirty = true;
-                        }
-                        if ui
-                            .slider_config("Spell Anchor Y", 0.020, 0.980)
-                            .display_format("%.3f")
-                            .build(&mut cfg.overlay.spell_anchor_y)
-                        {
-                            self.preview_category = Some(PadCategory::Spells);
-                            *dirty = true;
-                        }
-                    }
-                    if has_consumables {
-                        if ui
-                            .slider_config("Consumable Anchor X", 0.020, 0.980)
-                            .display_format("%.3f")
-                            .build(&mut cfg.overlay.consumable_anchor_x)
-                        {
-                            self.preview_category = Some(PadCategory::Consumables);
-                            *dirty = true;
-                        }
-                        if ui
-                            .slider_config("Consumable Anchor Y", 0.020, 0.980)
-                            .display_format("%.3f")
-                            .build(&mut cfg.overlay.consumable_anchor_y)
-                        {
-                            self.preview_category = Some(PadCategory::Consumables);
-                            *dirty = true;
-                        }
-                    }
-                    if has_hardswaps {
-                        let targets_rh = PadSide::BOTH.into_iter().any(|s| {
-                            assignments[s].category() == Some(PadCategory::Hardswaps)
-                                && cfg.state.hardswap_hand.resolve_is_right_hand(s)
-                        });
-                        let targets_lh = PadSide::BOTH.into_iter().any(|s| {
-                            assignments[s].category() == Some(PadCategory::Hardswaps)
-                                && !cfg.state.hardswap_hand.resolve_is_right_hand(s)
-                        });
-                        if targets_rh {
-                            if ui
-                                .slider_config("Right Weapon Anchor X", 0.020, 0.980)
-                                .display_format("%.3f")
-                                .build(&mut cfg.overlay.right_weapon_anchor_x)
-                            {
-                                self.preview_category = Some(PadCategory::Hardswaps);
-                                self.preview_hardswap_right = Some(true);
-                                *dirty = true;
-                            }
-                            if ui
-                                .slider_config("Right Weapon Anchor Y", 0.020, 0.980)
-                                .display_format("%.3f")
-                                .build(&mut cfg.overlay.right_weapon_anchor_y)
-                            {
-                                self.preview_category = Some(PadCategory::Hardswaps);
-                                self.preview_hardswap_right = Some(true);
-                                *dirty = true;
-                            }
-                        }
-                        if targets_lh {
-                            if ui
-                                .slider_config("Left Weapon Anchor X", 0.020, 0.980)
-                                .display_format("%.3f")
-                                .build(&mut cfg.overlay.left_weapon_anchor_x)
-                            {
-                                self.preview_category = Some(PadCategory::Hardswaps);
-                                self.preview_hardswap_right = Some(false);
-                                *dirty = true;
-                            }
-                            if ui
-                                .slider_config("Left Weapon Anchor Y", 0.020, 0.980)
-                                .display_format("%.3f")
-                                .build(&mut cfg.overlay.left_weapon_anchor_y)
-                            {
-                                self.preview_category = Some(PadCategory::Hardswaps);
-                                self.preview_hardswap_right = Some(false);
-                                *dirty = true;
-                            }
-                        }
-                    }
-                }
-
-                ui.separator();
-                if ui.button("Reset Defaults") {
-                    *cfg = ModConfig {
-                        custom_spell_names: cfg.custom_spell_names.clone(),
-                        custom_item_names: cfg.custom_item_names.clone(),
-                        custom_weapon_names: cfg.custom_weapon_names.clone(),
-                        ..ModConfig::default()
-                    };
-                    *dirty = true;
-                    *force_save_now = true;
-                }
-                ui.same_line();
-                if self.pending_save_since.is_some() {
-                    ui.text_colored([0.82, 0.76, 0.62, 0.85], "Saving...");
-                } else if let Some((ref msg, is_err)) = self.save_status {
-                    let col = if is_err {
-                        [0.95, 0.45, 0.40, 1.0]
-                    } else {
-                        [0.55, 0.86, 0.58, 0.90]
-                    };
-                    let _text_col = ui.push_style_color(StyleColor::Text, col);
-                    ui.text_wrapped(msg);
-                } else {
-                    ui.text_colored([0.72, 0.67, 0.56, 0.78], "Changes auto-save to TOML");
-                }
-
-                ui.separator();
-                if ui.collapsing_header("Live Diagnostics & Attuned Spells", TreeNodeFlags::empty()) {
-                    ui.text(format!(
-                        "In-Game: {} | Polling: {} | HID Reports: {}",
-                        snap.diag.in_game, snap.diag.allow_polling, snap.diag.hid_reports_rx
-                    ));
-                    ui.text(format!(
-                        "HID Backend: {} | Open: {} | Last Report ID: {:?}",
-                        snap.diag.hid_backend,
-                        snap.diag.hid_open_devices,
-                        snap.diag.hid_last_report_id.map(|id| format!("0x{id:02x}")),
-                    ));
-                    ui.text(format!("Haptics: {}", snap.diag.hid_haptics_status));
-                    if let Some(ref err) = snap.diag.hid_last_error {
-                        ui.text_colored([0.95, 0.45, 0.40, 1.0], format!("Last HID Err: {err}"));
-                    }
-                    ui.text(format!(
-                        "FP: {}/{} | Memory Slots: {} | Active Raw Slot: {}",
-                        snap.current_fp, snap.max_fp, snap.unlocked_magic_slots, snap.active_raw_slot
-                    ));
-                    for side in PadSide::BOTH {
-                        let pad = &snap.pads[side];
-                        ui.text(format!(
-                            "{} Pad: t={} c={} s2={} lk={} ({:+.2},{:+.2}) p={:.2} pk={:.2} z={:?}",
-                            side.letter(),
-                            pad.state.sample.touched as u8,
-                            pad.state.sample.clicked as u8,
-                            pad.state.effective_charge_pressed as u8,
-                            pad.state.is_charge_locked as u8,
-                            pad.state.sample.x,
-                            pad.state.sample.y,
-                            pad.state.sample.pressure,
-                            pad.peak_pressure,
-                            pad.state.hovered_zone,
-                        ));
-                    }
-                    ui.text(format!(
-                        "Stance: {} | R Wep {} (S:{}/I:{}/W:{}) | L Wep {} (S:{}/I:{}/W:{})",
-                        snap.diag.stance.label(),
-                        snap.diag.right_weapon_id,
-                        snap.diag.right_catalyst.can_sorcery as u8,
-                        snap.diag.right_catalyst.can_incantation as u8,
-                        snap.diag.right_catalyst.is_weapon_catalyst as u8,
-                        snap.diag.left_weapon_id,
-                        snap.diag.left_catalyst.can_sorcery as u8,
-                        snap.diag.left_catalyst.can_incantation as u8,
-                        snap.diag.left_catalyst.is_weapon_catalyst as u8,
-                    ));
-                    let fmt_vidx = |v: Option<i32>| {
-                        v.map_or_else(|| "-".to_string(), |idx| idx.to_string())
-                    };
-                    ui.text(format!(
-                        "Input Idx: R1={} R2={} L1={} L2={} Use={} Dodge={}",
-                        fmt_vidx(snap.diag.attack_vidx),
-                        fmt_vidx(snap.diag.strong_attack_vidx),
-                        fmt_vidx(snap.diag.guard_vidx),
-                        fmt_vidx(snap.diag.skill_vidx),
-                        fmt_vidx(snap.diag.use_item_vidx),
-                        fmt_vidx(snap.diag.backstep_vidx),
-                    ));
-                    ui.text(format!(
-                        "Back Paddles: L4={} L5={} R4={} R5={} (raw 0x{:08x}) | Sprint: {}",
-                        snap.diag.back_paddles.l4 as u8,
-                        snap.diag.back_paddles.l5 as u8,
-                        snap.diag.back_paddles.r4 as u8,
-                        snap.diag.back_paddles.r5 as u8,
-                        snap.diag.raw_buttons,
-                        snap.diag.sprint_state.label(),
-                    ));
-                    ui.text(format!("Last Action: {}", snap.diag.last_cast_summary));
-                    ui.text(format!(
-                        "Hardswap: {} | FMG: Goods={} Weapons={}",
-                        snap.diag.hardswap_status,
-                        snap.diag.goods_names_loaded,
-                        snap.diag.weapon_names_loaded,
-                    ));
-                    let icon_stats = self.icons.stats();
-                    ui.text(format!(
-                        "Icons: {} GPU / {} decoded / {} queued / {} missing",
-                        icon_stats.gpu_loaded,
-                        icon_stats.cpu_decoded,
-                        icon_stats.pending_upload,
-                        icon_stats.missing,
-                    ));
-
-                    ui.separator();
-                    let reserve_slot2 = has_spells && snap.slot2_reserved;
-                    for spell in &snap.attuned_spells {
-                        let school_tag = match spell.school {
-                            SpellSchool::Sorcery => "Sor",
-                            SpellSchool::Incantation => "Inc",
-                            SpellSchool::Other => "Mag",
-                        };
-                        let lock_tag = if has_spells
-                            && cfg.state.lock_slot1_default_spell
-                            && spell.compact_index == 0
-                        {
-                            " [LOCKED]"
-                        } else if reserve_slot2 && spell.compact_index == 1 {
-                            " [R2]"
-                        } else {
-                            ""
-                        };
-                        let label = format!(
-                            "#{:02}{} [raw {}, icon {:?}] {} ({}, {} FP)",
-                            spell.compact_index + 1,
-                            lock_tag,
-                            spell.raw_slot_index,
-                            spell.icon_id,
-                            spell.name,
-                            school_tag,
-                            spell.fp_cost
-                        );
-                        ui.text(label);
-                        ui.same_line();
-                        if ui.small_button(format!("Cast##{}", spell.compact_index))
-                            && let Ok(mut m) = self.shared.manual_test_cast.lock()
-                        {
-                            *m = Some(spell.compact_index);
-                        }
-                    }
-
-                    if !snap.equipped_consumables.is_empty() {
-                        ui.separator();
-                        ui.text(format!(
-                            "Equipped Quick Items (active raw slot {}):",
-                            snap.active_quick_raw_slot
-                        ));
-                        for item in &snap.equipped_consumables {
-                            let active_tag = if item.raw_slot_index as i32 == snap.active_quick_raw_slot {
-                                " [ACTIVE]"
-                            } else {
-                                ""
-                            };
-                            let lock_tag = if has_consumables
-                                && cfg.state.lock_slot1_default_consumable
-                                && item.compact_index == 0
-                            {
-                                " [LOCKED]"
-                            } else {
-                                ""
-                            };
-                            let qty_tag = if item.is_consumable {
-                                format!("x{}", item.quantity)
-                            } else {
-                                "reusable".to_string()
-                            };
-                            let fp_tag = if item.fp_cost > 0 {
-                                format!(", {} FP", item.fp_cost)
-                            } else {
-                                String::new()
-                            };
-                            ui.text(format!(
-                                "#{:02}{}{} [raw {}, id {}, icon {:?}] {} ({}{})",
-                                item.compact_index + 1,
-                                lock_tag,
-                                active_tag,
-                                item.raw_slot_index,
-                                item.param_id,
-                                item.icon_id,
-                                item.name,
-                                qty_tag,
-                                fp_tag,
-                            ));
-                            ui.same_line();
-                            if ui.small_button(format!("Use##item_{}", item.compact_index))
-                                && let Ok(mut m) = self.shared.manual_test_item.lock()
-                            {
-                                *m = Some(item.compact_index);
-                            }
-                        }
-                    }
-
-                    if !snap.recent_weapons.is_empty() {
-                        ui.separator();
-                        ui.text(format!(
-                            "Recent Acquisition Weapons (top {}):",
-                            snap.recent_weapons.len()
-                        ));
-                        for wep in &snap.recent_weapons {
-                            let eq_tag = if wep.equipped_right_active {
-                                " [RH]"
-                            } else if wep.equipped_left_active {
-                                " [LH]"
-                            } else if wep.equipped_slot.is_some() {
-                                " [EQ]"
-                            } else {
-                                ""
-                            };
-                            ui.text(format!(
-                                "#{:02}{} [s{}, i{}] {}",
-                                wep.compact_index + 1,
-                                eq_tag,
-                                wep.sort_id,
-                                wep.inventory_slot,
-                                wep.name,
-                            ));
-                            if snap.diag.hardswap_ready {
-                                ui.same_line();
-                                if ui.small_button(format!("Equip RH##wep_r_{}", wep.compact_index))
-                                    && let Ok(mut m) = self.shared.manual_test_hardswap.lock()
-                                {
-                                    *m = Some((wep.gaitem_handle, true));
-                                }
-                                ui.same_line();
-                                if ui.small_button(format!("Equip LH##wep_l_{}", wep.compact_index))
-                                    && let Ok(mut m) = self.shared.manual_test_hardswap.lock()
-                                {
-                                    *m = Some((wep.gaitem_handle, false));
-                                }
-                            }
-                        }
-                    }
-                }
+                self.force_charge_section(&mut p, cfg, snap);
+                self.haptics_section(&mut p, cfg, snap);
+                movement_section(&mut p, cfg);
+                self.overlay_section(&mut p, cfg);
+                force_save = self.reset_and_save_section(&mut p, cfg);
+                self.diagnostics_section(ui, snap);
             });
+        let dirty = p.dirty;
+        SettingsOutcome { open, dirty, force_save }
+    }
+
+    /// Pad roles, the notes about them, and the trigger settings both pads share.
+    fn pad_setup_section(&mut self, p: &mut Panel<'_>, cfg: &mut ModConfig) {
+        p.ui.text("Pad Setup");
+        for side in PadSide::BOTH {
+            let assignment = cfg.state.assignment_mut(side);
+            let label = format!("{} Pad", side.label());
+            if p.combo(&label, assignment, &PadAssignment::ALL, PadAssignment::label)
+                && let Some(category) = assignment.category()
+            {
+                self.preview_category = Some(category);
+            }
+        }
+
+        let roles = cfg.state.assignments();
+        if roles.left.is_disabled() && roles.right.is_disabled() {
+            p.note(PANEL_NOTE, "Both pads are Disabled; trackpad wheels are inactive.");
+        } else {
+            for section in &CATEGORY_SECTIONS {
+                // A category's preferred pad is its primary one whenever it has one.
+                let preferred = preferred_pad_for_category(roles, section.category);
+                if preferred.is_some_and(|side| roles[side].is_overflow()) {
+                    p.note(PANEL_NOTE, section.orphan_overflow_note);
+                }
+            }
+        }
+
+        p.combo("Trigger Mode", &mut cfg.state.trigger_mode, &TriggerMode::ALL, TriggerMode::label);
+        p.slider("Center Deadzone", 0.0, 0.65, "%.2f", &mut cfg.state.center_deadzone);
+        p.slider("Angle Hysteresis (deg)", 0.0, 15.0, "%.1f", &mut cfg.state.hysteresis_deg);
+    }
+
+    /// The Spells, Consumables or Hardswaps section: the widgets only that category has, then
+    /// the ones all three have. Editing any of them (except Cast Hand) previews that wheel.
+    fn category_section(
+        &mut self,
+        p: &mut Panel<'_>,
+        cfg: &mut ModConfig,
+        snap: &HudSnapshot,
+        section: &CategorySection,
+    ) {
+        p.heading(section.title);
+        let mut edited = match section.category {
+            PadCategory::Spells => spell_widgets(p, cfg),
+            PadCategory::Consumables => p.check(
+                "Lock Slot 1 to Default Consumable",
+                &mut cfg.state.lock_slot1_default_consumable,
+            ),
+            PadCategory::Hardswaps => self.hardswap_widgets(p, cfg, snap),
+        };
+        let state = &mut cfg.state;
+        if state.has_overflow_for(section.category) {
+            edited |= p.count(
+                section.primary_max_label,
+                section.primary_max_limit,
+                (section.primary_max)(state),
+            );
+            if section.category == PadCategory::Hardswaps
+                && state.hardswap_max_weapons <= state.primary_pad_max_hardswaps
+            {
+                p.note(
+                    PANEL_NOTE,
+                    "Note: Hardswap Overflow stays empty until Max Hardswap Weapons exceeds Primary Pad Max Hardswaps.",
+                );
+            }
+        }
+        edited |= p.check(section.rotate_label, (section.rotate)(state));
+        if edited {
+            self.preview_category = Some(section.category);
+        }
+    }
+
+    /// The Hardswaps section's own widgets; returns whether one was edited.
+    fn hardswap_widgets(
+        &mut self,
+        p: &mut Panel<'_>,
+        cfg: &mut ModConfig,
+        snap: &HudSnapshot,
+    ) -> bool {
+        if !snap.diag.hardswap_ready {
+            p.note(PANEL_ERROR, format!("Hardswaps unavailable: {}", snap.diag.hardswap_status));
+        }
+        if cfg.state.trigger_mode == TriggerMode::HoverOnly {
+            p.note(
+                PANEL_TIP,
+                "Hover Only mode: Hardswaps still execute on Click (soft-press or trackpad click).",
+            );
+        }
+        let hand_edited = p.combo(
+            "Target Hand",
+            &mut cfg.state.hardswap_hand,
+            &HardswapHand::ALL,
+            HardswapHand::label,
+        );
+        if hand_edited {
+            self.preview_hardswap_right = None;
+        }
+        let max_edited = p.count(
+            "Max Hardswap Weapons",
+            MAX_HARDSWAP_WEAPONS,
+            &mut cfg.state.hardswap_max_weapons,
+        );
+        hand_edited || max_edited
+    }
+
+    fn force_charge_section(&self, p: &mut Panel<'_>, cfg: &mut ModConfig, snap: &HudSnapshot) {
+        let ui = p.ui;
+        let state = &mut cfg.state;
+        let roles = state.assignments();
+        let has_hardswaps = state.has_category(PadCategory::Hardswaps);
+        let show_soft_press = state.trigger_mode == TriggerMode::Click
+            || (has_hardswaps && state.trigger_mode == TriggerMode::HoverOnly);
+        let show_charge_tuning =
+            state.has_category(PadCategory::Spells) && state.trigger_mode.casts_from_touchpad();
+        let any_pad_enabled = !roles.left.is_disabled() || !roles.right.is_disabled();
+        if !any_pad_enabled || !(show_soft_press || show_charge_tuning) {
+            return;
+        }
+        p.heading("Force & Charge Tuning");
+        if show_soft_press {
+            p.slider(
+                "Soft-Press Threshold",
+                0.0,
+                1.50,
+                "%.2f (0=click bit)",
+                &mut state.pressure_click_threshold,
+            );
+        }
+        if show_charge_tuning {
+            p.check("Press Harder to Charge Cast (Spells)", &mut state.hard_press_charge_enabled);
+            if state.hard_press_charge_enabled {
+                let min_stage2 = state.min_charge_pressure_threshold();
+                let mut stage2_display = state.effective_charge_pressure_threshold();
+                if p.slider(
+                    "Hard-Press Charge Threshold",
+                    min_stage2,
+                    MAX_PRESSURE,
+                    "%.2f",
+                    &mut stage2_display,
+                ) {
+                    state.charge_pressure_threshold = stage2_display;
+                }
+                let mut hold_ms = state.full_charge_hold_ms as i32;
+                let (lo, hi) = (MIN_FULL_CHARGE_HOLD_MS as i32, MAX_FULL_CHARGE_HOLD_MS as i32);
+                let hold = ui.slider_config("Full-Charge Hold (ms)", lo, hi);
+                if p.edited(hold.display_format("%d ms").build(&mut hold_ms)) {
+                    state.full_charge_hold_ms = u32::try_from(hold_ms).unwrap_or(0);
+                }
+            }
+        }
+        ui.text_colored(
+            PANEL_READOUT,
+            format!(
+                "Pressure  R: {:.2} (peak {:.2})  |  L: {:.2} (peak {:.2})",
+                snap.pads.right.state.sample.pressure,
+                snap.pads.right.peak_pressure,
+                snap.pads.left.state.sample.pressure,
+                snap.pads.left.peak_pressure,
+            ),
+        );
+        ui.same_line();
+        if ui.small_button("Reset Peak") {
+            self.shared.reset_peak_pressure.store(true, Ordering::Release);
+        }
+    }
+
+    fn haptics_section(&self, p: &mut Panel<'_>, cfg: &mut ModConfig, snap: &HudSnapshot) {
+        let ui = p.ui;
+        p.heading("Haptics (Triton)");
+        p.check("Enable Aligned Haptics", &mut cfg.haptics_enabled);
+        // The status text ends the row of whichever widgets precede it.
+        ui.same_line();
+        if cfg.haptics_enabled {
+            p.check("Zone-Crossing Ticks", &mut cfg.haptic_hover_ticks);
+            p.slider("Haptic Strength", 0.0, 1.0, "%.2f", &mut cfg.haptic_strength);
+            for side in [PadSide::Left, PadSide::Right] {
+                if ui.small_button(format!("Test {}", side.label())) {
+                    let strength = cfg.haptic_strength;
+                    self.shared.send_haptic(side, HapticEvent::CastClick, strength, None);
+                }
+                ui.same_line();
+            }
+        }
+        let status_color = if snap.diag.hid_haptics_ok {
+            PANEL_OK
+        } else {
+            PANEL_WAITING
+        };
+        ui.text_colored(status_color, &snap.diag.hid_haptics_status);
+    }
+
+    fn overlay_section(&mut self, p: &mut Panel<'_>, cfg: &mut ModConfig) {
+        let ui = p.ui;
+        let roles = cfg.state.assignments();
+        let overlay = &mut cfg.overlay;
+        p.heading("Overlay");
+        p.check("Enable Overlay", &mut overlay.enabled);
+        ui.same_line();
+        p.check("Always Show", &mut overlay.always_show);
+        p.check("Show Cost / Qty / +Lvl", &mut overlay.show_fp_cost);
+        ui.same_line();
+        p.check("Show Slot Badges", &mut overlay.show_slot_badges);
+        p.slider("Overlay Size (1080p px)", 70.0, 260.0, "%.0f", &mut overlay.wheel_radius_px);
+        p.slider("Pad Corner Rounding", 0.0, 0.50, "%.2f", &mut overlay.pad_corner_ratio);
+        p.slider("Opacity", 0.25, 1.0, "%.2f", &mut overlay.opacity);
+        p.slider("Center Opacity", 0.0, 1.0, "%.2f", &mut overlay.center_opacity);
+        if overlay.always_show {
+            for side in PadSide::BOTH {
+                if !roles[side].is_disabled() {
+                    let [x, y] = overlay.pad_anchor_mut(side);
+                    p.anchor(side.label(), x, y);
+                }
+            }
+        } else {
+            self.category_anchors(p, cfg);
+        }
+    }
+
+    /// Tap-to-show anchors: one per category on a pad, and one per targeted hand for Hardswaps.
+    /// Dragging one previews its wheel, and the buttons pick the previewed wheel directly.
+    fn category_anchors(&mut self, p: &mut Panel<'_>, cfg: &mut ModConfig) {
+        let ui = p.ui;
+        let (state, overlay) = (&cfg.state, &mut cfg.overlay);
+        let on_a_pad = CATEGORY_SECTIONS.iter().filter(|s| state.has_category(s.category));
+        if on_a_pad.clone().count() >= 2 {
+            ui.text("Preview Wheel:");
+            for section in on_a_pad {
+                ui.same_line();
+                if ui.small_button(section.preview_button) {
+                    self.preview_category = Some(section.category);
+                    if section.category == PadCategory::Hardswaps {
+                        self.preview_hardswap_right = None;
+                    }
+                }
+            }
+        }
+
+        if state.has_category(PadCategory::Spells)
+            && p.anchor("Spell", &mut overlay.spell_anchor_x, &mut overlay.spell_anchor_y)
+        {
+            self.preview_category = Some(PadCategory::Spells);
+        }
+        if state.has_category(PadCategory::Consumables)
+            && p.anchor(
+                "Consumable",
+                &mut overlay.consumable_anchor_x,
+                &mut overlay.consumable_anchor_y,
+            )
+        {
+            self.preview_category = Some(PadCategory::Consumables);
+        }
+        for right in [true, false] {
+            let targeted = PadSide::BOTH.into_iter().any(|s| {
+                state.assignments()[s].category() == Some(PadCategory::Hardswaps)
+                    && state.hardswap_hand.resolve_is_right_hand(s) == right
+            });
+            if !targeted {
+                continue;
+            }
+            let (name, x, y) = if right {
+                (
+                    "Right Weapon",
+                    &mut overlay.right_weapon_anchor_x,
+                    &mut overlay.right_weapon_anchor_y,
+                )
+            } else {
+                (
+                    "Left Weapon",
+                    &mut overlay.left_weapon_anchor_x,
+                    &mut overlay.left_weapon_anchor_y,
+                )
+            };
+            if p.anchor(name, x, y) {
+                self.preview_category = Some(PadCategory::Hardswaps);
+                self.preview_hardswap_right = Some(right);
+            }
+        }
+    }
+
+    /// Returns true when Reset Defaults was clicked, which is saved at once.
+    fn reset_and_save_section(&self, p: &mut Panel<'_>, cfg: &mut ModConfig) -> bool {
+        let ui = p.ui;
+        ui.separator();
+        let reset = p.edited(ui.button("Reset Defaults"));
+        if reset {
+            *cfg = ModConfig {
+                custom_spell_names: cfg.custom_spell_names.clone(),
+                custom_item_names: cfg.custom_item_names.clone(),
+                custom_weapon_names: cfg.custom_weapon_names.clone(),
+                ..ModConfig::default()
+            };
+        }
+        ui.same_line();
+        if self.pending_save_since.is_some() {
+            ui.text_colored(PANEL_SAVING, "Saving...");
+        } else if let Some((msg, is_err)) = &self.save_status {
+            p.note(if *is_err { PANEL_ERROR } else { PANEL_SAVED }, msg);
+        } else {
+            ui.text_colored(PANEL_HINT_FAINT, "Changes auto-save to TOML");
+        }
+        reset
+    }
+
+    fn diagnostics_section(&self, ui: &Ui, snap: &HudSnapshot) {
+        ui.separator();
+        if !ui.collapsing_header("Live Diagnostics & Attuned Spells", TreeNodeFlags::empty()) {
+            return;
+        }
+        ui.text(format!(
+            "In-Game: {} | Polling: {} | HID Reports: {}",
+            snap.diag.in_game, snap.diag.allow_polling, snap.diag.hid_reports_rx
+        ));
+        ui.text(format!(
+            "HID Backend: {} | Open: {} | Last Report ID: {:?}",
+            snap.diag.hid_backend,
+            snap.diag.hid_open_devices,
+            snap.diag.hid_last_report_id.map(|id| format!("0x{id:02x}")),
+        ));
+        ui.text(format!("Haptics: {}", snap.diag.hid_haptics_status));
+        if let Some(ref err) = snap.diag.hid_last_error {
+            ui.text_colored(PANEL_ERROR, format!("Last HID Err: {err}"));
+        }
+        ui.text(format!(
+            "FP: {}/{} | Memory Slots: {} | Active Raw Slot: {}",
+            snap.current_fp, snap.max_fp, snap.unlocked_magic_slots, snap.active_raw_slot
+        ));
+        for side in PadSide::BOTH {
+            let pad = &snap.pads[side];
+            ui.text(format!(
+                "{} Pad: t={} c={} s2={} lk={} ({:+.2},{:+.2}) p={:.2} pk={:.2} z={:?}",
+                side.letter(),
+                pad.state.sample.touched as u8,
+                pad.state.sample.clicked as u8,
+                pad.state.effective_charge_pressed as u8,
+                pad.state.is_charge_locked as u8,
+                pad.state.sample.x,
+                pad.state.sample.y,
+                pad.state.sample.pressure,
+                pad.peak_pressure,
+                pad.state.hovered_zone,
+            ));
+        }
+        ui.text(format!(
+            "Stance: {} | R Wep {} (S:{}/I:{}/W:{}) | L Wep {} (S:{}/I:{}/W:{})",
+            snap.diag.stance.label(),
+            snap.diag.right_weapon_id,
+            snap.diag.right_catalyst.can_sorcery as u8,
+            snap.diag.right_catalyst.can_incantation as u8,
+            snap.diag.right_catalyst.is_weapon_catalyst as u8,
+            snap.diag.left_weapon_id,
+            snap.diag.left_catalyst.can_sorcery as u8,
+            snap.diag.left_catalyst.can_incantation as u8,
+            snap.diag.left_catalyst.is_weapon_catalyst as u8,
+        ));
+        let fmt_vidx = |v: Option<i32>| {
+            v.map_or_else(|| "-".to_string(), |idx| idx.to_string())
+        };
+        ui.text(format!(
+            "Input Idx: R1={} R2={} L1={} L2={} Use={} Dodge={}",
+            fmt_vidx(snap.diag.attack_vidx),
+            fmt_vidx(snap.diag.strong_attack_vidx),
+            fmt_vidx(snap.diag.guard_vidx),
+            fmt_vidx(snap.diag.skill_vidx),
+            fmt_vidx(snap.diag.use_item_vidx),
+            fmt_vidx(snap.diag.backstep_vidx),
+        ));
+        ui.text(format!(
+            "Back Paddles: L4={} L5={} R4={} R5={} (raw 0x{:08x}) | Sprint: {}",
+            snap.diag.back_paddles.l4 as u8,
+            snap.diag.back_paddles.l5 as u8,
+            snap.diag.back_paddles.r4 as u8,
+            snap.diag.back_paddles.r5 as u8,
+            snap.diag.raw_buttons,
+            snap.diag.sprint_state.label(),
+        ));
+        ui.text(format!("Last Action: {}", snap.diag.last_cast_summary));
+        ui.text(format!(
+            "Hardswap: {} | FMG: Goods={} Weapons={}",
+            snap.diag.hardswap_status,
+            snap.diag.goods_names_loaded,
+            snap.diag.weapon_names_loaded,
+        ));
+        let icon_stats = self.icons.stats();
+        ui.text(format!(
+            "Icons: {} GPU / {} decoded / {} queued / {} missing",
+            icon_stats.gpu_loaded,
+            icon_stats.cpu_decoded,
+            icon_stats.pending_upload,
+            icon_stats.missing,
+        ));
+        self.diagnostics_lists(ui, snap);
+    }
+
+    /// Every attuned spell, quick item and recent weapon, each with buttons that queue it as a
+    /// manual test action. The slot tags come from the config the published wheels were planned
+    /// with, so they describe the wheels on screen even in the frame of a settings edit.
+    fn diagnostics_lists(&self, ui: &Ui, snap: &HudSnapshot) {
+        ui.separator();
+        let planned = &snap.wheel_config;
+        let has_spells = planned.has_category(PadCategory::Spells);
+        let has_consumables = planned.has_category(PadCategory::Consumables);
+        let reserve_slot2 = has_spells && snap.slot2_reserved;
+        for spell in &snap.attuned_spells {
+            let school_tag = match spell.school {
+                SpellSchool::Sorcery => "Sor",
+                SpellSchool::Incantation => "Inc",
+                SpellSchool::Other => "Mag",
+            };
+            let lock_tag =
+                if has_spells && planned.lock_slot1_default_spell && spell.compact_index == 0 {
+                    " [LOCKED]"
+                } else if reserve_slot2 && spell.compact_index == 1 {
+                    " [R2]"
+                } else {
+                    ""
+                };
+            ui.text(format!(
+                "#{:02}{} [raw {}, icon {:?}] {} ({}, {} FP)",
+                spell.compact_index + 1,
+                lock_tag,
+                spell.raw_slot_index,
+                spell.icon_id,
+                spell.name,
+                school_tag,
+                spell.fp_cost
+            ));
+            let index = spell.compact_index;
+            test_button(ui, format!("Cast##{index}"), &self.shared.manual_test_cast, index);
+        }
+
+        if !snap.equipped_consumables.is_empty() {
+            ui.separator();
+            ui.text(format!(
+                "Equipped Quick Items (active raw slot {}):",
+                snap.active_quick_raw_slot
+            ));
+            for item in &snap.equipped_consumables {
+                let active_tag = if item.raw_slot_index as i32 == snap.active_quick_raw_slot {
+                    " [ACTIVE]"
+                } else {
+                    ""
+                };
+                let lock_tag = if has_consumables
+                    && planned.lock_slot1_default_consumable
+                    && item.compact_index == 0
+                {
+                    " [LOCKED]"
+                } else {
+                    ""
+                };
+                let qty_tag = if item.is_consumable {
+                    format!("x{}", item.quantity)
+                } else {
+                    "reusable".to_string()
+                };
+                let fp_tag = if item.fp_cost > 0 {
+                    format!(", {} FP", item.fp_cost)
+                } else {
+                    String::new()
+                };
+                ui.text(format!(
+                    "#{:02}{}{} [raw {}, id {}, icon {:?}] {} ({}{})",
+                    item.compact_index + 1,
+                    lock_tag,
+                    active_tag,
+                    item.raw_slot_index,
+                    item.param_id,
+                    item.icon_id,
+                    item.name,
+                    qty_tag,
+                    fp_tag,
+                ));
+                let index = item.compact_index;
+                test_button(ui, format!("Use##item_{index}"), &self.shared.manual_test_item, index);
+            }
+        }
+
+        if !snap.recent_weapons.is_empty() {
+            ui.separator();
+            ui.text(format!(
+                "Recent Acquisition Weapons (top {}):",
+                snap.recent_weapons.len()
+            ));
+            for wep in &snap.recent_weapons {
+                let eq_tag = if wep.equipped_right_active {
+                    " [RH]"
+                } else if wep.equipped_left_active {
+                    " [LH]"
+                } else if wep.equipped_slot.is_some() {
+                    " [EQ]"
+                } else {
+                    ""
+                };
+                ui.text(format!(
+                    "#{:02}{} [s{}, i{}] {}",
+                    wep.compact_index + 1,
+                    eq_tag,
+                    wep.sort_id,
+                    wep.inventory_slot,
+                    wep.name,
+                ));
+                if snap.diag.hardswap_ready {
+                    let (index, handle) = (wep.compact_index, wep.gaitem_handle);
+                    let queue = &self.shared.manual_test_hardswap;
+                    test_button(ui, format!("Equip RH##wep_r_{index}"), queue, (handle, true));
+                    test_button(ui, format!("Equip LH##wep_l_{index}"), queue, (handle, false));
+                }
+            }
+        }
     }
 }
 
-/// Settings slider for a `1..=max` count; returns true when it was edited. A typed-in value
-/// (Ctrl+Click) may be out of range until `StateConfig::sanitize` runs on the edited config; a
-/// negative one becomes zero so that it clamps to the minimum.
-fn count_slider(ui: &Ui, label: &str, max: usize, value: &mut usize) -> bool {
-    let mut shown = *value as i32;
-    let changed = ui
-        .slider_config(label, 1, max as i32)
-        .display_format("%d")
-        .build(&mut shown);
-    if changed {
-        *value = usize::try_from(shown).unwrap_or(0);
+/// What one frame of the settings window did.
+struct SettingsOutcome {
+    /// False once the window's close button was clicked.
+    open: bool,
+    /// A widget edited the config.
+    dirty: bool,
+    /// Save now instead of after the auto-save debounce (Reset Defaults).
+    force_save: bool,
+}
+
+/// Settings widgets that record on `dirty` whether one of them edited the config. Each returns
+/// true when it was edited, for callers with a side effect of their own.
+struct Panel<'a> {
+    ui: &'a Ui,
+    dirty: bool,
+}
+
+impl Panel<'_> {
+    fn edited(&mut self, changed: bool) -> bool {
+        self.dirty |= changed;
+        changed
     }
-    changed
+
+    /// Starts a section: a separator and its title.
+    fn heading(&self, title: &str) {
+        self.ui.separator();
+        self.ui.text(title);
+    }
+
+    /// Wrapped text in one of the panel colors.
+    fn note(&self, color: [f32; 4], text: impl AsRef<str>) {
+        let _color = self.ui.push_style_color(StyleColor::Text, color);
+        self.ui.text_wrapped(text);
+    }
+
+    fn check(&mut self, label: &str, value: &mut bool) -> bool {
+        self.edited(self.ui.checkbox(label, value))
+    }
+
+    fn slider(&mut self, label: &str, lo: f32, hi: f32, format: &str, value: &mut f32) -> bool {
+        let slider = self.ui.slider_config(label, lo, hi);
+        self.edited(slider.display_format(format).build(value))
+    }
+
+    /// Slider for a `1..=max` count. A typed-in value (Ctrl+Click) may be out of range until
+    /// `StateConfig::sanitize` runs on the edited config; a negative one becomes zero so that it
+    /// clamps to the minimum.
+    fn count(&mut self, label: &str, max: usize, value: &mut usize) -> bool {
+        let mut shown = *value as i32;
+        let slider = self.ui.slider_config(label, 1, max as i32);
+        let changed = slider.display_format("%d").build(&mut shown);
+        if changed {
+            *value = usize::try_from(shown).unwrap_or(0);
+        }
+        self.edited(changed)
+    }
+
+    /// Combo box over every value of a config enum. Clicking an entry counts as an edit even
+    /// when it is the current value.
+    fn combo<T: Copy + PartialEq>(
+        &mut self,
+        label: &str,
+        value: &mut T,
+        all: &[T],
+        name: fn(T) -> &'static str,
+    ) -> bool {
+        let mut picked = false;
+        if let Some(_combo) = self.ui.begin_combo(label, name(*value)) {
+            for &item in all {
+                let selected = *value == item;
+                if self.ui.selectable_config(name(item)).selected(selected).build() {
+                    *value = item;
+                    picked = true;
+                }
+            }
+        }
+        self.edited(picked)
+    }
+
+    /// The `{name} Anchor X` and `{name} Anchor Y` sliders of a normalized screen position.
+    fn anchor(&mut self, name: &str, x: &mut f32, y: &mut f32) -> bool {
+        let x_edited = self.slider(&format!("{name} Anchor X"), 0.020, 0.980, "%.3f", x);
+        let y_edited = self.slider(&format!("{name} Anchor Y"), 0.020, 0.980, "%.3f", y);
+        x_edited || y_edited
+    }
+}
+
+/// What the Spells, Consumables and Hardswaps sections of the panel have in common.
+struct CategorySection {
+    category: PadCategory,
+    title: &'static str,
+    /// Shown when the category has an overflow pad but no primary pad.
+    orphan_overflow_note: &'static str,
+    primary_max_label: &'static str,
+    primary_max_limit: usize,
+    primary_max: fn(&mut StateConfig) -> &mut usize,
+    rotate_label: &'static str,
+    rotate: fn(&mut StateConfig) -> &mut bool,
+    preview_button: &'static str,
+}
+
+/// In panel order.
+const CATEGORY_SECTIONS: [CategorySection; 3] = [
+    CategorySection {
+        category: PadCategory::Spells,
+        title: "Spells",
+        orphan_overflow_note: "Note: Spell Overflow has no primary Spells pad; showing slots after Primary Pad Max Spells.",
+        primary_max_label: "Primary Pad Max Spells",
+        primary_max_limit: MAX_PRIMARY_PAD_SPELLS,
+        primary_max: |state| &mut state.primary_pad_max_spells,
+        rotate_label: "Rotate Spell Zones Half-Step (4 -> Corners)",
+        rotate: |state| &mut state.rotate_spell_zones_half_step,
+        preview_button: "Spells##preview_spells",
+    },
+    CategorySection {
+        category: PadCategory::Consumables,
+        title: "Consumables",
+        orphan_overflow_note: "Note: Consumable Overflow has no primary Consumables pad; showing slots after Primary Pad Max Consumables.",
+        primary_max_label: "Primary Pad Max Consumables",
+        primary_max_limit: MAX_PRIMARY_PAD_CONSUMABLES,
+        primary_max: |state| &mut state.primary_pad_max_consumables,
+        rotate_label: "Rotate Consumable Zones Half-Step (4 -> Corners)",
+        rotate: |state| &mut state.rotate_consumable_zones_half_step,
+        preview_button: "Consumables##preview_consumables",
+    },
+    CategorySection {
+        category: PadCategory::Hardswaps,
+        title: "Hardswaps (Recent Weapons)",
+        orphan_overflow_note: "Note: Hardswap Overflow has no primary Hardswaps pad; showing weapons after Primary Pad Max Hardswaps.",
+        primary_max_label: "Primary Pad Max Hardswaps",
+        primary_max_limit: MAX_HARDSWAP_WEAPONS,
+        primary_max: |state| &mut state.primary_pad_max_hardswaps,
+        rotate_label: "Rotate Hardswap Zones Half-Step (4 -> Corners)",
+        rotate: |state| &mut state.rotate_hardswap_zones_half_step,
+        preview_button: "Hardswaps##preview_hardswaps",
+    },
+];
+
+fn settings_status_header(ui: &Ui, snap: &HudSnapshot) {
+    let status_col = if snap.controller_connected {
+        PANEL_OK
+    } else if snap.hid_attached {
+        PANEL_WAITING
+    } else {
+        PANEL_DISCONNECTED
+    };
+    let status_text = if snap.controller_connected {
+        format!(
+            "HID: {} ({} iface) | Steam Controller: Active",
+            snap.diag.hid_backend, snap.diag.hid_open_devices
+        )
+    } else if snap.hid_attached {
+        format!(
+            "HID: {} ({} iface) | Waiting for controller state...",
+            snap.diag.hid_backend, snap.diag.hid_open_devices
+        )
+    } else {
+        format!("HID: {} (no Steam Controller open)", snap.diag.hid_backend)
+    };
+    ui.text_colored(status_col, status_text);
+    ui.separator();
+}
+
+/// The Spells section's own widgets; returns whether one that changes the wheel was edited.
+fn spell_widgets(p: &mut Panel<'_>, cfg: &mut ModConfig) -> bool {
+    if cfg.state.trigger_mode.casts_from_touchpad() {
+        p.combo("Cast Hand", &mut cfg.cast_hand, &CastHand::ALL, CastHand::label);
+    } else {
+        let hint = if cfg.state.lock_slot1_default_spell {
+            "Hover selects spell; lifting reverts to Slot 1. Cast with R1/L1/R2/L2."
+        } else {
+            "Hover switches active spell; cast with R1/L1/R2/L2."
+        };
+        p.note(PANEL_HINT, hint);
+    }
+    let lock_edited = p.check(
+        "Lock Slot 1 to Default Spell",
+        &mut cfg.state.lock_slot1_default_spell,
+    );
+    let heavy_edited = p.check(
+        "Catalyst Heavy Attack (R2) Casts Slot 2",
+        &mut cfg.state.catalyst_heavy_casts_slot2,
+    );
+    lock_edited || heavy_edited
+}
+
+fn movement_section(p: &mut Panel<'_>, cfg: &mut ModConfig) {
+    p.heading("Movement (Split Sprint / Dodge)");
+    p.check("Split Sprint / Dodge (Instant Dodge on B/Circle)", &mut cfg.split_sprint_dodge);
+    if cfg.split_sprint_dodge {
+        p.combo(
+            "Sprint Back Paddle",
+            &mut cfg.sprint_back_paddle,
+            &BackPaddle::ALL,
+            BackPaddle::label,
+        );
+        p.check("Toggle Sprint (Tap Paddle On/Off)", &mut cfg.toggle_sprint);
+        p.note(
+            PANEL_TIP,
+            "Steam Input tip: leave the chosen back paddle Unbound in your Elden Ring controller layout so it does not send duplicate inputs.",
+        );
+    }
+}
+
+/// A small button on the current line that queues `action` as a manual test action.
+fn test_button<T>(ui: &Ui, label: String, queue: &Mutex<Option<T>>, action: T) {
+    ui.same_line();
+    if ui.small_button(label)
+        && let Ok(mut queued) = queue.lock()
+    {
+        *queued = Some(action);
+    }
 }
 
 #[derive(Clone, Copy)]
