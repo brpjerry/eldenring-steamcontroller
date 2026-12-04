@@ -667,34 +667,27 @@ pub fn compute_icon_layout(
         };
     }
 
-    let desired_ratio = match n {
-        2 => 0.66,
-        3 => 0.74,
-        4 => 0.70,
-        5 => 0.62,
-        6 => 0.56,
-        7 => 0.50,
-        8 => 0.46,
-        _ => 0.38,
+    // (Desired side as a fraction of `half`, minimum side at `scale = 1`) per zone count.
+    let (desired_ratio, min_desired) = match n {
+        2 => (0.66, 72.0),
+        3 => (0.74, 68.0),
+        4 => (0.70, 64.0),
+        5 => (0.62, 56.0),
+        6 => (0.56, 50.0),
+        7 => (0.50, 44.0),
+        8 => (0.46, 40.0),
+        _ => (0.38, 32.0),
     };
-    let min_desired = match n {
-        2 => 72.0,
-        3 => 68.0,
-        4 => 64.0,
-        5 => 56.0,
-        6 => 50.0,
-        7 => 44.0,
-        8 => 40.0,
-        _ => 32.0,
-    } * scale;
-    let target_side = (half * desired_ratio).max(min_desired).min(150.0 * scale);
+    let target_side = (half * desired_ratio)
+        .max(min_desired * scale)
+        .min(150.0 * scale);
 
     let dz_margin = 3.5 * scale;
     let pair_gap = 4.0 * scale;
-    let clamped_inner_r = inner_r.max(0.0);
+    let inner_r = inner_r.max(0.0);
 
     let place_for_side = |side: f32| -> Vec<[f32; 2]> {
-        let peak_hs = side * MAX_ICON_HOVER_BOOST * 0.5;
+        let peak_half = side * MAX_ICON_HOVER_BOOST * 0.5;
         zones
             .iter()
             .map(|spec| match spec.geometry {
@@ -703,54 +696,17 @@ pub fn compute_icon_layout(
                     let (ux, cos) = center_deg.to_radians().sin_cos();
                     let uy = -cos;
                     let outer_r = half * ray_distance_along(ux, uy, corner_ratio);
-                    let mut r = if clamped_inner_r > 0.0 {
-                        clamped_inner_r + (outer_r - clamped_inner_r).max(0.0) * 0.58
-                    } else {
-                        outer_r * 0.67
-                    };
-                    if clamped_inner_r > 0.0 {
-                        let target_clear = clamped_inner_r + dz_margin;
-                        if min_dist_origin_to_square(ux * r, uy * r, peak_hs) < target_clear {
-                            let mut lo = r;
-                            let mut hi = target_clear + peak_hs * std::f32::consts::SQRT_2 + 1.0;
-                            for _ in 0..16 {
-                                let mid = 0.5 * (lo + hi);
-                                if min_dist_origin_to_square(ux * mid, uy * mid, peak_hs)
-                                    < target_clear
-                                {
-                                    lo = mid;
-                                } else {
-                                    hi = mid;
-                                }
-                            }
-                            r = hi;
-                        }
-                    }
+                    let r = icon_radius([ux, uy], outer_r, inner_r, dz_margin, peak_half);
                     [ux * r, uy * r]
                 }
             })
             .collect()
     };
 
-    let min_pairwise_chebyshev = |pts: &[[f32; 2]]| -> f32 {
-        let mut best = f32::INFINITY;
-        for i in 0..pts.len() {
-            for j in (i + 1)..pts.len() {
-                let cheb = (pts[i][0] - pts[j][0])
-                    .abs()
-                    .max((pts[i][1] - pts[j][1]).abs());
-                best = best.min(cheb);
-            }
-        }
-        best
-    };
-
     let mut side = target_side;
     for _ in 0..3 {
-        let offsets = place_for_side(side);
-        let min_cheb = min_pairwise_chebyshev(&offsets);
-        let max_allowed_boosted = (min_cheb - pair_gap).max(min_cheb * 0.90).max(1.0);
-        let max_base = max_allowed_boosted / MAX_ICON_HOVER_BOOST;
+        let min_cheb = min_pairwise_chebyshev(&place_for_side(side));
+        let max_base = max_boosted_for_spacing(min_cheb, pair_gap) / MAX_ICON_HOVER_BOOST;
         if side <= max_base + 0.05 {
             break;
         }
@@ -758,10 +714,7 @@ pub fn compute_icon_layout(
     }
 
     let offsets = place_for_side(side);
-    let min_cheb = min_pairwise_chebyshev(&offsets);
-    let max_boosted_side = (min_cheb - pair_gap)
-        .max(min_cheb * 0.90)
-        .max(1.0)
+    let max_boosted_side = max_boosted_for_spacing(min_pairwise_chebyshev(&offsets), pair_gap)
         .min(target_side * MAX_ICON_HOVER_BOOST);
     let base_side = side.min(max_boosted_side / MAX_ICON_HOVER_BOOST);
 
@@ -770,6 +723,51 @@ pub fn compute_icon_layout(
         base_side,
         max_boosted_side,
     }
+}
+
+/// Distance from the pad center at which to place an icon along the unit direction `dir`: 58% of
+/// the way from `inner_r` to the pad edge `outer_r` (67% of `outer_r` without a deadzone), pushed
+/// outward until the icon's peak-boosted square (half-side `peak_half`) clears
+/// `inner_r + dz_margin`.
+fn icon_radius(dir: [f32; 2], outer_r: f32, inner_r: f32, dz_margin: f32, peak_half: f32) -> f32 {
+    if inner_r <= 0.0 {
+        return outer_r * 0.67;
+    }
+    let r = inner_r + (outer_r - inner_r).max(0.0) * 0.58;
+    let target_clear = inner_r + dz_margin;
+    let clears = |r: f32| min_dist_origin_to_square(dir[0] * r, dir[1] * r, peak_half) >= target_clear;
+    if clears(r) {
+        return r;
+    }
+    // Bisect for the smallest clearing radius between `r` and one that clears by construction.
+    let mut lo = r;
+    let mut hi = target_clear + peak_half * std::f32::consts::SQRT_2 + 1.0;
+    for _ in 0..16 {
+        let mid = 0.5 * (lo + hi);
+        if clears(mid) {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    hi
+}
+
+/// Smallest Chebyshev (max of |dx|, |dy|) distance between any two icon centers in `pts`.
+fn min_pairwise_chebyshev(pts: &[[f32; 2]]) -> f32 {
+    let mut best = f32::INFINITY;
+    for (i, a) in pts.iter().enumerate() {
+        for b in &pts[i + 1..] {
+            best = best.min((a[0] - b[0]).abs().max((a[1] - b[1]).abs()));
+        }
+    }
+    best
+}
+
+/// Largest peak-boosted icon side for icon centers `min_cheb` apart (Chebyshev): keeps a
+/// `pair_gap` between neighbors, or 10% of `min_cheb` when that is the smaller gap.
+fn max_boosted_for_spacing(min_cheb: f32, pair_gap: f32) -> f32 {
+    (min_cheb - pair_gap).max(min_cheb * 0.90).max(1.0)
 }
 
 /// Input activity for one touchpad when deciding which pad occupies the tap-to-show overlay.
@@ -2327,6 +2325,155 @@ mod tests {
             scale,
         );
         assert!(zero_dz.base_side >= 62.0, "zero-dz 4-zone icon was {}", zero_dz.base_side);
+    }
+
+    /// One line per (size, rotate, zone count) at the default deadzone and corner ratio:
+    /// base side, peak boosted side, and mean icon distance from the pad center.
+    fn icon_layout_table() -> String {
+        let mut out = String::new();
+        for size in [70.0_f32, 85.0, 110.0, 160.0] {
+            for rotate in [false, true] {
+                for n in 1..=14 {
+                    let inner_r = if n >= 2 { size * DEFAULT_CENTER_DEADZONE } else { 0.0 };
+                    let layout = compute_icon_layout(
+                        &dynamic_zones(n, rotate),
+                        size,
+                        inner_r,
+                        DEFAULT_TRACKPAD_CORNER_RATIO,
+                        1.0,
+                    );
+                    let mean_r = layout.offsets.iter().map(|o| o[0].hypot(o[1])).sum::<f32>()
+                        / n as f32;
+                    out.push_str(&format!(
+                        "{size} {} {n:2}: {:.2} {:.2} {:.2}\n",
+                        if rotate { "rot" } else { "std" },
+                        layout.base_side,
+                        layout.max_boosted_side,
+                        mean_r
+                    ));
+                }
+            }
+        }
+        out
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn icon_layout_golden_table() {
+        let golden = "\
+            70 std  1: 75.60 82.40 0.00\n\
+            70 std  2: 72.00 78.48 70.74\n\
+            70 std  3: 68.00 74.12 75.56\n\
+            70 std  4: 51.31 55.92 59.92\n\
+            70 std  5: 50.81 55.38 64.78\n\
+            70 std  6: 49.30 53.73 63.91\n\
+            70 std  7: 32.46 35.38 56.77\n\
+            70 std  8: 37.28 40.63 57.74\n\
+            70 std  9: 26.41 28.79 56.76\n\
+            70 std 10: 27.18 29.63 56.85\n\
+            70 std 11: 22.35 24.36 56.77\n\
+            70 std 12: 17.72 19.32 56.55\n\
+            70 std 13: 19.30 21.04 56.77\n\
+            70 std 14: 19.62 21.39 56.77\n\
+            70 rot  1: 75.60 82.40 0.00\n\
+            70 rot  2: 72.00 78.48 70.74\n\
+            70 rot  3: 68.00 74.12 75.56\n\
+            70 rot  4: 64.00 69.76 80.83\n\
+            70 rot  5: 50.81 55.38 64.78\n\
+            70 rot  6: 49.30 53.73 63.91\n\
+            70 rot  7: 32.46 35.38 56.77\n\
+            70 rot  8: 24.89 27.13 55.71\n\
+            70 rot  9: 26.41 28.79 56.76\n\
+            70 rot 10: 27.18 29.63 56.85\n\
+            70 rot 11: 22.35 24.36 56.77\n\
+            70 rot 12: 22.99 25.06 56.90\n\
+            70 rot 13: 19.30 21.04 56.77\n\
+            70 rot 14: 19.62 21.39 56.77\n\
+            85 std  1: 91.80 100.06 0.00\n\
+            85 std  2: 72.00 78.48 76.74\n\
+            85 std  3: 68.00 74.12 81.91\n\
+            85 std  4: 61.63 67.17 71.17\n\
+            85 std  5: 56.00 61.04 74.02\n\
+            85 std  6: 50.00 54.50 70.50\n\
+            85 std  7: 40.12 43.74 68.94\n\
+            85 std  8: 40.00 43.60 70.11\n\
+            85 std  9: 32.07 34.96 68.92\n\
+            85 std 10: 32.30 35.21 69.03\n\
+            85 std 11: 27.14 29.58 68.94\n\
+            85 std 12: 21.52 23.46 68.66\n\
+            85 std 13: 23.44 25.54 68.94\n\
+            85 std 14: 23.83 25.97 68.94\n\
+            85 rot  1: 91.80 100.06 0.00\n\
+            85 rot  2: 72.00 78.48 76.74\n\
+            85 rot  3: 68.00 74.12 81.91\n\
+            85 rot  4: 64.00 69.76 86.83\n\
+            85 rot  5: 56.00 61.04 74.02\n\
+            85 rot  6: 50.00 54.50 70.50\n\
+            85 rot  7: 40.12 43.74 68.94\n\
+            85 rot  8: 30.23 32.95 67.64\n\
+            85 rot  9: 32.07 34.96 68.92\n\
+            85 rot 10: 32.30 35.21 69.03\n\
+            85 rot 11: 27.14 29.58 68.94\n\
+            85 rot 12: 27.92 30.43 69.10\n\
+            85 rot 13: 23.44 25.54 68.94\n\
+            85 rot 14: 23.83 25.97 68.94\n\
+            110 std  1: 118.80 129.49 0.00\n\
+            110 std  2: 72.60 79.13 87.07\n\
+            110 std  3: 81.40 88.73 100.78\n\
+            110 std  4: 77.00 83.93 89.47\n\
+            110 std  5: 68.20 74.34 92.02\n\
+            110 std  6: 61.60 67.14 88.86\n\
+            110 std  7: 53.01 57.78 89.22\n\
+            110 std  8: 50.60 55.15 90.74\n\
+            110 std  9: 41.80 45.56 89.19\n\
+            110 std 10: 41.80 45.56 89.33\n\
+            110 std 11: 35.35 38.53 89.21\n\
+            110 std 12: 27.85 30.36 88.86\n\
+            110 std 13: 30.33 33.06 89.22\n\
+            110 std 14: 30.84 33.61 89.22\n\
+            110 rot  1: 118.80 129.49 0.00\n\
+            110 rot  2: 72.60 79.13 87.07\n\
+            110 rot  3: 81.40 88.73 100.78\n\
+            110 rot  4: 77.00 83.93 106.85\n\
+            110 rot  5: 68.20 74.34 92.02\n\
+            110 rot  6: 61.60 67.14 88.86\n\
+            110 rot  7: 53.01 57.78 89.22\n\
+            110 rot  8: 39.79 43.37 87.54\n\
+            110 rot  9: 41.80 45.56 89.19\n\
+            110 rot 10: 41.80 45.56 89.33\n\
+            110 rot 11: 35.35 38.53 89.21\n\
+            110 rot 12: 36.47 39.76 89.42\n\
+            110 rot 13: 30.33 33.06 89.22\n\
+            110 rot 14: 30.84 33.61 89.22\n\
+            160 std  1: 160.00 174.40 0.00\n\
+            160 std  2: 105.60 115.10 125.05\n\
+            160 std  3: 118.40 129.06 144.93\n\
+            160 std  4: 112.00 122.08 128.54\n\
+            160 std  5: 99.20 108.13 132.22\n\
+            160 std  6: 89.60 97.66 129.25\n\
+            160 std  7: 78.77 85.86 129.77\n\
+            160 std  8: 73.60 80.22 131.98\n\
+            160 std  9: 60.80 66.27 129.73\n\
+            160 std 10: 60.80 66.27 129.94\n\
+            160 std 11: 53.09 57.87 129.76\n\
+            160 std 12: 41.34 45.06 129.25\n\
+            160 std 13: 45.35 49.43 129.77\n\
+            160 std 14: 46.17 50.32 129.77\n\
+            160 rot  1: 160.00 174.40 0.00\n\
+            160 rot  2: 105.60 115.10 125.05\n\
+            160 rot  3: 118.40 129.06 144.93\n\
+            160 rot  4: 112.00 122.08 153.82\n\
+            160 rot  5: 99.20 108.13 132.22\n\
+            160 rot  6: 89.60 97.66 129.25\n\
+            160 rot  7: 78.77 85.86 129.77\n\
+            160 rot  8: 59.55 64.91 127.33\n\
+            160 rot  9: 60.80 66.27 129.73\n\
+            160 rot 10: 60.80 66.27 129.94\n\
+            160 rot 11: 53.09 57.87 129.76\n\
+            160 rot 12: 54.72 59.65 130.06\n\
+            160 rot 13: 45.35 49.43 129.77\n\
+            160 rot 14: 46.17 50.32 129.77\n";
+        assert_eq!(icon_layout_table(), golden);
     }
 
     // Bugs caught: 0, False positives: 0
