@@ -53,6 +53,7 @@ const COL_CONSUMABLE_BRONZE: [f32; 3] = [0.84, 0.74, 0.56];
 const COL_WEAPON_RIM: [f32; 3] = [0.68, 0.75, 0.84];
 const COL_WEAPON_SILVER: [f32; 3] = [0.88, 0.84, 0.72];
 const COL_LOW_FP: [f32; 3] = [0.88, 0.38, 0.34];
+const COL_FP_BLUE: [f32; 3] = [0.68, 0.84, 0.96];
 
 // Settings panel text colors.
 const PANEL_OK: [f32; 4] = [0.35, 0.90, 0.45, 1.0];
@@ -1518,7 +1519,19 @@ fn draw_zone_fills(c: &WheelCtx<'_>, w: &Wheel<'_>) {
         let Some(zone) = w.geom.zones.get(z.zone) else {
             continue;
         };
-        let fill_col = slice_fill_color(z.slot, z.is_hovered, z.is_acting, pulse, alpha);
+        let theme = z.slot.theme();
+        let fill_col = if z.is_acting {
+            rgba(
+                0.46 + 0.14 * pulse,
+                0.37 + 0.11 * pulse,
+                0.16 + 0.05 * pulse,
+                (0.76 + 0.14 * pulse) * alpha,
+            )
+        } else if z.is_hovered {
+            color_at(theme.fill_hover, alpha)
+        } else {
+            color_at(theme.fill, alpha)
+        };
         let (rim_alpha, rim_inset, rim_thick) = match zone.geometry {
             ZoneGeometry::FullPad => {
                 let (min, max) = w.pad_rect(0.0);
@@ -1548,18 +1561,10 @@ fn draw_zone_fills(c: &WheelCtx<'_>, w: &Wheel<'_>) {
         };
 
         // Subtle category/school rim glow around the outer perimeter of each zone.
-        if let Some(rim_col) = slot_rim_color(z.slot, alpha * rim_alpha) {
-            rim(rim_inset * scale, rim_col, rim_thick * scale);
+        if let Some(rim_col) = theme.rim {
+            rim(rim_inset * scale, color_at(rim_col, alpha * rim_alpha), rim_thick * scale);
         }
-        if z.is_hovered || z.is_selected_in_game || z.is_acting {
-            let (rim_col, thick) = active_rim_style(
-                z.is_hovered,
-                z.is_acting,
-                z.is_selected_in_game,
-                pulse,
-                scale,
-                alpha,
-            );
+        if let Some((rim_col, thick)) = active_rim_style(z, pulse, scale, alpha) {
             rim(2.2 * scale, rim_col, thick);
         }
     }
@@ -1708,7 +1713,7 @@ fn draw_charge_arc(c: &WheelCtx<'_>, w: &Wheel<'_>) {
         w.center,
         arc_r,
         snap.active_cast_charge_progress.clamp(0.05, 1.0),
-        rgba(1.0, 0.89 + 0.07 * pulse, 0.46 + 0.10 * pulse, 0.96 * alpha),
+        pulsing_gold(CHARGE_ARC_GOLD, pulse, alpha),
         (2.8 * scale).max(2.0),
         36,
     );
@@ -1853,7 +1858,7 @@ fn draw_thumb_cursor(c: &WheelCtx<'_>, w: &Wheel<'_>) {
                     .build();
                 if frac > 0.02 {
                     let arc_col = if stage2_flare {
-                        rgba(1.0, 0.90 + 0.06 * pulse, 0.45 + 0.12 * pulse, 0.98 * alpha)
+                        pulsing_gold(GAUGE_FLARE_GOLD, pulse, alpha)
                     } else {
                         rgb_a(COL_GOLD_BRIGHT, (0.55 + 0.35 * frac) * alpha)
                     };
@@ -2041,114 +2046,125 @@ fn draw_slot_sub_caption(
     .rounding(2.5 * scale)
     .build();
 
-    let sub_col = match slot {
-        WheelSlot::Spell(spell) => {
-            if !spell.has_enough_fp {
-                rgb_a(COL_LOW_FP, 0.94 * alpha)
-            } else {
-                match spell.school {
-                    SpellSchool::Sorcery => rgba(0.68, 0.84, 0.96, 0.90 * alpha),
-                    SpellSchool::Incantation => rgb_a(COL_GOLD_BRIGHT, 0.90 * alpha),
-                    SpellSchool::Other => rgb_a(COL_IVORY, 0.82 * alpha),
-                }
-            }
-        }
-        WheelSlot::Consumable(item) => {
-            if !item.can_use {
-                rgb_a(COL_LOW_FP, 0.94 * alpha)
-            } else if !item.is_consumable && item.fp_cost > 0 {
-                rgba(0.68, 0.84, 0.96, 0.90 * alpha)
-            } else {
-                rgb_a(COL_CONSUMABLE_BRONZE, 0.92 * alpha)
-            }
-        }
-        WheelSlot::Weapon { available, .. } => {
-            if !available {
-                rgb_a(COL_LOW_FP, 0.94 * alpha)
-            } else {
-                rgb_a(COL_WEAPON_SILVER, 0.92 * alpha)
-            }
-        }
-    };
+    let sub_col = color_at(slot.theme().caption, alpha);
     c.sized_text(center, sub_size, &sub, sub_col, alpha);
 }
 
-fn slice_fill_color(
-    slot: WheelSlot<'_>,
-    is_hovered: bool,
-    is_acting: bool,
+/// A slot's colors by what it holds, as `[r, g, b, opacity]`.
+#[derive(Clone, Copy)]
+struct SlotTheme {
+    /// Glow along the zone's outer edge; `None` draws none.
+    rim: Option<[f32; 4]>,
+    fill: [f32; 4],
+    fill_hover: [f32; 4],
+    caption: [f32; 4],
+}
+
+const SPELL_FILL_HOVER: [f32; 4] = [0.30, 0.24, 0.12, 0.74];
+/// An FP cost: a sorcery's caption, and a reusable tool's.
+const FP_CAPTION: [f32; 4] = with_alpha(COL_FP_BLUE, 0.90);
+
+const THEME_SORCERY: SlotTheme = SlotTheme {
+    rim: Some(with_alpha(COL_SORCERY_RIM, 1.0)),
+    fill: [0.075, 0.098, 0.128, 0.54],
+    fill_hover: SPELL_FILL_HOVER,
+    caption: FP_CAPTION,
+};
+const THEME_INCANTATION: SlotTheme = SlotTheme {
+    rim: Some(with_alpha(COL_INCANT_RIM, 1.0)),
+    fill: [0.115, 0.098, 0.068, 0.54],
+    fill_hover: SPELL_FILL_HOVER,
+    caption: with_alpha(COL_GOLD_BRIGHT, 0.90),
+};
+const THEME_OTHER_SPELL: SlotTheme = SlotTheme {
+    rim: None,
+    fill: [0.088, 0.082, 0.074, 0.50],
+    fill_hover: SPELL_FILL_HOVER,
+    caption: with_alpha(COL_IVORY, 0.82),
+};
+const THEME_CONSUMABLE: SlotTheme = SlotTheme {
+    rim: Some(with_alpha(COL_CONSUMABLE_RIM, 1.0)),
+    fill: [0.082, 0.104, 0.084, 0.54],
+    fill_hover: [0.24, 0.25, 0.16, 0.74],
+    caption: with_alpha(COL_CONSUMABLE_BRONZE, 0.92),
+};
+const THEME_WEAPON: SlotTheme = SlotTheme {
+    rim: Some(with_alpha(COL_WEAPON_RIM, 1.0)),
+    fill: [0.088, 0.098, 0.114, 0.54],
+    fill_hover: [0.24, 0.27, 0.31, 0.76],
+    caption: with_alpha(COL_WEAPON_SILVER, 0.92),
+};
+/// A slot that cannot be used right now (too little FP, an empty stack, a blocked swap),
+/// whatever it holds.
+const THEME_UNUSABLE: SlotTheme = SlotTheme {
+    rim: Some(with_alpha(COL_LOW_FP, 0.65)),
+    fill: [0.14, 0.065, 0.065, 0.58],
+    fill_hover: [0.24, 0.09, 0.09, 0.72],
+    caption: with_alpha(COL_LOW_FP, 0.94),
+};
+
+impl WheelSlot<'_> {
+    /// The colors of this slot's zone and caption.
+    fn theme(self) -> SlotTheme {
+        if !self.can_use() {
+            return THEME_UNUSABLE;
+        }
+        match self {
+            WheelSlot::Spell(spell) => match spell.school {
+                SpellSchool::Sorcery => THEME_SORCERY,
+                SpellSchool::Incantation => THEME_INCANTATION,
+                SpellSchool::Other => THEME_OTHER_SPELL,
+            },
+            // A reusable tool's caption is its FP cost.
+            WheelSlot::Consumable(item) if !item.is_consumable && item.fp_cost > 0 => SlotTheme {
+                caption: FP_CAPTION,
+                ..THEME_CONSUMABLE
+            },
+            WheelSlot::Consumable(_) => THEME_CONSUMABLE,
+            WheelSlot::Weapon { .. } => THEME_WEAPON,
+        }
+    }
+}
+
+/// A bright gold whose green and blue swing with the pulse, as
+/// `[green, green swing, blue, blue swing, opacity]`. The three are tuned separately and all
+/// show in normal play, so each keeps its own coefficients.
+const CHARGE_ARC_GOLD: [f32; 5] = [0.89, 0.07, 0.46, 0.10, 0.96];
+const GAUGE_FLARE_GOLD: [f32; 5] = [0.90, 0.06, 0.45, 0.12, 0.98];
+const ACTING_RIM_GOLD: [f32; 5] = [0.89, 0.06, 0.52, 0.10, 0.98];
+
+fn pulsing_gold(
+    [green, green_swing, blue, blue_swing, opacity]: [f32; 5],
     pulse: f32,
     alpha: f32,
 ) -> ImColor32 {
-    if is_acting {
-        return rgba(
-            0.46 + 0.14 * pulse,
-            0.37 + 0.11 * pulse,
-            0.16 + 0.05 * pulse,
-            (0.76 + 0.14 * pulse) * alpha,
-        );
-    }
-    if !slot.can_use() {
-        return if is_hovered {
-            rgba(0.24, 0.09, 0.09, 0.72 * alpha)
-        } else {
-            rgba(0.14, 0.065, 0.065, 0.58 * alpha)
-        };
-    }
-
-    if is_hovered {
-        return match slot {
-            WheelSlot::Spell(_) => rgba(0.30, 0.24, 0.12, 0.74 * alpha),
-            WheelSlot::Consumable(_) => rgba(0.24, 0.25, 0.16, 0.74 * alpha),
-            WheelSlot::Weapon { .. } => rgba(0.24, 0.27, 0.31, 0.76 * alpha),
-        };
-    }
-
-    match slot {
-        WheelSlot::Spell(spell) => match spell.school {
-            SpellSchool::Sorcery => rgba(0.075, 0.098, 0.128, 0.54 * alpha),
-            SpellSchool::Incantation => rgba(0.115, 0.098, 0.068, 0.54 * alpha),
-            SpellSchool::Other => rgba(0.088, 0.082, 0.074, 0.50 * alpha),
-        },
-        WheelSlot::Consumable(_) => rgba(0.082, 0.104, 0.084, 0.54 * alpha),
-        WheelSlot::Weapon { .. } => rgba(0.088, 0.098, 0.114, 0.54 * alpha),
-    }
+    rgba(
+        1.0,
+        green + green_swing * pulse,
+        blue + blue_swing * pulse,
+        opacity * alpha,
+    )
 }
 
-fn slot_rim_color(slot: WheelSlot<'_>, alpha: f32) -> Option<ImColor32> {
-    if !slot.can_use() {
-        return Some(rgb_a(COL_LOW_FP, 0.65 * alpha));
-    }
-    match slot {
-        WheelSlot::Spell(spell) => match spell.school {
-            SpellSchool::Sorcery => Some(rgb_a(COL_SORCERY_RIM, alpha)),
-            SpellSchool::Incantation => Some(rgb_a(COL_INCANT_RIM, alpha)),
-            SpellSchool::Other => None,
-        },
-        WheelSlot::Consumable(_) => Some(rgb_a(COL_CONSUMABLE_RIM, alpha)),
-        WheelSlot::Weapon { .. } => Some(rgb_a(COL_WEAPON_RIM, alpha)),
-    }
-}
-
+/// The rim that marks a slot as acting, hovered or selected in game, as `(color, thickness)`;
+/// `None` for a slot that is none of them.
 fn active_rim_style(
-    is_hovered: bool,
-    is_casting: bool,
-    is_selected_in_game: bool,
+    z: &SlotView<'_>,
     pulse: f32,
     scale: f32,
     alpha: f32,
-) -> (ImColor32, f32) {
-    if is_casting {
-        (
-            rgba(1.0, 0.89 + 0.06 * pulse, 0.52 + 0.10 * pulse, 0.98 * alpha),
+) -> Option<(ImColor32, f32)> {
+    if z.is_acting {
+        Some((
+            pulsing_gold(ACTING_RIM_GOLD, pulse, alpha),
             (3.0 + 0.8 * pulse) * scale,
-        )
-    } else if is_hovered {
-        (rgb_a(COL_GOLD_BRIGHT, 0.92 * alpha), 2.5 * scale)
-    } else if is_selected_in_game {
-        (rgb_a(COL_GOLD_MUTED, 0.76 * alpha), 1.8 * scale)
+        ))
+    } else if z.is_hovered {
+        Some((rgb_a(COL_GOLD_BRIGHT, 0.92 * alpha), 2.5 * scale))
+    } else if z.is_selected_in_game {
+        Some((rgb_a(COL_GOLD_MUTED, 0.76 * alpha), 1.8 * scale))
     } else {
-        (rgb_a(COL_GOLD_DIM, 0.50 * alpha), 1.2 * scale)
+        None
     }
 }
 
@@ -2379,6 +2395,16 @@ fn rgb_a(rgb: [f32; 3], a: f32) -> ImColor32 {
     rgba(rgb[0], rgb[1], rgb[2], a)
 }
 
+/// `rgb` with opacity `a`, as `[r, g, b, a]`.
+const fn with_alpha(rgb: [f32; 3], a: f32) -> [f32; 4] {
+    [rgb[0], rgb[1], rgb[2], a]
+}
+
+/// The `[r, g, b, opacity]` color `c` drawn at `alpha`.
+fn color_at(c: [f32; 4], alpha: f32) -> ImColor32 {
+    rgba(c[0], c[1], c[2], c[3] * alpha)
+}
+
 fn rgba(r: f32, g: f32, b: f32, a: f32) -> ImColor32 {
     ImColor32::from_rgba_f32s(r, g, b, a.clamp(0.0, 1.0))
 }
@@ -2459,27 +2485,27 @@ fn style_elden_ring_theme(ctx: &mut Context, ui_scale: f32) {
     style.frame_border_size = 0.8;
 
     let c = &mut style.colors;
-    c[StyleColor::Text as usize] = [COL_IVORY[0], COL_IVORY[1], COL_IVORY[2], 0.96];
+    c[StyleColor::Text as usize] = with_alpha(COL_IVORY, 0.96);
     c[StyleColor::TextDisabled as usize] = [0.56, 0.52, 0.44, 0.85];
     c[StyleColor::WindowBg as usize] = [0.06, 0.055, 0.048, 0.94];
     c[StyleColor::ChildBg as usize] = [0.05, 0.046, 0.040, 0.88];
     c[StyleColor::PopupBg as usize] = [0.07, 0.064, 0.055, 0.96];
-    c[StyleColor::Border as usize] = [COL_GOLD_MUTED[0], COL_GOLD_MUTED[1], COL_GOLD_MUTED[2], 0.58];
+    c[StyleColor::Border as usize] = with_alpha(COL_GOLD_MUTED, 0.58);
     c[StyleColor::FrameBg as usize] = [0.12, 0.11, 0.095, 0.88];
     c[StyleColor::FrameBgHovered as usize] = [0.20, 0.175, 0.13, 0.92];
     c[StyleColor::FrameBgActive as usize] = [0.28, 0.23, 0.14, 0.96];
     c[StyleColor::TitleBg as usize] = [0.08, 0.072, 0.06, 0.96];
     c[StyleColor::TitleBgActive as usize] = [0.14, 0.12, 0.085, 0.98];
-    c[StyleColor::CheckMark as usize] = [COL_GOLD_BRIGHT[0], COL_GOLD_BRIGHT[1], COL_GOLD_BRIGHT[2], 1.0];
-    c[StyleColor::SliderGrab as usize] = [COL_GOLD_MUTED[0], COL_GOLD_MUTED[1], COL_GOLD_MUTED[2], 0.92];
-    c[StyleColor::SliderGrabActive as usize] = [COL_GOLD_BRIGHT[0], COL_GOLD_BRIGHT[1], COL_GOLD_BRIGHT[2], 1.0];
+    c[StyleColor::CheckMark as usize] = with_alpha(COL_GOLD_BRIGHT, 1.0);
+    c[StyleColor::SliderGrab as usize] = with_alpha(COL_GOLD_MUTED, 0.92);
+    c[StyleColor::SliderGrabActive as usize] = with_alpha(COL_GOLD_BRIGHT, 1.0);
     c[StyleColor::Button as usize] = [0.16, 0.14, 0.105, 0.90];
     c[StyleColor::ButtonHovered as usize] = [0.28, 0.23, 0.14, 0.96];
     c[StyleColor::ButtonActive as usize] = [0.36, 0.29, 0.16, 1.0];
     c[StyleColor::Header as usize] = [0.18, 0.155, 0.11, 0.86];
     c[StyleColor::HeaderHovered as usize] = [0.28, 0.23, 0.14, 0.94];
     c[StyleColor::HeaderActive as usize] = [0.35, 0.28, 0.16, 0.98];
-    c[StyleColor::Separator as usize] = [COL_GOLD_DIM[0], COL_GOLD_DIM[1], COL_GOLD_DIM[2], 0.55];
+    c[StyleColor::Separator as usize] = with_alpha(COL_GOLD_DIM, 0.55);
 
     style.scale_all_sizes(ui_scale);
 }
