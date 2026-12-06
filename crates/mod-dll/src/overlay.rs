@@ -257,7 +257,7 @@ impl ImguiRenderLoop for SpellWheelOverlay {
             return;
         }
         let mut icon_ids = Vec::new();
-        if let Ok(snap) = self.shared.hud.lock() {
+        if let Some(snap) = self.shared.hud() {
             for side in PadSide::BOTH {
                 let Some(wheel) = &snap.wheels[side] else {
                     continue;
@@ -284,9 +284,8 @@ impl ImguiRenderLoop for SpellWheelOverlay {
             Err(_) => return,
         };
 
-        let snap = match self.shared.hud.lock() {
-            Ok(g) => g.clone(),
-            Err(_) => return,
+        let Some(snap) = self.shared.hud() else {
+            return;
         };
 
         // Left before Right: when both pads are first touched on the same frame, Right gets the
