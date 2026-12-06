@@ -307,7 +307,7 @@ impl ImguiRenderLoop for WheelOverlay {
             force_save_now = panel.force_save;
 
             if panel.dirty {
-                cfg.state.sanitize();
+                cfg.sanitize();
                 let now = Instant::now();
                 self.pending_save_since.get_or_insert(now);
                 self.last_edit_at = Some(now);
@@ -373,11 +373,10 @@ impl WheelOverlay {
         // The wheels come from the snapshot: the game task planned them for the pad states
         // published with them, and `cfg.state` here is the config it planned them with.
         if cfg.overlay.always_show {
-            let alpha = cfg.overlay.opacity.clamp(0.0, 1.0);
+            let alpha = cfg.overlay.opacity;
             // Built for the first wheel drawn and shared with the second.
             let ctx = LazyCell::new(|| ctx(alpha));
             for side in PadSide::BOTH {
-                // A NaN opacity (hand-edited config) fails this comparison and draws nothing.
                 if alpha > MIN_WHEEL_ALPHA
                     && let Some(wheel) = &snap.wheels[side]
                     && (!wheel.slots.is_empty() || force_preview)
@@ -406,7 +405,7 @@ impl WheelOverlay {
         snap: &HudSnapshot,
         force_preview: bool,
     ) -> Option<(PadSide, f32)> {
-        let base_opacity = cfg.overlay.opacity.clamp(0.0, 1.0);
+        let base_opacity = cfg.overlay.opacity;
         let fade_out_ms = cfg.overlay.fade_out_ms.max(1) as f32;
         // One clock read for both pads, so pads released on the same game tick fade with equal
         // alpha and the tie goes to the primary pad.
@@ -1310,7 +1309,7 @@ struct ZoneShape {
 impl WheelGeometry {
     fn new(wheel: &PadWheel, cfg: &ModConfig, half: f32, scale: f32) -> Self {
         let zone_specs = dynamic_zones(wheel.slots.len(), wheel.rotate_half_step);
-        let corner_ratio = cfg.overlay.pad_corner_ratio.clamp(0.0, 0.5);
+        let corner_ratio = cfg.overlay.pad_corner_ratio;
 
         let has_wedges = zone_specs.len() >= 2;
         let deadzone = cfg.state.center_deadzone;
@@ -1617,7 +1616,7 @@ fn draw_medallion(c: &WheelCtx<'_>, w: &Wheel<'_>) {
     let (draw, scale, alpha) = (c.draw, c.scale, c.alpha);
     let (center, inner_r, side) = (w.center, w.geom.inner_r, w.view.side);
     let pad = &c.snap.pads[side].state;
-    let center_alpha = alpha * c.cfg.overlay.center_opacity.clamp(0.0, 1.0);
+    let center_alpha = alpha * c.cfg.overlay.center_opacity;
     if center_alpha > MIN_CENTER_ALPHA {
         let centered_hover = pad.sample.touched && pad.hovered_zone.is_none();
         let dead_fill = if centered_hover {
