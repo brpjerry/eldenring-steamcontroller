@@ -179,8 +179,8 @@ pub struct PadHud {
 /// Keeping this completely decoupled from FromSoftware pointers prevents any
 /// cross-thread memory races between `GameFlowStep` and DX12 `Present`.
 ///
-/// Not `Clone`: a copy is about 40 allocations (every list and name). The overlay shares the
-/// published snapshot instead ([`SharedState::hud`]).
+/// Not `Clone`: a copy is every list and name again, about 40 allocations for a full loadout.
+/// The overlay shares the published snapshot instead ([`SharedState::hud`]).
 #[derive(Debug, Default)]
 pub struct HudSnapshot {
     pub in_game: bool,
