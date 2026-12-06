@@ -30,7 +30,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetWindowThreadProcessId, WM_INPUT, WM_MOUSEMOVE,
 };
 
-use crate::config::{ModConfig, should_flush_auto_save};
+use crate::config::{
+    ANCHOR_MAX, ANCHOR_MIN, ModConfig, WHEEL_RADIUS_PX_MAX, WHEEL_RADIUS_PX_MIN,
+    should_flush_auto_save,
+};
 use crate::icons::IconTextureManager;
 use crate::spells::SpellSchool;
 use crate::state::{HudSnapshot, ManualTest, SharedState, lock};
@@ -683,7 +686,13 @@ impl WheelOverlay {
         p.check("Show Cost / Qty / +Lvl", &mut overlay.show_fp_cost);
         ui.same_line();
         p.check("Show Slot Badges", &mut overlay.show_slot_badges);
-        p.slider("Overlay Size (1080p px)", 70.0, 260.0, "%.0f", &mut overlay.wheel_radius_px);
+        p.slider(
+            "Overlay Size (1080p px)",
+            WHEEL_RADIUS_PX_MIN,
+            WHEEL_RADIUS_PX_MAX,
+            "%.0f",
+            &mut overlay.wheel_radius_px,
+        );
         p.slider("Pad Corner Rounding", 0.0, 0.50, "%.2f", &mut overlay.pad_corner_ratio);
         p.slider("Opacity", 0.25, 1.0, "%.2f", &mut overlay.opacity);
         p.slider("Center Opacity", 0.0, 1.0, "%.2f", &mut overlay.center_opacity);
@@ -1077,8 +1086,9 @@ impl Panel<'_> {
 
     /// The `{name} Anchor X` and `{name} Anchor Y` sliders of a normalized screen position.
     fn anchor(&mut self, name: &str, x: &mut f32, y: &mut f32) -> bool {
-        let x_edited = self.slider(&format!("{name} Anchor X"), 0.020, 0.980, "%.3f", x);
-        let y_edited = self.slider(&format!("{name} Anchor Y"), 0.020, 0.980, "%.3f", y);
+        let (min, max) = (ANCHOR_MIN, ANCHOR_MAX);
+        let x_edited = self.slider(&format!("{name} Anchor X"), min, max, "%.3f", x);
+        let y_edited = self.slider(&format!("{name} Anchor Y"), min, max, "%.3f", y);
         x_edited || y_edited
     }
 }
@@ -1662,26 +1672,25 @@ fn draw_medallion(c: &WheelCtx<'_>, w: &Wheel<'_>) {
 
 /// Stage 2 charge progress arc, drawn after the icons so a centered single-slot icon cannot
 /// hide it. It hugs the deadzone medallion, or rings a small fixed radius at the wheel center
-/// when there is no medallion (single-slot pad or `center_deadzone = 0`).
+/// when there is no medallion (single-slot pad or `center_deadzone = 0`). At that radius a
+/// wider obsidian stroke under it keeps the gold readable over a single-slot pad's centered icon.
 fn draw_charge_arc(c: &WheelCtx<'_>, w: &Wheel<'_>) {
     if !w.view.charge_locked {
         return;
     }
     let scale = c.scale;
+    let progress = c.snap.active_cast_charge_progress.clamp(0.05, 1.0);
+    let thickness = (2.8 * scale).max(2.0);
     let arc_r = if w.geom.has_deadzone() {
         w.geom.inner_r + 1.5 * scale
     } else {
-        12.0 * scale
+        let arc_r = 12.0 * scale;
+        let backing = rgb_a(COL_OBSIDIAN, CHARGE_ARC_BACKING_ALPHA * c.alpha);
+        draw_arc(c.draw, w.center, arc_r, progress, backing, thickness + 3.0 * scale, 36);
+        arc_r
     };
-    draw_arc(
-        c.draw,
-        w.center,
-        arc_r,
-        c.snap.active_cast_charge_progress.clamp(0.05, 1.0),
-        pulsing_gold(CHARGE_ARC_GOLD, c.pulse, c.alpha),
-        (2.8 * scale).max(2.0),
-        36,
-    );
+    let gold = pulsing_gold(CHARGE_ARC_GOLD, c.pulse, c.alpha);
+    draw_arc(c.draw, w.center, arc_r, progress, gold, thickness, 36);
 }
 
 /// Layers 7 and 8: role-aware top ribbon and Elden Ring vignette banner with smart
@@ -2025,6 +2034,8 @@ impl WheelSlot<'_> {
 /// `[green, green swing, blue, blue swing, opacity]`. The three are tuned separately and all
 /// show in normal play, so each keeps its own coefficients.
 const CHARGE_ARC_GOLD: [f32; 5] = [0.89, 0.07, 0.46, 0.10, 0.96];
+/// Opacity of the obsidian stroke under a charge arc that is drawn over an icon.
+const CHARGE_ARC_BACKING_ALPHA: f32 = 0.85;
 const GAUGE_FLARE_GOLD: [f32; 5] = [0.90, 0.06, 0.45, 0.12, 0.98];
 const ACTING_RIM_GOLD: [f32; 5] = [0.89, 0.06, 0.52, 0.10, 0.98];
 
