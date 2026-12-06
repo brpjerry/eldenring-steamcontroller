@@ -657,9 +657,10 @@ impl GameTickState {
             self.sprint_dodge.step(SprintDodgeInput {
                 enabled: input.connected,
                 toggle_sprint: cfg.toggle_sprint,
-                // The game stops polling the in-game pad while one of its menus or dialogs is
-                // open, so `actions_enabled` already covers them. (`CSMenuManImp::popup_menu` is
-                // no test for an open popup: that object exists for the whole session.)
+                // `CSMenuManImp::popup_menu` is no test for an open menu: that object exists for
+                // the whole session. The pause menu keeps the game polling the in-game pad, so
+                // the controller also runs under it: the game ignores the Backstep pressed there,
+                // and a latched Toggle Sprint ends through its idle rule.
                 allow_gameplay: pad.actions_enabled,
                 physical_face_dodge_held: pad.face_dodge_held,
                 crouch_pressed: pad.crouch_pressed,
@@ -1244,7 +1245,8 @@ fn cast_button_to_user_input_key(button: CastButton) -> UserInputKey {
 /// game has no in-game pad.
 #[derive(Default)]
 struct PadReadout {
-    /// The game is polling the pad (false in menus, cutscenes and loading screens).
+    /// The game is polling the pad (false in cutscenes and loading screens; the pause menu does
+    /// not stop it).
     allow_polling: bool,
     /// `allow_polling` with the settings panel closed: the state machine and sprint may act.
     actions_enabled: bool,

@@ -1238,11 +1238,11 @@ pub struct SprintDodgeInput {
     pub enabled: bool,
     /// When true (and `enabled == true`), tapping the sprint paddle latches sprint ON/OFF with
     /// automatic cancel on stopping movement, dodging, crouching, mounting or dismounting,
-    /// grabbing or leaving a ladder, menu open, or disconnect.
+    /// grabbing or leaving a ladder, `allow_gameplay` going false, or disconnect.
     pub toggle_sprint: bool,
-    /// True only during active gameplay (in-game, the game polling the in-game pad, settings
-    /// closed) so `B`/Circle continues backing out of menus normally. The game does not poll the
-    /// in-game pad while one of its menus or dialogs is open.
+    /// True while the game polls the in-game pad and the settings panel is closed. The game
+    /// keeps polling under its pause menu, where it ignores the in-game dodge, so `B`/Circle
+    /// still backs out of menus normally.
     pub allow_gameplay: bool,
     /// Physical `UserInputKey::Backstep` (`B`/Circle) state read before mod overrides.
     pub physical_face_dodge_held: bool,

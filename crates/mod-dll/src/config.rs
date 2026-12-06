@@ -64,7 +64,7 @@ pub struct ModConfig {
     pub sprint_back_paddle: BackPaddle,
     /// When true (and `split_sprint_dodge` is enabled), tapping the sprint back paddle toggles
     /// continuous sprinting ON/OFF with automatic cancel on stop, dodge, crouch, mount/ladder
-    /// transitions, or menu/disconnect.
+    /// transitions, the settings panel opening, or disconnect.
     pub toggle_sprint: bool,
     /// Virtual-key code to toggle the in-game settings panel (default: 0x21 = Page Up).
     pub settings_toggle_vk: i32,
