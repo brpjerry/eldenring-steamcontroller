@@ -195,7 +195,8 @@ pub struct BannerText {
 }
 
 /// Builds the banner for `view`: it names the hovered slot, else the wheel slot selected in
-/// game, else (Spells and Consumables) a slot kept off the wheel that is selected in game.
+/// game. For Spells and Consumables a slot with a shortcut setting (Slot 1, Slot 2, Quick
+/// Slot 1) is also named while the game has it selected, although it is not on this wheel.
 pub fn banner_text(cfg: &ModConfig, snap: &HudSnapshot, view: &WheelView<'_>) -> BannerText {
     let slot = view.banner_slot();
     let (title, hint, title_unusable) = match view.category {
@@ -223,7 +224,8 @@ fn spell_banner(
     slot: Option<WheelSlot<'_>>,
 ) -> BannerParts {
     let selected = |s: &&AttunedSpellInfo| s.raw_slot_index as i32 == snap.active_raw_slot;
-    // Slot 1 and Slot 2 are named while their setting keeps them off the wheel.
+    // Slot 1 and Slot 2 are named while their shortcut setting is on. For Slot 2 that is the
+    // setting, not `slot2_reserved`: it holds even when the catalyst in hand cannot cast it.
     let spell = match slot {
         Some(WheelSlot::Spell(s)) => Some(s),
         _ => snap
@@ -278,7 +280,7 @@ fn consumable_banner(
     snap: &HudSnapshot,
     slot: Option<WheelSlot<'_>>,
 ) -> BannerParts {
-    // Quick Slot 1 is named while its setting keeps it off the wheel.
+    // Quick Slot 1 is named while its shortcut setting is on.
     let item = match slot {
         Some(WheelSlot::Consumable(c)) => Some(c),
         _ => snap.equipped_consumables.first().filter(|c| {
@@ -336,7 +338,8 @@ fn hardswap_banner(
     } else {
         format!("SWAP {hand}")
     };
-    (weapon.map(|w| w.name.clone()), hint, !hardswap_available(snap))
+    let title_unusable = weapon.is_some() && !hardswap_available(snap);
+    (weapon.map(|w| w.name.clone()), hint, title_unusable)
 }
 
 /// The compact pill under a slot: `#N` badge (Show Slot Badges), FP cost / quantity / `+N`
@@ -548,20 +551,35 @@ mod tests {
         snap
     }
 
-    /// The banner of the Right pad's Spells wheel as the game plans it for `cfg` and `snap`,
-    /// with zone `hovered` hovered. By default Slot 1 and Slot 2 are off the wheel, which
-    /// leaves it spells 2 and 3.
-    fn spell_banner(cfg: &ModConfig, snap: &mut HudSnapshot, hovered: Option<usize>) -> BannerText {
-        snap.pads[PadSide::Right].state.hovered_zone = hovered;
+    /// `side`'s wheel as the game plans it for `cfg` and the snapshot's item lists.
+    fn planned_wheel(cfg: &ModConfig, snap: &HudSnapshot, side: PadSide) -> PadWheel {
         let counts = WheelCounts {
             spells: snap.attuned_spells.len(),
-            ..WheelCounts::default()
+            consumables: snap.equipped_consumables.len(),
+            weapons: snap.recent_weapons.len(),
         };
         let wheels = plan_wheels(&cfg.state, counts, snap.slot2_reserved);
-        let wheel = wheels[PadSide::Right].as_ref().expect("Right is a Spells pad");
-        assert_eq!(wheel.slots, [2, 3]);
-        let view = WheelView::new(cfg, snap, PadSide::Right, wheel);
+        wheels[side].clone().expect("the pad has a role")
+    }
+
+    /// The banner of `side`'s planned wheel with its zone `hovered` hovered.
+    fn planned_banner(
+        cfg: &ModConfig,
+        snap: &mut HudSnapshot,
+        side: PadSide,
+        hovered: Option<usize>,
+    ) -> BannerText {
+        snap.pads[side].state.hovered_zone = hovered;
+        let wheel = planned_wheel(cfg, snap, side);
+        let view = WheelView::new(cfg, snap, side, &wheel);
         banner_text(cfg, snap, &view)
+    }
+
+    /// The banner of the Right pad's Spells wheel, which in these tests always holds spells 2
+    /// and 3: by default Slot 1 and Slot 2 are off the wheels.
+    fn spell_banner(cfg: &ModConfig, snap: &mut HudSnapshot, hovered: Option<usize>) -> BannerText {
+        assert_eq!(planned_wheel(cfg, snap, PadSide::Right).slots, [2, 3]);
+        planned_banner(cfg, snap, PadSide::Right, hovered)
     }
 
     // Bugs caught: 0, False positives: 0
@@ -717,11 +735,10 @@ mod tests {
         for item in &mut snap.equipped_consumables[1..] {
             item.raw_slot_index += 1;
         }
-        let wheel = wheel(PadCategory::Consumables, &[1, 2, 3, 4]);
+        // Quick Slot 1 is off the wheel by default, which leaves the Left wheel items 1 to 4.
+        assert_eq!(planned_wheel(&cfg, &snap, PadSide::Left).slots, [1, 2, 3, 4]);
         let banner = |cfg: &ModConfig, snap: &mut HudSnapshot, hovered: Option<usize>| {
-            snap.pads[PadSide::Left].state.hovered_zone = hovered;
-            let view = WheelView::new(cfg, snap, PadSide::Left, &wheel);
-            banner_text(cfg, snap, &view)
+            planned_banner(cfg, snap, PadSide::Left, hovered)
         };
 
         let empty = banner(&cfg, &mut snap, Some(0));
@@ -756,9 +773,20 @@ mod tests {
 
         cfg.state.trigger_mode = TriggerMode::HoverOnly;
         assert_eq!(banner(&cfg, &mut snap, Some(1)).subtitle, "L ITEMS  |  HOVER SELECT");
+
+        // Unlocked, Quick Slot 1 is on the wheel and named as its selected slot.
         cfg.state.lock_slot1_default_consumable = false;
+        let unlocked = banner(&cfg, &mut snap, None);
+        assert_eq!(unlocked.title.as_deref(), Some("Flask of Crimson Tears   (x3)"));
+        assert_eq!(unlocked.subtitle, "L ITEMS  |  HOVER SELECT");
+
+        // On the other pad's wheel instead, it is not named here.
+        cfg.state.right_pad_assignment = PadAssignment::Consumables;
+        cfg.state.left_pad_assignment = PadAssignment::ConsumableOverflow;
+        cfg.state.primary_pad_max_consumables = 1;
+        assert_eq!(planned_wheel(&cfg, &snap, PadSide::Left).slots, [1, 2, 3, 4]);
         let none = banner(&cfg, &mut snap, None);
-        assert_eq!((none.title, none.subtitle.as_str()), (None, "L ITEMS  |  HOVER SELECT"));
+        assert_eq!((none.title, none.subtitle.as_str()), (None, "L ITEMS+  |  HOVER SELECT"));
     }
 
     // Bugs caught: 0, False positives: 0
@@ -768,18 +796,21 @@ mod tests {
         cfg.state.right_pad_assignment = PadAssignment::Hardswaps;
         cfg.state.left_pad_assignment = PadAssignment::HardswapOverflow;
         cfg.state.hardswap_hand = HardswapHand::MatchPad;
+        cfg.state.primary_pad_max_hardswaps = 2;
         let mut snap = HudSnapshot {
-            recent_weapons: vec![weapon(0, "Claymore +25", 25), weapon(1, "Uchigatana", 0)],
+            recent_weapons: vec![
+                weapon(0, "Claymore +25", 25),
+                weapon(1, "Uchigatana", 0),
+                weapon(2, "Dagger", 0),
+            ],
             ..HudSnapshot::default()
         };
         snap.recent_weapons[0].equipped_right_active = true;
         snap.diag.hardswap_ready = true;
-        let wheel = wheel(PadCategory::Hardswaps, &[0, 1]);
-        let banner = |cfg: &ModConfig, snap: &mut HudSnapshot, side: PadSide, hovered| {
-            snap.pads[side].state.hovered_zone = hovered;
-            let view = WheelView::new(cfg, snap, side, &wheel);
-            banner_text(cfg, snap, &view)
-        };
+        // The Right primary wheel holds the first two weapons, the Left overflow the Dagger.
+        assert_eq!(planned_wheel(&cfg, &snap, PadSide::Right).slots, [0, 1]);
+        assert_eq!(planned_wheel(&cfg, &snap, PadSide::Left).slots, [2]);
+        let banner = planned_banner;
 
         // The Right pad swaps the right hand, where the Claymore already is; with no hover
         // the banner names it as the weapon in that hand.
@@ -791,17 +822,23 @@ mod tests {
         assert_eq!(swap.title.as_deref(), Some("Uchigatana"));
         assert_eq!(swap.subtitle, "R SWAP  |  SWAP RH");
 
-        // The Left pad swaps the left hand, which holds neither weapon.
+        // The Left pad swaps the left hand, which holds none of the weapons: nothing is named
+        // until its one zone, the Dagger (weapon 2), is hovered.
         let left = banner(&cfg, &mut snap, PadSide::Left, None);
         assert_eq!((left.title, left.subtitle.as_str()), (None, "L SWAP+  |  SWAP LH"));
         cfg.state.trigger_mode = TriggerMode::HoverOnly;
         let click = banner(&cfg, &mut snap, PadSide::Left, Some(0));
+        assert_eq!(click.title.as_deref(), Some("Dagger"));
         assert_eq!(click.subtitle, "L SWAP+  |  SWAP LH (CLICK)");
 
         snap.hardswap_lockout = Some("mid-roll");
         let locked = banner(&cfg, &mut snap, PadSide::Right, Some(1));
         assert_eq!(locked.subtitle, "R SWAP  |  LOCKED");
         assert!(locked.title_unusable);
+        // The flag describes the named weapon: a banner that names none does not set it.
+        let untitled = banner(&cfg, &mut snap, PadSide::Left, None);
+        assert_eq!((untitled.title, untitled.subtitle.as_str()), (None, "L SWAP+  |  LOCKED"));
+        assert!(!untitled.title_unusable);
         snap.diag.hardswap_ready = false;
         let unavailable = banner(&cfg, &mut snap, PadSide::Right, Some(1));
         assert_eq!(unavailable.subtitle, "R SWAP  |  UNAVAILABLE");
