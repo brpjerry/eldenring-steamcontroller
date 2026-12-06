@@ -10,9 +10,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use eldenring::cs::{
-    CSInGamePad, CSMenuManImp, CSTaskGroupIndex, CSTaskImp, ChrAsmArmStyle, ChrAsmSlot,
-    EquipGameData, EquipParamGoods, GaitemHandle, GameDataMan, ItemCategory, LadderState, Magic,
-    PlayerGameData, PlayerIns, SoloParamRepository, UserInputKey, WorldChrMan,
+    CSInGamePad, CSTaskGroupIndex, CSTaskImp, ChrAsmArmStyle, ChrAsmSlot, EquipGameData,
+    EquipParamGoods, GaitemHandle, GameDataMan, ItemCategory, LadderState, Magic, PlayerGameData,
+    PlayerIns, SoloParamRepository, UserInputKey, WorldChrMan,
 };
 use eldenring::fd4::{FD4PadManager, FD4TaskData};
 use er_sc_core::{
@@ -653,14 +653,14 @@ impl GameTickState {
     fn step_sprint(&mut self, frame: &Frame<'_>, game: &mut Game, pad: &PadReadout) -> SprintState {
         let (cfg, input) = (&frame.cfg, &frame.input);
         let action = if cfg.split_sprint_dodge {
-            let menu_popup_open = unsafe { CSMenuManImp::instance() }
-                .ok()
-                .is_some_and(|m| m.popup_menu.is_some());
             let modules = &*game.player.chr_ins.modules;
             self.sprint_dodge.step(SprintDodgeInput {
                 enabled: input.connected,
                 toggle_sprint: cfg.toggle_sprint,
-                allow_gameplay: pad.actions_enabled && !menu_popup_open,
+                // The game stops polling the in-game pad while one of its menus or dialogs is
+                // open, so `actions_enabled` already covers them. (`CSMenuManImp::popup_menu` is
+                // no test for an open popup: that object exists for the whole session.)
+                allow_gameplay: pad.actions_enabled,
                 physical_face_dodge_held: pad.face_dodge_held,
                 crouch_pressed: pad.crouch_pressed,
                 sprint_paddle_held: input.connected

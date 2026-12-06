@@ -1237,11 +1237,12 @@ impl SprintState {
 pub struct SprintDodgeInput {
     pub enabled: bool,
     /// When true (and `enabled == true`), tapping the sprint paddle latches sprint ON/OFF with
-    /// automatic cancel on stopping movement, dodging, crouching, dismounting, ladder exit,
-    /// menu open, or disconnect.
+    /// automatic cancel on stopping movement, dodging, crouching, mounting or dismounting,
+    /// grabbing or leaving a ladder, menu open, or disconnect.
     pub toggle_sprint: bool,
-    /// True only during active gameplay (in-game, polling enabled, settings closed, no Elden Ring
-    /// menu/dialog open) so `B`/Circle continues backing out of menus normally.
+    /// True only during active gameplay (in-game, the game polling the in-game pad, settings
+    /// closed) so `B`/Circle continues backing out of menus normally. The game does not poll the
+    /// in-game pad while one of its menus or dialogs is open.
     pub allow_gameplay: bool,
     /// Physical `UserInputKey::Backstep` (`B`/Circle) state read before mod overrides.
     pub physical_face_dodge_held: bool,
