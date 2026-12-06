@@ -712,12 +712,8 @@ impl GameTickState {
             hardswap_ready: self.equip_gear_fn.is_some(),
             hardswap_status: self.hardswap_status.clone(),
         };
-        // Built outside the lock and swapped in, so the previous snapshot is also dropped
-        // outside it.
-        let mut snapshot = HudSnapshot::assemble(tick, player);
-        if let Ok(mut hud) = shared.hud.lock() {
-            std::mem::swap(&mut *hud, &mut snapshot);
-        }
+        // Assembled here, outside the `hud` lock.
+        shared.publish_hud(HudSnapshot::assemble(tick, player));
     }
 }
 

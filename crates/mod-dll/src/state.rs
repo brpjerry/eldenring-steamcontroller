@@ -178,7 +178,10 @@ pub struct PadHud {
 /// Read-only snapshot published each game tick for the DX12 ImGui overlay thread.
 /// Keeping this completely decoupled from FromSoftware pointers prevents any
 /// cross-thread memory races between `GameFlowStep` and DX12 `Present`.
-#[derive(Debug, Clone, Default)]
+///
+/// Not `Clone`: a copy is about 40 allocations (every list and name). The overlay shares the
+/// published snapshot instead ([`SharedState::hud`]).
+#[derive(Debug, Default)]
 pub struct HudSnapshot {
     pub in_game: bool,
     pub hid_attached: bool,
@@ -725,7 +728,9 @@ pub struct SharedState {
     pub config_path: PathBuf,
     pub config: Mutex<ModConfig>,
     pub hid: Mutex<LiveHidState>,
-    pub hud: Mutex<HudSnapshot>,
+    /// The latest game tick's snapshot. Private, so the lock is only ever held to swap or copy
+    /// the pointer ([`SharedState::publish_hud`], [`SharedState::hud`]).
+    hud: Mutex<Arc<HudSnapshot>>,
     /// Native localized `GoodsName` FMG entries, set once by the startup loader thread. Read
     /// them through [`SharedState::goods_names`].
     pub goods_names: OnceLock<BTreeMap<i32, String>>,
@@ -757,7 +762,7 @@ impl SharedState {
             config_path,
             config: Mutex::new(config),
             hid: Mutex::new(LiveHidState::default()),
-            hud: Mutex::new(HudSnapshot::default()),
+            hud: Mutex::default(),
             goods_names: OnceLock::new(),
             weapon_names: OnceLock::new(),
             settings_open: AtomicBool::new(false),
@@ -778,6 +783,22 @@ impl SharedState {
     /// The native `WeaponName` table; empty until the loader has published it.
     pub fn weapon_names(&self) -> &BTreeMap<i32, String> {
         self.weapon_names.get().unwrap_or(&NO_NAMES)
+    }
+
+    /// Publishes the game tick's HUD snapshot. Only the pointer is swapped under the `hud` lock:
+    /// the snapshot is built before it, and the one it replaces is released after it (and freed
+    /// by whichever thread drops the last reference).
+    pub fn publish_hud(&self, snapshot: HudSnapshot) {
+        let mut snapshot = Arc::new(snapshot);
+        if let Ok(mut hud) = self.hud.lock() {
+            std::mem::swap(&mut *hud, &mut snapshot);
+        }
+    }
+
+    /// The latest published HUD snapshot, shared instead of copied: the `hud` lock is held for
+    /// one reference count increment. `None` if the lock is poisoned.
+    pub fn hud(&self) -> Option<Arc<HudSnapshot>> {
+        self.hud.lock().ok().map(|hud| Arc::clone(&hud))
     }
 
     /// Takes the receiving end of the non-blocking haptic queue (called once by the HID module).
@@ -1240,6 +1261,29 @@ mod tests {
         // No reader thread open: attached is derived from the HID status.
         let no_reader = TickHud { hid: HidDiag::default(), ..hud_tick() };
         assert!(!HudSnapshot::assemble(no_reader, Some(player(false))).hid_attached);
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn published_snapshot_is_shared_with_readers_and_released_once_replaced() {
+        let shared = SharedState::new(PathBuf::new(), ModConfig::default());
+        assert!(!shared.hud().unwrap().in_game);
+
+        let player = PlayerHud { current_fp: 80, ..PlayerHud::default() };
+        shared.publish_hud(HudSnapshot::assemble(hud_tick(), Some(player)));
+        let (held, again) = (shared.hud().unwrap(), shared.hud().unwrap());
+        assert!(held.in_game);
+        assert_eq!(held.current_fp, 80);
+        // A reader gets the published snapshot itself, not a copy of its lists and names.
+        assert!(Arc::ptr_eq(&held, &again));
+        drop(again);
+
+        // The next tick's snapshot replaces it for new readers. One still held is unchanged,
+        // and the holder's is the last reference: the publisher kept none.
+        shared.publish_hud(HudSnapshot::assemble(hud_tick(), None));
+        assert!(!shared.hud().unwrap().in_game);
+        assert!(held.in_game);
+        assert_eq!(Arc::strong_count(&held), 1);
     }
 
     // Bugs caught: 0, False positives: 0
