@@ -334,9 +334,9 @@ mod i32_key_map {
 #[cfg(test)]
 mod tests {
     use er_sc_core::{
-        DEFAULT_HARDSWAP_MAX_WEAPONS, HardswapHand, MAX_FULL_CHARGE_HOLD_MS, MAX_HARDSWAP_WEAPONS,
-        MAX_PRIMARY_PAD_CONSUMABLES, MAX_PRIMARY_PAD_SPELLS, MIN_FULL_CHARGE_HOLD_MS,
-        PadAssignment, TriggerMode,
+        DEFAULT_HARDSWAP_MAX_WEAPONS, DEFAULT_PRIMARY_PAD_MAX_HARDSWAPS, HardswapHand,
+        MAX_FULL_CHARGE_HOLD_MS, MAX_HARDSWAP_WEAPONS, MAX_PRIMARY_PAD_CONSUMABLES,
+        MAX_PRIMARY_PAD_SPELLS, MIN_FULL_CHARGE_HOLD_MS, PadAssignment, TriggerMode,
     };
 
     use super::*;
@@ -947,7 +947,7 @@ mod tests {
         let def = ModConfig::default();
         assert_eq!(def.state.hardswap_hand, HardswapHand::RightActive);
         assert_eq!(def.state.hardswap_max_weapons, DEFAULT_HARDSWAP_MAX_WEAPONS);
-        assert_eq!(def.state.primary_pad_max_hardswaps, DEFAULT_HARDSWAP_MAX_WEAPONS);
+        assert_eq!(def.state.primary_pad_max_hardswaps, DEFAULT_PRIMARY_PAD_MAX_HARDSWAPS);
         assert!(!def.state.rotate_hardswap_zones_half_step);
         assert_close(def.overlay.right_weapon_anchor_x, 0.146);
         assert_close(def.overlay.right_weapon_anchor_y, 0.841);

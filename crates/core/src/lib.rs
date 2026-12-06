@@ -42,8 +42,8 @@ pub use triton::{
     report_id,
 };
 pub use wheels::{
-    DEFAULT_HARDSWAP_MAX_WEAPONS, MAX_HARDSWAP_WEAPONS, MAX_PRIMARY_PAD_CONSUMABLES,
-    MAX_PRIMARY_PAD_SPELLS, PadWheel, WeaponInventoryCandidate, WheelCounts, plan_wheels,
-    select_recent_weapons,
+    DEFAULT_HARDSWAP_MAX_WEAPONS, DEFAULT_PRIMARY_PAD_MAX_HARDSWAPS, MAX_HARDSWAP_WEAPONS,
+    MAX_PRIMARY_PAD_CONSUMABLES, MAX_PRIMARY_PAD_SPELLS, PadWheel, WeaponInventoryCandidate,
+    WheelCounts, plan_wheels, select_recent_weapons,
 };
 pub use zones::{ZoneGeometry, dynamic_zones};

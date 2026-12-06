@@ -22,6 +22,9 @@ pub const MAX_HARDSWAP_WEAPONS: usize = 10;
 /// Default number of recent-acquisition weapons pulled into the Hardswaps pool.
 pub const DEFAULT_HARDSWAP_MAX_WEAPONS: usize = 4;
 
+/// Default maximum weapons assigned to the primary Hardswaps pad before overflowing.
+pub const DEFAULT_PRIMARY_PAD_MAX_HARDSWAPS: usize = 4;
+
 /// Returns `(start, len)` within `0..available_count` assigned to `pad` for `category` under
 /// the two pads' independent roles.
 ///

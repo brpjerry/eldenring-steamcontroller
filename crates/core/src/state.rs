@@ -10,8 +10,8 @@ use crate::roles::{
 use crate::triton::{BackPaddles, HapticEvent};
 use crate::wheels::{
     DEFAULT_HARDSWAP_MAX_WEAPONS, DEFAULT_PRIMARY_PAD_MAX_CONSUMABLES,
-    DEFAULT_PRIMARY_PAD_MAX_SPELLS, MAX_HARDSWAP_WEAPONS, MAX_PRIMARY_PAD_CONSUMABLES,
-    MAX_PRIMARY_PAD_SPELLS, PadWheel,
+    DEFAULT_PRIMARY_PAD_MAX_HARDSWAPS, DEFAULT_PRIMARY_PAD_MAX_SPELLS, MAX_HARDSWAP_WEAPONS,
+    MAX_PRIMARY_PAD_CONSUMABLES, MAX_PRIMARY_PAD_SPELLS, PadWheel,
 };
 use crate::zones::{DEFAULT_CENTER_DEADZONE, MAX_CENTER_DEADZONE, resolve_zone};
 
@@ -274,7 +274,7 @@ impl Default for StateConfig {
             primary_pad_max_consumables: DEFAULT_PRIMARY_PAD_MAX_CONSUMABLES,
             hardswap_hand: HardswapHand::RightActive,
             hardswap_max_weapons: DEFAULT_HARDSWAP_MAX_WEAPONS,
-            primary_pad_max_hardswaps: DEFAULT_HARDSWAP_MAX_WEAPONS,
+            primary_pad_max_hardswaps: DEFAULT_PRIMARY_PAD_MAX_HARDSWAPS,
             trigger_mode: TriggerMode::Click,
             lock_slot1_default_spell: true,
             lock_slot1_default_consumable: true,
