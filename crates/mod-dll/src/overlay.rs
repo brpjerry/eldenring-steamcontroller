@@ -1672,8 +1672,8 @@ fn draw_medallion(c: &WheelCtx<'_>, w: &Wheel<'_>) {
 
 /// Stage 2 charge progress arc, drawn after the icons so a centered single-slot icon cannot
 /// hide it. It hugs the deadzone medallion, or rings a small fixed radius at the wheel center
-/// when there is no medallion (single-slot pad or `center_deadzone = 0`). There it lies on an
-/// icon, so a wider obsidian stroke under it keeps the gold readable over a gold or pale icon.
+/// when there is no medallion (single-slot pad or `center_deadzone = 0`). At that radius a
+/// wider obsidian stroke under it keeps the gold readable over a single-slot pad's centered icon.
 fn draw_charge_arc(c: &WheelCtx<'_>, w: &Wheel<'_>) {
     if !w.view.charge_locked {
         return;
