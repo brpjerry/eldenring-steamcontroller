@@ -65,7 +65,7 @@ struct GameTickState {
     quick_slot1_lock: Slot1LockController,
     heavy_slot2: HeavySlot2Controller,
     sprint_dodge: SprintDodgeController,
-    /// The sprint state as of the previous frame, to log its changes.
+    /// The sprint state last logged (`log_sprint_state`).
     sprint_state: SprintState,
     /// `LiveHidState::owner_generation` as of the previous frame (`LiveHidState::frame_input`).
     hid_generation: u64,
@@ -250,9 +250,10 @@ impl GameTickState {
         }
     }
 
-    /// A frame with no player (or no `GameDataMan` yet): resets every controller and the sprint
-    /// flags read by the `ChrIns_PreBehaviorSafe` task, drops pending test actions and publishes
-    /// a snapshot without player data, so nothing keeps stale in-game values.
+    /// A frame with no player (or no `GameDataMan` yet): takes every controller out of action,
+    /// clears the sprint flags read by the `ChrIns_PreBehaviorSafe` task, drops pending test
+    /// actions and publishes a snapshot without player data, so nothing keeps stale in-game
+    /// values.
     fn idle_frame(&mut self, frame: Frame<'_>) {
         // Nothing to put on the wheels, but each assigned pad still has one for the settings
         // preview to draw.
@@ -268,7 +269,15 @@ impl GameTickState {
         self.slot1_lock.reset();
         self.quick_slot1_lock.reset();
         self.heavy_slot2.reset();
-        self.sprint_dodge.reset();
+        // Stepped as inactive instead of reset, so that a paddle held across a load is not a
+        // new tap on the first frame with a player.
+        let _ = self.sprint_dodge.step(SprintDodgeInput {
+            enabled: frame.input.connected,
+            sprint_paddle_held: frame.input.connected
+                && frame.cfg.sprint_back_paddle.is_pressed(frame.input.back_paddles),
+            ..SprintDodgeInput::default()
+        });
+        self.log_sprint_state(SprintState::Idle);
         let shared = frame.shared;
         shared.sprint_dash_active.store(false, Ordering::Release);
         shared.sprint_suppress_sp_move.store(false, Ordering::Release);
@@ -277,6 +286,14 @@ impl GameTickState {
         self.last_action_summary = "None yet".to_string();
         *lock(&shared.manual_test) = None;
         self.publish_hud(frame, wheels, None);
+    }
+
+    /// Logs a change of the sprint state, from the frames with a player and without one.
+    fn log_sprint_state(&mut self, state: SprintState) {
+        if state != self.sprint_state {
+            debug!(from = self.sprint_state.label(), to = state.label(), "Sprint state changed");
+            self.sprint_state = state;
+        }
     }
 
     /// Logs the Diagnostics input indices the first time any of them resolves.
@@ -658,9 +675,8 @@ impl GameTickState {
                 enabled: input.connected,
                 toggle_sprint: cfg.toggle_sprint,
                 // `CSMenuManImp::popup_menu` is no test for an open menu: that object exists for
-                // the whole session. The pause menu keeps the game polling the in-game pad, so
-                // the controller also runs under it: the game ignores the Backstep pressed there,
-                // and a latched Toggle Sprint ends through its idle rule.
+                // the whole session. The game's pause menu keeps polling the in-game pad, so the
+                // controller also steps under it.
                 allow_gameplay: pad.actions_enabled,
                 physical_face_dodge_held: pad.face_dodge_held,
                 crouch_pressed: pad.crouch_pressed,
@@ -677,16 +693,9 @@ impl GameTickState {
             SprintDodgeAction::default()
         };
         if action.trigger_instant_dodge {
-            debug!("Triggered instant dodge on the dodge button press");
+            debug!("Requested an instant dodge on the dodge button press");
         }
-        if action.sprint_state != self.sprint_state {
-            debug!(
-                from = self.sprint_state.label(),
-                to = action.sprint_state.label(),
-                "Sprint state changed"
-            );
-            self.sprint_state = action.sprint_state;
-        }
+        self.log_sprint_state(action.sprint_state);
         let shared = frame.shared;
         shared.sprint_dash_active.store(action.set_on_foot_dash, Ordering::Release);
         shared.sprint_suppress_sp_move.store(action.suppress_sp_move, Ordering::Release);
