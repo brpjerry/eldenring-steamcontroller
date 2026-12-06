@@ -15,8 +15,8 @@ pub fn ray_rounded_square_distance(angle_deg: f32, corner_ratio: f32) -> f32 {
     ray_distance_along(sin, cos, corner_ratio)
 }
 
-/// [`ray_rounded_square_distance`] along the unit direction `(dx, dy)`; only the magnitudes of
-/// the components matter, since the rounded square is symmetric about both axes.
+/// Exact distance from `(0, 0)` to the `[-1, 1] x [-1, 1]` rounded-square perimeter along the unit
+/// direction `(dx, dy)`; only the magnitudes matter, since the shape is symmetric about both axes.
 pub(crate) fn ray_distance_along(dx: f32, dy: f32, corner_ratio: f32) -> f32 {
     let ax = dx.abs();
     let ay = dy.abs();

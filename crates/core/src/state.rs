@@ -1696,7 +1696,7 @@ mod tests {
 
     // Bugs caught: 0, False positives: 0
     #[test]
-    fn triton_raw_flips_y_axis_to_screen_space() {
+    fn hid_raw_flips_y_axis_to_screen_space() {
         let top = PadSample::from_hid_raw(true, false, 0, 32767, 16384);
         assert!(top.y < -0.99);
         assert!(top.x.abs() < 0.001);

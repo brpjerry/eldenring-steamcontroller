@@ -13,7 +13,7 @@ use er_sc_core::{
     BackPaddle, CastHand, HapticEvent, HardswapHand, MAX_FULL_CHARGE_HOLD_MS, MAX_HARDSWAP_WEAPONS,
     MAX_PRESSURE, MAX_PRIMARY_PAD_CONSUMABLES, MAX_PRIMARY_PAD_SPELLS, MIN_FULL_CHARGE_HOLD_MS,
     PadAssignment, PadCategory, PadIconLayout, PadOverlayActivity, PadSide, PadWheel, PerPad,
-    StateConfig, TriggerMode, ZoneGeometry, clamp_to_rounded_square,
+    StateConfig, TriggerMode, ZoneGeometry, acting_icon_boost, clamp_to_rounded_square,
     clamp_wheel_center_to_viewport, compute_banner_placement, compute_icon_layout, dynamic_zones,
     ease_out_fade_alpha, preferred_pad_for_category, rounded_square_boundary_point,
     rounded_square_sector_samples, select_shared_overlay_pad,
@@ -1848,7 +1848,7 @@ fn draw_slot_content(c: &WheelCtx<'_>, w: &Wheel<'_>, z: &SlotView<'_>) {
     };
     let usable = slot.can_use();
     let hover_boost = if is_acting {
-        er_sc_core::acting_icon_boost(pulse)
+        acting_icon_boost(pulse)
     } else if is_hovered {
         1.04
     } else {

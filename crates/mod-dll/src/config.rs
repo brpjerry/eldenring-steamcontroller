@@ -270,8 +270,9 @@ impl OverlayConfig {
         }
     }
 
-    /// Clamps the floats the overlay draws with into their documented ranges, and a NaN to the
-    /// default, so the drawing code uses them as they are.
+    /// Clamps `pad_corner_ratio`, `opacity` and `center_opacity` into their documented ranges,
+    /// and a NaN to the field's default, so the drawing code uses them as they are. The size and
+    /// anchor floats are not sanitized here.
     pub fn sanitize(&mut self) {
         let default = Self::default();
         let clamp = |value: f32, max: f32, nan: f32| {
