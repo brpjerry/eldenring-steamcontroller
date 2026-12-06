@@ -9,6 +9,7 @@ pub const DEFAULT_TRACKPAD_CORNER_RATIO: f32 = 0.18;
 /// rounded-square trackpad along screen-space clockwise ray `angle_deg` (`0 deg` = North).
 ///
 /// `corner_ratio` is the corner radius as a fraction of full side length (`0.0..=0.5`).
+#[cfg(test)]
 pub fn ray_rounded_square_distance(angle_deg: f32, corner_ratio: f32) -> f32 {
     let (sin, cos) = angle_deg.to_radians().sin_cos();
     ray_distance_along(sin, cos, corner_ratio)

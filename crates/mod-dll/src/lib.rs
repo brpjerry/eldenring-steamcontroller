@@ -1,13 +1,16 @@
-pub mod bhd;
-pub mod config;
-pub mod hardswap;
-pub mod icons;
-pub mod items;
-pub mod names;
-pub mod spells;
-pub mod state;
-pub mod weapons;
-pub mod wheel_view;
+/// Declares the modules the Windows-only modules below build on. On Windows they are private, so
+/// rustc reports any item nothing uses as dead code. Other targets build them only for the unit
+/// tests, without those callers, so there they stay public to keep that report quiet.
+macro_rules! shared_modules {
+    ($($name:ident),* $(,)?) => {$(
+        #[cfg(windows)]
+        mod $name;
+        #[cfg(not(windows))]
+        pub mod $name;
+    )*};
+}
+
+shared_modules!(bhd, config, hardswap, icons, items, names, spells, state, weapons, wheel_view);
 
 #[cfg(windows)]
 mod game;

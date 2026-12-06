@@ -845,7 +845,7 @@ impl SharedState {
 
 #[cfg(test)]
 mod tests {
-    use er_sc_core::triton::{PID_STEAM_DECK, PID_TRITON_PUCK, PID_TRITON_WIRED};
+    use er_sc_core::{PID_STEAM_DECK, PID_TRITON_PUCK, PID_TRITON_WIRED};
     use er_sc_core::{PadSample, StepInput, TriggerMode, WheelCounts, plan_wheels};
 
     use super::*;
