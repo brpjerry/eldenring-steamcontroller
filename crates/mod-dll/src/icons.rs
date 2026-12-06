@@ -406,6 +406,7 @@ mod runtime {
 
     use crate::bhd::{MAX_ENTRY_BYTES, SoloEntry, extract_tpf_dds, parse_bhf4_knowledge_index};
     use crate::game_files::GameFiles;
+    use crate::state::lock;
 
     use super::{
         DecodedIcon, ICON_MAX_DIM, IconCache, IconCacheStats, IconLoadOutcome, MAX_CACHED_ICONS,
@@ -455,14 +456,14 @@ mod runtime {
                     "Icon cache is full of icons in use or on the GPU; new icons show as text until the next renderer reset"
                 );
             }
-            if !new_ids.is_empty()
-                && let Ok(tx) = self.req_tx.lock()
-            {
+            if !new_ids.is_empty() {
+                let tx = lock(&self.req_tx);
                 for id in new_ids {
                     let _ = tx.send(id);
                 }
             }
-            if let Ok(rx) = self.res_rx.lock() {
+            {
+                let rx = lock(&self.res_rx);
                 while let Ok(outcome) = rx.try_recv() {
                     self.cache.ingest_outcome(outcome);
                 }

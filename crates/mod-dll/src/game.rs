@@ -39,7 +39,7 @@ use crate::pad::{
 use crate::spells::{AttunedSpellInfo, SpellSchool, lookup_spell_name};
 use crate::state::{
     HidDiag, HudSnapshot, InputIndices, ManualPulse, ManualTest, PlayerHud, SharedState, TickHud,
-    reject_action,
+    lock, reject_action,
 };
 use crate::weapons::{
     HardswapWeaponInfo, UNARMED_WEAPON_PARAM_ID, lookup_weapon_name, unupgraded_id, weapon_row,
@@ -212,20 +212,13 @@ impl GameTickState {
     /// Starts a frame: copies the config and the HID view, measures the frame time, and tracks
     /// each pad's last touch and peak pressure.
     fn begin_frame<'a>(&mut self, shared: &'a SharedState) -> Frame<'a> {
-        let cfg = shared.config.lock().map(|g| g.clone()).unwrap_or_default();
+        let cfg = lock(&shared.config).clone();
         let now = Instant::now();
         // A frame after an ownership change reads as disconnected, so every controller's
         // disconnect handling resets it before the new owner's samples are stepped.
-        let (input, hid) = match shared.hid.lock() {
-            Ok(h) => (h.frame_input(now, &mut self.hid_generation), h.diag.clone()),
-            Err(_) => (
-                TouchpadState::default(),
-                HidDiag {
-                    backend: "Lock error".into(),
-                    haptics_status: "Lock error",
-                    ..HidDiag::default()
-                },
-            ),
+        let (input, hid) = {
+            let h = lock(&shared.hid);
+            (h.frame_input(now, &mut self.hid_generation), h.diag.clone())
         };
         let dt_ms = self
             .last_frame_at
@@ -280,9 +273,7 @@ impl GameTickState {
         self.last_touch = PerPad::default();
         self.manual_pulse = None;
         self.last_action_summary = "None yet".to_string();
-        if let Ok(mut manual) = shared.manual_test.lock() {
-            *manual = None;
-        }
+        *lock(&shared.manual_test) = None;
         self.publish_hud(frame, wheels, None);
     }
 
@@ -803,7 +794,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
     let cfg = &frame.cfg;
 
     // The loadout, and the Diagnostics panel's queued test action on top of it.
-    let manual_test = shared.manual_test.lock().ok().and_then(|mut m| m.take());
+    let manual_test = lock(&shared.manual_test).take();
     let hardswaps_assigned = cfg.state.has_category(PadCategory::Hardswaps);
     let want_weapons = frame.settings_open
         || hardswaps_assigned

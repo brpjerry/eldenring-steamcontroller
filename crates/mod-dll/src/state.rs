@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, Receiver, SyncSender};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use er_sc_core::{
@@ -755,6 +755,13 @@ pub struct SharedState {
     haptic_rx: Mutex<Option<Receiver<HapticMessage>>>,
 }
 
+/// Locks `mutex`, taking the data of a poisoned lock as it is. A lock is poisoned only when a
+/// thread panics while holding it, and the release build aborts on panic, so the shipped mod never
+/// sees one; debug builds keep running on the last written data instead of panicking.
+pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 impl SharedState {
     pub fn new(config_path: PathBuf, config: ModConfig) -> Arc<Self> {
         let (haptic_tx, haptic_rx) = mpsc::sync_channel(16);
@@ -790,20 +797,18 @@ impl SharedState {
     /// by whichever thread drops the last reference).
     pub fn publish_hud(&self, snapshot: HudSnapshot) {
         let mut snapshot = Arc::new(snapshot);
-        if let Ok(mut hud) = self.hud.lock() {
-            std::mem::swap(&mut *hud, &mut snapshot);
-        }
+        std::mem::swap(&mut *lock(&self.hud), &mut snapshot);
     }
 
     /// The latest published HUD snapshot, shared instead of copied: the `hud` lock is held for
-    /// one reference count increment. `None` if the lock is poisoned.
-    pub fn hud(&self) -> Option<Arc<HudSnapshot>> {
-        self.hud.lock().ok().map(|hud| Arc::clone(&hud))
+    /// one reference count increment.
+    pub fn hud(&self) -> Arc<HudSnapshot> {
+        Arc::clone(&lock(&self.hud))
     }
 
     /// Takes the receiving end of the non-blocking haptic queue (called once by the HID module).
     pub fn take_haptic_receiver(&self) -> Option<Receiver<HapticMessage>> {
-        self.haptic_rx.lock().ok()?.take()
+        lock(&self.haptic_rx).take()
     }
 
     /// Queues a non-blocking Triton haptic cue for the background HID writer thread.
@@ -1267,11 +1272,11 @@ mod tests {
     #[test]
     fn published_snapshot_is_shared_with_readers_and_released_once_replaced() {
         let shared = SharedState::new(PathBuf::new(), ModConfig::default());
-        assert!(!shared.hud().unwrap().in_game);
+        assert!(!shared.hud().in_game);
 
         let player = PlayerHud { current_fp: 80, ..PlayerHud::default() };
         shared.publish_hud(HudSnapshot::assemble(hud_tick(), Some(player)));
-        let (held, again) = (shared.hud().unwrap(), shared.hud().unwrap());
+        let (held, again) = (shared.hud(), shared.hud());
         assert!(held.in_game);
         assert_eq!(held.current_fp, 80);
         // A reader gets the published snapshot itself, not a copy of its lists and names.
@@ -1281,9 +1286,22 @@ mod tests {
         // The next tick's snapshot replaces it for new readers. One still held is unchanged,
         // and the holder's is the last reference: the publisher kept none.
         shared.publish_hud(HudSnapshot::assemble(hud_tick(), None));
-        assert!(!shared.hud().unwrap().in_game);
+        assert!(!shared.hud().in_game);
         assert!(held.in_game);
         assert_eq!(Arc::strong_count(&held), 1);
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn lock_keeps_using_a_poisoned_mutex() {
+        let counter = Mutex::new(1);
+        let poisoned = std::panic::catch_unwind(|| {
+            let _guard = counter.lock().unwrap();
+            panic!("poison the lock");
+        });
+        assert!(poisoned.is_err() && counter.is_poisoned());
+        *lock(&counter) += 1;
+        assert_eq!(*lock(&counter), 2);
     }
 
     // Bugs caught: 0, False positives: 0

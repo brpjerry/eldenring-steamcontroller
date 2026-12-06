@@ -33,7 +33,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::config::{ModConfig, should_flush_auto_save};
 use crate::icons::IconTextureManager;
 use crate::spells::SpellSchool;
-use crate::state::{HudSnapshot, ManualTest, SharedState};
+use crate::state::{HudSnapshot, ManualTest, SharedState, lock};
 use crate::wheel_view::{
     SlotView, WheelSlot, WheelView, abbreviate_name, banner_text, empty_wheel_label, preview_pad,
     slot_caption,
@@ -209,11 +209,10 @@ impl ImguiRenderLoop for WheelOverlay {
         render_context: &'a mut dyn RenderContext,
     ) {
         // Only these two settings are read here, so they are copied out instead of the config.
-        let (toggle_vk, overlay_enabled) = self
-            .shared
-            .config
-            .lock()
-            .map_or((0x21, false), |c| (c.settings_toggle_vk, c.overlay.enabled));
+        let (toggle_vk, overlay_enabled) = {
+            let c = lock(&self.shared.config);
+            (c.settings_toggle_vk, c.overlay.enabled)
+        };
         self.poll_settings_hotkey(toggle_vk);
 
         let settings_open = self.shared.settings_open.load(Ordering::Acquire);
@@ -258,36 +257,27 @@ impl ImguiRenderLoop for WheelOverlay {
             return;
         }
         let mut icon_ids = Vec::new();
-        if let Some(snap) = self.shared.hud() {
-            for side in PadSide::BOTH {
-                let Some(wheel) = &snap.wheels[side] else {
-                    continue;
-                };
-                for &idx in &wheel.slots {
-                    icon_ids.extend(match wheel.category {
-                        PadCategory::Spells => snap.attuned_spells.get(idx).and_then(|s| s.icon_id),
-                        PadCategory::Consumables => {
-                            snap.equipped_consumables.get(idx).and_then(|c| c.icon_id)
-                        }
-                        PadCategory::Hardswaps => {
-                            snap.recent_weapons.get(idx).and_then(|w| w.icon_id)
-                        }
-                    });
-                }
+        let snap = self.shared.hud();
+        for side in PadSide::BOTH {
+            let Some(wheel) = &snap.wheels[side] else {
+                continue;
+            };
+            for &idx in &wheel.slots {
+                icon_ids.extend(match wheel.category {
+                    PadCategory::Spells => snap.attuned_spells.get(idx).and_then(|s| s.icon_id),
+                    PadCategory::Consumables => {
+                        snap.equipped_consumables.get(idx).and_then(|c| c.icon_id)
+                    }
+                    PadCategory::Hardswaps => snap.recent_weapons.get(idx).and_then(|w| w.icon_id),
+                });
             }
         }
         self.icons.sync(&icon_ids, render_context);
     }
 
     fn render(&mut self, ui: &mut Ui) {
-        let mut cfg = match self.shared.config.lock() {
-            Ok(g) => g.clone(),
-            Err(_) => return,
-        };
-
-        let Some(snap) = self.shared.hud() else {
-            return;
-        };
+        let mut cfg = lock(&self.shared.config).clone();
+        let snap = self.shared.hud();
 
         // Left before Right: when both pads are first touched on the same frame, Right gets the
         // later sequence number.
@@ -321,11 +311,12 @@ impl ImguiRenderLoop for WheelOverlay {
                 let now = Instant::now();
                 self.pending_save_since.get_or_insert(now);
                 self.last_edit_at = Some(now);
-                let mut haptics_toggled = false;
-                if let Ok(mut guard) = self.shared.config.lock() {
-                    haptics_toggled = guard.haptics_enabled != cfg.haptics_enabled;
+                let haptics_toggled = {
+                    let mut guard = lock(&self.shared.config);
+                    let toggled = guard.haptics_enabled != cfg.haptics_enabled;
                     *guard = cfg.clone();
-                }
+                    toggled
+                };
                 if haptics_toggled {
                     self.shared.reconcile_haptics();
                 }
@@ -1204,10 +1195,8 @@ fn movement_section(p: &mut Panel<'_>, cfg: &mut ModConfig) {
 /// A small button on the current line that queues `action` as the manual test action.
 fn test_button(ui: &Ui, label: String, queue: &Mutex<Option<ManualTest>>, action: ManualTest) {
     ui.same_line();
-    if ui.small_button(label)
-        && let Ok(mut queued) = queue.lock()
-    {
-        *queued = Some(action);
+    if ui.small_button(label) {
+        *lock(queue) = Some(action);
     }
 }
 
