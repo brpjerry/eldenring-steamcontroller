@@ -208,8 +208,12 @@ impl ImguiRenderLoop for SpellWheelOverlay {
         ctx: &mut Context,
         render_context: &'a mut dyn RenderContext,
     ) {
-        let cfg = self.shared.config.lock().ok().map(|c| c.clone());
-        let toggle_vk = cfg.as_ref().map_or(0x21, |c| c.settings_toggle_vk);
+        // Only these two settings are read here, so they are copied out instead of the config.
+        let (toggle_vk, overlay_enabled) = self
+            .shared
+            .config
+            .lock()
+            .map_or((0x21, false), |c| (c.settings_toggle_vk, c.overlay.enabled));
         self.poll_settings_hotkey(toggle_vk);
 
         let settings_open = self.shared.settings_open.load(Ordering::Acquire);
@@ -250,10 +254,7 @@ impl ImguiRenderLoop for SpellWheelOverlay {
         }
         // Request only icons a wheel can draw: the published wheels are the ones
         // `render_pad_wheels` draws (settings previews draw those same wheels).
-        let Some(cfg) = cfg else {
-            return;
-        };
-        if !cfg.overlay.enabled {
+        if !overlay_enabled {
             return;
         }
         let mut icon_ids = Vec::new();
