@@ -196,9 +196,9 @@ impl ModConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OverlayConfig {
-    /// Master switch for rendering the in-game spell wheel overlay.
+    /// Master switch for rendering the in-game wheel overlay.
     pub enabled: bool,
-    /// When true, show the spell wheels even when not touching a touchpad.
+    /// When true, show the wheels even when not touching a touchpad.
     pub always_show: bool,
     /// Fade-out duration (milliseconds) after lifting your thumb off a touchpad.
     pub fade_out_ms: u32,

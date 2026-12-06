@@ -157,7 +157,7 @@ pub struct DiagnosticsInfo {
     pub weapon_names_loaded: usize,
     pub hardswap_ready: bool,
     pub hardswap_status: String,
-    pub last_cast_summary: String,
+    pub last_action_summary: String,
     pub hid: HidDiag,
 }
 
@@ -270,7 +270,7 @@ pub struct PlayerHud {
     pub left_catalyst: CatalystCapabilities,
     pub vidx: InputIndices,
     pub sprint_state: SprintState,
-    pub last_cast_summary: String,
+    pub last_action_summary: String,
 }
 
 impl HudSnapshot {
@@ -331,7 +331,7 @@ impl HudSnapshot {
                 weapon_names_loaded: tick.weapon_names_loaded,
                 hardswap_ready: tick.hardswap_ready,
                 hardswap_status: tick.hardswap_status,
-                last_cast_summary: p.last_cast_summary,
+                last_action_summary: p.last_action_summary,
                 hid: tick.hid,
             },
         }
@@ -1202,7 +1202,7 @@ mod tests {
         assert_eq!((snap.diag.goods_names_loaded, snap.diag.weapon_names_loaded), (11, 22));
         assert!(snap.diag.hardswap_ready);
         assert_eq!(snap.diag.hardswap_status, "Ready");
-        assert_eq!(snap.diag.last_cast_summary, "");
+        assert_eq!(snap.diag.last_action_summary, "");
     }
 
     // Bugs caught: 0, False positives: 0
@@ -1235,7 +1235,7 @@ mod tests {
             active_cast_charge_locked,
             charge_progress: 0.4,
             allow_polling: true,
-            last_cast_summary: "Glintstone Pebble (slot 1, R1)".to_string(),
+            last_action_summary: "Glintstone Pebble (slot 1, R1)".to_string(),
             ..PlayerHud::default()
         };
 
@@ -1252,7 +1252,7 @@ mod tests {
         assert_eq!(snap.acting_slot(PadSide::Right, PadCategory::Spells), Some(0));
         assert_eq!(snap.active_cast_charge_progress, 0.4);
         assert!(snap.diag.allow_polling);
-        assert_eq!(snap.diag.last_cast_summary, "Glintstone Pebble (slot 1, R1)");
+        assert_eq!(snap.diag.last_action_summary, "Glintstone Pebble (slot 1, R1)");
 
         // Progress of a charge that is not the active cast's is not shown.
         let snap = HudSnapshot::assemble(hud_tick(), Some(player(false)));

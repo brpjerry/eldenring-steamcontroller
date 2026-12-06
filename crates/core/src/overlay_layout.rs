@@ -5,7 +5,7 @@ use crate::geometry::ray_distance_along;
 use crate::roles::{PadAssignment, PadSide, PerPad, priority_pad};
 use crate::zones::{PadZoneSpec, ZoneGeometry};
 
-/// Maximum hover/cast pulse scale factor applied to a spell icon ([`acting_icon_boost`] at its
+/// Maximum hover/cast pulse scale factor applied to a slot icon ([`acting_icon_boost`] at its
 /// peak); [`compute_icon_layout`] reserves room for it.
 pub const MAX_ICON_HOVER_BOOST: f32 = 1.09;
 
@@ -15,7 +15,7 @@ pub fn acting_icon_boost(pulse: f32) -> f32 {
     MAX_ICON_HOVER_BOOST - 0.03 * (1.0 - pulse.clamp(0.0, 1.0))
 }
 
-/// Pure per-pad spell icon placement and size budget computed for a pad's zones.
+/// Pure per-pad slot icon placement and size budget computed for a pad's zones.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PadIconLayout {
     /// Icon centers relative to the trackpad center (in pixels, matching `half` and `scale`).
@@ -23,7 +23,7 @@ pub struct PadIconLayout {
     /// Unboosted square icon side length in pixels.
     pub base_side: f32,
     /// Maximum allowed square icon side length at peak hover/cast pulse boost (`>= base_side`),
-    /// strictly bounded so no two spell icons overlap even when icons overflow the pad outline.
+    /// strictly bounded so no two slot icons overlap even when icons overflow the pad outline.
     pub max_boosted_side: f32,
 }
 
@@ -51,14 +51,14 @@ fn min_dist_origin_to_square(cx: f32, cy: f32, half_side: f32) -> f32 {
     (dx * dx + dy * dy).sqrt()
 }
 
-/// Computes generous, legible spell icon centers and sizes for a pad overlay.
+/// Computes generous, legible slot icon centers and sizes for a pad overlay.
 ///
 /// Icons are allowed to overflow the outer bounds of the rounded-square trackpad graphic so they
 /// remain crisp and readable on compact overlays, while strictly obeying two geometric invariants
 /// even at peak hover/cast pulse scale ([`MAX_ICON_HOVER_BOOST`]):
 /// 1. Every icon's peak-boosted bounding square clears the center deadzone (`inner_r`) so Elden
-///    Ring's stock spell slot remains unobstructed when centered behind the deadzone.
-/// 2. No two spell icons can ever overlap each other.
+///    Ring's stock HUD slot remains unobstructed when centered behind the deadzone.
+/// 2. No two slot icons can ever overlap each other.
 ///
 /// The per-zone-count minimum side is a target, not a guarantee. When neighbors sit too close
 /// for the target size, the shrink loop lowers the side and re-places every icon for the smaller
@@ -268,8 +268,9 @@ pub fn select_shared_overlay_pad(
 /// Clamps a trackpad overlay's screen center so neither the rounded pad border nor any
 /// overhanging slot icons (including their flush bottom captions) clip outside the viewport.
 ///
-/// Leaves `center` completely unchanged whenever the wheel and its icons already fit inside
-/// `[edge_margin, disp - edge_margin]`, preserving pixel-exact HUD slot alignment where room exists.
+/// Leaves `center` completely unchanged whenever the wheel and its icons already fit inside the
+/// viewport with an `edge_pad` (`4 px * scale`) to spare on every side, preserving pixel-exact
+/// HUD slot alignment where room exists.
 pub fn clamp_wheel_center_to_viewport(
     center: [f32; 2],
     half: f32,

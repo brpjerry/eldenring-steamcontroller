@@ -4,7 +4,7 @@ use crate::state::PadSample;
 
 /// Default normalized center deadzone radius (`0.0..=0.75`, settings slider `0.0..=0.65`) so resting
 /// a thumb in the center of the trackpad feels comfortable without accidentally selecting or
-/// casting a spell, while framing Elden Ring's stock bottom-left top spell slot.
+/// triggering a slot, while framing Elden Ring's stock bottom-left HUD slot.
 pub const DEFAULT_CENTER_DEADZONE: f32 = 0.40;
 
 /// Largest normalized center deadzone radius a config may hold.
@@ -17,7 +17,7 @@ const DEADZONE_RADIAL_HYSTERESIS: f32 = 0.03;
 /// Describes a single visual/logical zone on a pad for both hit-testing and overlay drawing.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ZoneGeometry {
-    /// Entire usable pad surface (used when a pad has exactly 1 assigned spell).
+    /// Entire usable pad surface (used when a pad has exactly 1 slot).
     FullPad,
     /// Angular wedge centered at `center_deg` (0 deg = North, clockwise) spanning `span_deg`.
     Wedge { center_deg: f32, span_deg: f32 },
@@ -32,7 +32,7 @@ pub struct PadZoneSpec {
 /// `rotate_half_step` is enabled: `(360 / zone_count) / 2` (`180 / zone_count`) for
 /// `zone_count >= 2`, and `0.0` otherwise.
 ///
-/// With 4 spells, this rotates `N/E/S/W` by `45 deg` into the four corner quadrants
+/// With 4 zones, this rotates `N/E/S/W` by `45 deg` into the four corner quadrants
 /// (`NE/SE/SW/NW`) with vertical and horizontal dividers.
 pub fn zone_rotation_offset_deg(zone_count: usize, rotate_half_step: bool) -> f32 {
     if rotate_half_step && zone_count >= 2 {
@@ -42,10 +42,10 @@ pub fn zone_rotation_offset_deg(zone_count: usize, rotate_half_step: bool) -> f3
     }
 }
 
-/// Returns the dynamic zone specifications partitioning a pad cleanly across `spell_count`
-/// assigned spells with no empty wasted slots.
-pub fn dynamic_zones(spell_count: usize, rotate_half_step: bool) -> Vec<PadZoneSpec> {
-    match spell_count {
+/// Returns the dynamic zone specifications partitioning a pad cleanly into `zone_count` zones,
+/// one per slot on its wheel, with no empty wasted slots.
+pub fn dynamic_zones(zone_count: usize, rotate_half_step: bool) -> Vec<PadZoneSpec> {
+    match zone_count {
         0 => Vec::new(),
         1 => vec![PadZoneSpec {
             geometry: ZoneGeometry::FullPad,

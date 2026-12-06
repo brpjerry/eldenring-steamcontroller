@@ -108,20 +108,22 @@ impl CastHand {
     }
 }
 
-/// How touchpad interaction selects and/or casts spells.
+/// How touchpad interaction selects and/or triggers a wheel's slots (cast a spell, use a Quick
+/// Item, or hardswap a weapon).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TriggerMode {
     /// Touch to preview/aim on the overlay; press/click the touchpad to immediately cast.
     /// Holding the click keeps the cast button held so chargeable spells charge naturally.
     #[default]
     Click,
-    /// Touch and slide onto a spell slice; lifting your thumb casts it immediately
+    /// Touch and slide onto a slice; lifting your thumb triggers it immediately
     /// (return to the center deadzone to cancel).
     TouchRelease,
-    /// Cast immediately the moment your thumb touches a non-deadzone spell slice.
+    /// Trigger immediately the moment your thumb touches a non-deadzone slice.
     TouchImmediate,
-    /// Disable touchpad casting entirely; hovering a slice switches Elden Ring's equipped
-    /// spell slot so normal shoulder buttons/triggers (`R1`/`L1`/`R2`/`L2`) handle casting.
+    /// Disable touchpad casting and item use; hovering a slice switches Elden Ring's equipped
+    /// spell or Quick Item slot so the normal buttons (`R1`/`L1`/`R2`/`L2`, `UseItem`) act on
+    /// it. Hardswaps pads still swap on click.
     HoverOnly,
 }
 

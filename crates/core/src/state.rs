@@ -79,9 +79,10 @@ pub struct PadSample {
 }
 
 impl PadSample {
-    /// Converts raw Triton HID signed 16-bit pad coordinates (Y-up on hardware)
-    /// and unsigned 16-bit pressure into screen-space `[-1.0, 1.0]` coordinates (Y-down).
-    pub fn from_triton_raw(
+    /// Converts a Valve HID report's signed 16-bit pad coordinates (Y-up on hardware; the same
+    /// encoding on Triton, SC1 and Steam Deck) and unsigned 16-bit pressure into screen-space
+    /// `[-1.0, 1.0]` coordinates (Y-down).
+    pub fn from_hid_raw(
         touched: bool,
         clicked: bool,
         raw_x: i16,
@@ -1696,12 +1697,12 @@ mod tests {
     // Bugs caught: 0, False positives: 0
     #[test]
     fn triton_raw_flips_y_axis_to_screen_space() {
-        let top = PadSample::from_triton_raw(true, false, 0, 32767, 16384);
+        let top = PadSample::from_hid_raw(true, false, 0, 32767, 16384);
         assert!(top.y < -0.99);
         assert!(top.x.abs() < 0.001);
         assert!((top.pressure - 0.5).abs() < 0.001);
 
-        let bottom_right = PadSample::from_triton_raw(true, true, 32767, -32768, 32768);
+        let bottom_right = PadSample::from_hid_raw(true, true, 32767, -32768, 32768);
         assert!(bottom_right.x > 0.99);
         assert!(bottom_right.y > 0.99);
         assert!(bottom_right.clicked);

@@ -48,7 +48,7 @@ mod entrypoint {
     use crate::game::register_game_task;
     use crate::hid::spawn_hid_reader;
     use crate::names::spawn_fmg_name_loader;
-    use crate::overlay::SpellWheelOverlay;
+    use crate::overlay::WheelOverlay;
     use crate::state::SharedState;
 
     /// The log is appended across sessions; past this size it is moved aside on startup.
@@ -102,7 +102,7 @@ mod entrypoint {
         register_game_task(cs_task, shared.clone());
 
         // Attach DX12 ImGui overlay via hudhook.
-        let overlay = SpellWheelOverlay::new(shared, dll_dir);
+        let overlay = WheelOverlay::new(shared, dll_dir);
         if let Err(e) = Hudhook::builder()
             .with::<ImguiDx12Hooks>(overlay)
             .with_hmodule(HudHinstance(module_raw as *mut c_void))
@@ -113,7 +113,7 @@ mod entrypoint {
         } else {
             info!(
                 settings_toggle_vk,
-                "DX12 spell wheel overlay attached cleanly (default settings hotkey: 33 = Page Up)"
+                "DX12 wheel overlay attached cleanly (default settings hotkey: 33 = Page Up)"
             );
         }
     }

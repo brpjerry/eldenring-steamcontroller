@@ -1,4 +1,4 @@
-//! DirectX 12 ImGui trackpad spell overlay styled to match Elden Ring's native HUD,
+//! DirectX 12 ImGui trackpad wheel overlay styled to match Elden Ring's native HUD,
 //! plus a Page Up in-game settings window.
 
 use std::cell::LazyCell;
@@ -69,7 +69,7 @@ const PANEL_READOUT: [f32; 4] = [0.82, 0.76, 0.62, 1.0];
 const PANEL_SAVING: [f32; 4] = [0.82, 0.76, 0.62, 0.85];
 const PANEL_SAVED: [f32; 4] = [0.55, 0.86, 0.58, 0.90];
 
-pub struct SpellWheelOverlay {
+pub struct WheelOverlay {
     shared: Arc<SharedState>,
     icons: IconTextureManager,
     /// Atlas index of the larger banner serif font (stored as `usize` because `imgui::FontId`
@@ -94,7 +94,7 @@ pub struct SpellWheelOverlay {
     save_status: Option<(String, bool)>,
 }
 
-impl SpellWheelOverlay {
+impl WheelOverlay {
     pub fn new(shared: Arc<SharedState>, dll_dir: PathBuf) -> Self {
         Self {
             shared,
@@ -127,7 +127,7 @@ impl SpellWheelOverlay {
                 let was_open = self.shared.settings_open.fetch_xor(true, Ordering::AcqRel);
                 info!(
                     settings_open = !was_open,
-                    "Toggled Steam Controller spell settings UI"
+                    "Toggled Steam Controller settings UI"
                 );
             }
         }
@@ -149,7 +149,7 @@ impl SpellWheelOverlay {
     }
 }
 
-impl ImguiRenderLoop for SpellWheelOverlay {
+impl ImguiRenderLoop for WheelOverlay {
     fn initialize(&mut self, ctx: &mut Context, _render_context: &mut dyn RenderContext) {
         ctx.set_ini_filename(None);
         let disp_h = ctx.io().display_size[1];
@@ -347,7 +347,7 @@ impl ImguiRenderLoop for SpellWheelOverlay {
     }
 }
 
-impl SpellWheelOverlay {
+impl WheelOverlay {
     /// Draws the wheels: with Always Show each pad's wheel at its own anchor, otherwise at
     /// most one wheel (`tap_to_show_pad`), anchored at its own category's stock bottom-left
     /// HUD slot (Top Spell slot vs Bottom Quick Item slot) so adjacent wheels never collide.
@@ -787,7 +787,7 @@ impl SpellWheelOverlay {
 
     fn diagnostics_section(&self, ui: &Ui, snap: &HudSnapshot) {
         ui.separator();
-        if !ui.collapsing_header("Live Diagnostics & Attuned Spells", TreeNodeFlags::empty()) {
+        if !ui.collapsing_header("Live Diagnostics & Test Actions", TreeNodeFlags::empty()) {
             return;
         }
         ui.text(format!(
@@ -857,7 +857,7 @@ impl SpellWheelOverlay {
             snap.diag.raw_buttons,
             snap.diag.sprint_state.label(),
         ));
-        ui.text(format!("Last Action: {}", snap.diag.last_cast_summary));
+        ui.text(format!("Last Action: {}", snap.diag.last_action_summary));
         ui.text(format!(
             "Hardswap: {} | FMG: Goods={} Weapons={}",
             snap.diag.hardswap_status,
