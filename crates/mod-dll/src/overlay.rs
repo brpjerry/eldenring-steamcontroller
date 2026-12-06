@@ -1851,7 +1851,7 @@ fn draw_slot_content(c: &WheelCtx<'_>, w: &Wheel<'_>, z: &SlotView<'_>) {
     };
     let usable = slot.can_use();
     let hover_boost = if is_acting {
-        er_sc_core::layout::acting_icon_boost(pulse)
+        er_sc_core::overlay_layout::acting_icon_boost(pulse)
     } else if is_hovered {
         1.04
     } else {

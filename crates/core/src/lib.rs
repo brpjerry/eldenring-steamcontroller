@@ -1,24 +1,38 @@
 pub mod catalyst;
-pub mod layout;
+pub mod geometry;
+pub mod overlay_layout;
+pub mod roles;
 pub mod state;
 pub mod triton;
+pub mod wheels;
+pub mod zones;
 
 pub use catalyst::{
     CastButton, CatalystCapabilities, SpellSchool, WeaponStance, active_cast_buttons,
     resolve_cast_button, resolve_heavy_slot2_cast_button,
 };
 
-pub use layout::{
-    BannerPlacement, CastHand, DEFAULT_CENTER_DEADZONE, DEFAULT_HARDSWAP_MAX_WEAPONS,
-    DEFAULT_PRIMARY_PAD_MAX_CONSUMABLES, DEFAULT_PRIMARY_PAD_MAX_SPELLS,
-    DEFAULT_TRACKPAD_CORNER_RATIO, HardswapHand, MAX_HARDSWAP_WEAPONS, MAX_ICON_HOVER_BOOST,
-    MAX_PRIMARY_PAD_CONSUMABLES, MAX_PRIMARY_PAD_SPELLS, PadAssignment, PadCategory, PadIconLayout,
-    PadOverlayActivity, PadSide, PadWheel, PadZoneSpec, PerPad, TriggerMode,
-    WeaponInventoryCandidate, WheelCounts, ZoneGeometry, clamp_to_rounded_square,
-    clamp_wheel_center_to_viewport, compute_banner_placement, compute_icon_layout, dynamic_zones,
-    ease_out_fade_alpha, pad_category_slot_slice, plan_wheels, preferred_pad_for_category,
-    ray_rounded_square_distance, resolve_zone, rounded_square_boundary_point,
-    rounded_square_sector_samples, select_recent_weapons, select_shared_overlay_pad,
+pub use geometry::{
+    DEFAULT_TRACKPAD_CORNER_RATIO, clamp_to_rounded_square, ray_rounded_square_distance,
+    rounded_square_boundary_point, rounded_square_sector_samples,
+};
+pub use overlay_layout::{
+    BannerPlacement, MAX_ICON_HOVER_BOOST, PadIconLayout, PadOverlayActivity,
+    clamp_wheel_center_to_viewport, compute_banner_placement, compute_icon_layout,
+    ease_out_fade_alpha, select_shared_overlay_pad,
+};
+pub use roles::{
+    CastHand, HardswapHand, PadAssignment, PadCategory, PadSide, PerPad, TriggerMode,
+    preferred_pad_for_category,
+};
+pub use wheels::{
+    DEFAULT_HARDSWAP_MAX_WEAPONS, DEFAULT_PRIMARY_PAD_MAX_CONSUMABLES,
+    DEFAULT_PRIMARY_PAD_MAX_SPELLS, MAX_HARDSWAP_WEAPONS, MAX_PRIMARY_PAD_CONSUMABLES,
+    MAX_PRIMARY_PAD_SPELLS, PadWheel, WeaponInventoryCandidate, WheelCounts,
+    pad_category_slot_slice, plan_wheels, select_recent_weapons,
+};
+pub use zones::{
+    DEFAULT_CENTER_DEADZONE, PadZoneSpec, ZoneGeometry, dynamic_zones, resolve_zone,
     zone_rotation_offset_deg,
 };
 pub use state::{

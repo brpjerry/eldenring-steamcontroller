@@ -7,7 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::layout::{PadSide, PerPad};
+use crate::roles::{PadSide, PerPad};
 use crate::state::{PadSample, TouchpadState};
 
 pub const VALVE_VENDOR_ID: u16 = 0x28de;

@@ -3,13 +3,17 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::layout::{
-    DEFAULT_CENTER_DEADZONE, DEFAULT_HARDSWAP_MAX_WEAPONS, DEFAULT_PRIMARY_PAD_MAX_CONSUMABLES,
-    DEFAULT_PRIMARY_PAD_MAX_SPELLS, HardswapHand, MAX_CENTER_DEADZONE, MAX_HARDSWAP_WEAPONS,
-    MAX_PRIMARY_PAD_CONSUMABLES, MAX_PRIMARY_PAD_SPELLS, PadAssignment, PadCategory, PadSide,
-    PadWheel, PerPad, TriggerMode, preferred_pad_for_category, priority_pad, resolve_zone,
+use crate::roles::{
+    HardswapHand, PadAssignment, PadCategory, PadSide, PerPad, TriggerMode,
+    preferred_pad_for_category, priority_pad,
 };
 use crate::triton::{BackPaddles, HapticEvent};
+use crate::wheels::{
+    DEFAULT_HARDSWAP_MAX_WEAPONS, DEFAULT_PRIMARY_PAD_MAX_CONSUMABLES,
+    DEFAULT_PRIMARY_PAD_MAX_SPELLS, MAX_HARDSWAP_WEAPONS, MAX_PRIMARY_PAD_CONSUMABLES,
+    MAX_PRIMARY_PAD_SPELLS, PadWheel,
+};
+use crate::zones::{DEFAULT_CENTER_DEADZONE, MAX_CENTER_DEADZONE, resolve_zone};
 
 /// Upper bound of normalized Triton trackpad pressure (`u16::MAX / 32768.0 ≈ 2.0`).
 pub const MAX_PRESSURE: f32 = 2.0;
@@ -409,7 +413,7 @@ pub struct CastIntent {
 pub struct StepInput<'a> {
     pub touchpad: &'a TouchpadState,
     pub cfg: &'a StateConfig,
-    /// This frame's wheels: [`plan_wheels`](crate::layout::plan_wheels) for the same `cfg`.
+    /// This frame's wheels: [`plan_wheels`](crate::wheels::plan_wheels) for the same `cfg`.
     pub wheels: &'a PerPad<Option<PadWheel>>,
     /// False while a menu or the settings panel keeps the pads from acting: hover is still
     /// tracked, nothing is cast.
@@ -1455,7 +1459,7 @@ impl SprintDodgeController {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::layout::{WheelCounts, plan_wheels};
+    use crate::wheels::{WheelCounts, plan_wheels};
     use PadActionTarget::{Consumable, Hardswap, Spell};
     use PadSide::{Left, Right};
 
