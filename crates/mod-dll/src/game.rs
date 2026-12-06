@@ -65,6 +65,8 @@ struct GameTickState {
     quick_slot1_lock: Slot1LockController,
     heavy_slot2: HeavySlot2Controller,
     sprint_dodge: SprintDodgeController,
+    /// The sprint state as of the previous frame, to log its changes.
+    sprint_state: SprintState,
     /// `LiveHidState::owner_generation` as of the previous frame (`LiveHidState::frame_input`).
     hid_generation: u64,
     last_frame_at: Option<Instant>,
@@ -673,6 +675,17 @@ impl GameTickState {
             self.sprint_dodge.reset();
             SprintDodgeAction::default()
         };
+        if action.trigger_instant_dodge {
+            debug!("Triggered instant dodge on the dodge button press");
+        }
+        if action.sprint_state != self.sprint_state {
+            debug!(
+                from = self.sprint_state.label(),
+                to = action.sprint_state.label(),
+                "Sprint state changed"
+            );
+            self.sprint_state = action.sprint_state;
+        }
         let shared = frame.shared;
         shared.sprint_dash_active.store(action.set_on_foot_dash, Ordering::Release);
         shared.sprint_suppress_sp_move.store(action.suppress_sp_move, Ordering::Release);
