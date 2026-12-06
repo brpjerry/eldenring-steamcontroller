@@ -1,6 +1,6 @@
 //! Catalyst capability descriptors, weapon stance handling, and automatic cast-button selection.
 
-use crate::layout::{CastHand, PadSide};
+use crate::roles::{CastHand, PadSide};
 
 /// Elden Ring spell school derived from `MAGIC_PARAM_ST::ez_state_behavior_type()`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

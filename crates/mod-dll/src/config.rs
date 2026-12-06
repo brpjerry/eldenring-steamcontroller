@@ -157,8 +157,16 @@ impl ModConfig {
         let mut table: toml::Table = toml::from_str(contents).map_err(|e| e.to_string())?;
         migrate_legacy_keys(&mut table);
         let mut cfg: Self = table.try_into().map_err(|e| e.to_string())?;
-        cfg.state.sanitize();
+        cfg.sanitize();
         Ok(cfg)
+    }
+
+    /// Clamps every bounded setting into its documented range ([`StateConfig::sanitize`] and
+    /// [`OverlayConfig::sanitize`]). Run it on any config that came from outside (a loaded file,
+    /// a settings-panel edit) before the config is used.
+    pub fn sanitize(&mut self) {
+        self.state.sanitize();
+        self.overlay.sanitize();
     }
 
     pub fn load_or_create(path: &Path) -> Result<Self, String> {
@@ -196,9 +204,9 @@ impl ModConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OverlayConfig {
-    /// Master switch for rendering the in-game spell wheel overlay.
+    /// Master switch for rendering the in-game wheel overlay.
     pub enabled: bool,
-    /// When true, show the spell wheels even when not touching a touchpad.
+    /// When true, show the wheels even when not touching a touchpad.
     pub always_show: bool,
     /// Fade-out duration (milliseconds) after lifting your thumb off a touchpad.
     pub fade_out_ms: u32,
@@ -260,6 +268,23 @@ impl OverlayConfig {
             }
             PadCategory::Hardswaps => [self.left_weapon_anchor_x, self.left_weapon_anchor_y],
         }
+    }
+
+    /// Clamps `pad_corner_ratio`, `opacity` and `center_opacity` into their documented ranges,
+    /// and a NaN to the field's default, so the drawing code uses them as they are. The size and
+    /// anchor floats are not sanitized here.
+    pub fn sanitize(&mut self) {
+        let default = Self::default();
+        let clamp = |value: f32, max: f32, nan: f32| {
+            if value.is_nan() {
+                nan
+            } else {
+                value.clamp(0.0, max)
+            }
+        };
+        self.pad_corner_ratio = clamp(self.pad_corner_ratio, 0.5, default.pad_corner_ratio);
+        self.opacity = clamp(self.opacity, 1.0, default.opacity);
+        self.center_opacity = clamp(self.center_opacity, 1.0, default.center_opacity);
     }
 
     /// `side`'s `always_show` anchor `[x, y]`, for the settings panel to edit in place.
@@ -334,9 +359,9 @@ mod i32_key_map {
 #[cfg(test)]
 mod tests {
     use er_sc_core::{
-        DEFAULT_HARDSWAP_MAX_WEAPONS, HardswapHand, MAX_FULL_CHARGE_HOLD_MS, MAX_HARDSWAP_WEAPONS,
-        MAX_PRIMARY_PAD_CONSUMABLES, MAX_PRIMARY_PAD_SPELLS, MIN_FULL_CHARGE_HOLD_MS,
-        PadAssignment, TriggerMode,
+        DEFAULT_HARDSWAP_MAX_WEAPONS, DEFAULT_PRIMARY_PAD_MAX_HARDSWAPS, HardswapHand,
+        MAX_FULL_CHARGE_HOLD_MS, MAX_HARDSWAP_WEAPONS, MAX_PRIMARY_PAD_CONSUMABLES,
+        MAX_PRIMARY_PAD_SPELLS, MIN_FULL_CHARGE_HOLD_MS, PadAssignment, TriggerMode,
     };
 
     use super::*;
@@ -451,6 +476,36 @@ mod tests {
         let nan = ModConfig::from_toml_str("center_deadzone = nan\n").expect("nan should load");
         assert_eq!(nan.state.center_deadzone, 0.0);
         assert_eq!(saved_table(&nan)["center_deadzone"].as_float(), Some(0.0));
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn overlay_floats_load_clamped_and_nan_loads_as_the_default() {
+        let out_of_range = ModConfig::from_toml_str(
+            "[overlay]\nopacity = 3.0\ncenter_opacity = -1.0\npad_corner_ratio = 0.9\n",
+        )
+        .expect("out-of-range values should load");
+        assert_close(out_of_range.overlay.opacity, 1.0);
+        assert_close(out_of_range.overlay.center_opacity, 0.0);
+        assert_close(out_of_range.overlay.pad_corner_ratio, 0.5);
+
+        let nan = ModConfig::from_toml_str(
+            "[overlay]\nopacity = nan\ncenter_opacity = nan\npad_corner_ratio = -nan\n",
+        )
+        .expect("nan should load");
+        let default = OverlayConfig::default();
+        assert_close(nan.overlay.opacity, default.opacity);
+        assert_close(nan.overlay.center_opacity, default.center_opacity);
+        assert_close(nan.overlay.pad_corner_ratio, default.pad_corner_ratio);
+
+        // In-range values load unchanged.
+        let edited = ModConfig::from_toml_str(
+            "[overlay]\nopacity = 0.5\ncenter_opacity = 0.3\npad_corner_ratio = 0.25\n",
+        )
+        .expect("in-range values should load");
+        assert_close(edited.overlay.opacity, 0.5);
+        assert_close(edited.overlay.center_opacity, 0.3);
+        assert_close(edited.overlay.pad_corner_ratio, 0.25);
     }
 
     // Bugs caught: 0, False positives: 0
@@ -947,7 +1002,7 @@ mod tests {
         let def = ModConfig::default();
         assert_eq!(def.state.hardswap_hand, HardswapHand::RightActive);
         assert_eq!(def.state.hardswap_max_weapons, DEFAULT_HARDSWAP_MAX_WEAPONS);
-        assert_eq!(def.state.primary_pad_max_hardswaps, DEFAULT_HARDSWAP_MAX_WEAPONS);
+        assert_eq!(def.state.primary_pad_max_hardswaps, DEFAULT_PRIMARY_PAD_MAX_HARDSWAPS);
         assert!(!def.state.rotate_hardswap_zones_half_step);
         assert_close(def.overlay.right_weapon_anchor_x, 0.146);
         assert_close(def.overlay.right_weapon_anchor_y, 0.841);

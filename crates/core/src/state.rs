@@ -3,13 +3,17 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::layout::{
-    DEFAULT_CENTER_DEADZONE, DEFAULT_HARDSWAP_MAX_WEAPONS, DEFAULT_PRIMARY_PAD_MAX_CONSUMABLES,
-    DEFAULT_PRIMARY_PAD_MAX_SPELLS, HardswapHand, MAX_CENTER_DEADZONE, MAX_HARDSWAP_WEAPONS,
-    MAX_PRIMARY_PAD_CONSUMABLES, MAX_PRIMARY_PAD_SPELLS, PadAssignment, PadCategory, PadSide,
-    PadWheel, PerPad, TriggerMode, preferred_pad_for_category, priority_pad, resolve_zone,
+use crate::roles::{
+    HardswapHand, PadAssignment, PadCategory, PadSide, PerPad, TriggerMode,
+    preferred_pad_for_category, priority_pad,
 };
 use crate::triton::{BackPaddles, HapticEvent};
+use crate::wheels::{
+    DEFAULT_HARDSWAP_MAX_WEAPONS, DEFAULT_PRIMARY_PAD_MAX_CONSUMABLES,
+    DEFAULT_PRIMARY_PAD_MAX_HARDSWAPS, DEFAULT_PRIMARY_PAD_MAX_SPELLS, MAX_HARDSWAP_WEAPONS,
+    MAX_PRIMARY_PAD_CONSUMABLES, MAX_PRIMARY_PAD_SPELLS, PadWheel,
+};
+use crate::zones::{DEFAULT_CENTER_DEADZONE, MAX_CENTER_DEADZONE, resolve_zone};
 
 /// Upper bound of normalized Triton trackpad pressure (`u16::MAX / 32768.0 ≈ 2.0`).
 pub const MAX_PRESSURE: f32 = 2.0;
@@ -75,9 +79,10 @@ pub struct PadSample {
 }
 
 impl PadSample {
-    /// Converts raw Triton HID signed 16-bit pad coordinates (Y-up on hardware)
-    /// and unsigned 16-bit pressure into screen-space `[-1.0, 1.0]` coordinates (Y-down).
-    pub fn from_triton_raw(
+    /// Converts a Valve HID report's signed 16-bit pad coordinates (Y-up on hardware; the same
+    /// encoding on Triton, SC1 and Steam Deck) and unsigned 16-bit pressure into screen-space
+    /// `[-1.0, 1.0]` coordinates (Y-down).
+    pub fn from_hid_raw(
         touched: bool,
         clicked: bool,
         raw_x: i16,
@@ -269,7 +274,7 @@ impl Default for StateConfig {
             primary_pad_max_consumables: DEFAULT_PRIMARY_PAD_MAX_CONSUMABLES,
             hardswap_hand: HardswapHand::RightActive,
             hardswap_max_weapons: DEFAULT_HARDSWAP_MAX_WEAPONS,
-            primary_pad_max_hardswaps: DEFAULT_HARDSWAP_MAX_WEAPONS,
+            primary_pad_max_hardswaps: DEFAULT_PRIMARY_PAD_MAX_HARDSWAPS,
             trigger_mode: TriggerMode::Click,
             lock_slot1_default_spell: true,
             lock_slot1_default_consumable: true,
@@ -409,7 +414,7 @@ pub struct CastIntent {
 pub struct StepInput<'a> {
     pub touchpad: &'a TouchpadState,
     pub cfg: &'a StateConfig,
-    /// This frame's wheels: [`plan_wheels`](crate::layout::plan_wheels) for the same `cfg`.
+    /// This frame's wheels: [`plan_wheels`](crate::wheels::plan_wheels) for the same `cfg`.
     pub wheels: &'a PerPad<Option<PadWheel>>,
     /// False while a menu or the settings panel keeps the pads from acting: hover is still
     /// tracked, nothing is cast.
@@ -1455,7 +1460,7 @@ impl SprintDodgeController {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::layout::{WheelCounts, plan_wheels};
+    use crate::wheels::{WheelCounts, plan_wheels};
     use PadActionTarget::{Consumable, Hardswap, Spell};
     use PadSide::{Left, Right};
 
@@ -1691,13 +1696,13 @@ mod tests {
 
     // Bugs caught: 0, False positives: 0
     #[test]
-    fn triton_raw_flips_y_axis_to_screen_space() {
-        let top = PadSample::from_triton_raw(true, false, 0, 32767, 16384);
+    fn hid_raw_flips_y_axis_to_screen_space() {
+        let top = PadSample::from_hid_raw(true, false, 0, 32767, 16384);
         assert!(top.y < -0.99);
         assert!(top.x.abs() < 0.001);
         assert!((top.pressure - 0.5).abs() < 0.001);
 
-        let bottom_right = PadSample::from_triton_raw(true, true, 32767, -32768, 32768);
+        let bottom_right = PadSample::from_hid_raw(true, true, 32767, -32768, 32768);
         assert!(bottom_right.x > 0.99);
         assert!(bottom_right.y > 0.99);
         assert!(bottom_right.clicked);

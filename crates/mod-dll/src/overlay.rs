@@ -1,4 +1,4 @@
-//! DirectX 12 ImGui trackpad spell overlay styled to match Elden Ring's native HUD,
+//! DirectX 12 ImGui trackpad wheel overlay styled to match Elden Ring's native HUD,
 //! plus a Page Up in-game settings window.
 
 use std::cell::LazyCell;
@@ -13,7 +13,7 @@ use er_sc_core::{
     BackPaddle, CastHand, HapticEvent, HardswapHand, MAX_FULL_CHARGE_HOLD_MS, MAX_HARDSWAP_WEAPONS,
     MAX_PRESSURE, MAX_PRIMARY_PAD_CONSUMABLES, MAX_PRIMARY_PAD_SPELLS, MIN_FULL_CHARGE_HOLD_MS,
     PadAssignment, PadCategory, PadIconLayout, PadOverlayActivity, PadSide, PadWheel, PerPad,
-    StateConfig, TriggerMode, ZoneGeometry, clamp_to_rounded_square,
+    StateConfig, TriggerMode, ZoneGeometry, acting_icon_boost, clamp_to_rounded_square,
     clamp_wheel_center_to_viewport, compute_banner_placement, compute_icon_layout, dynamic_zones,
     ease_out_fade_alpha, preferred_pad_for_category, rounded_square_boundary_point,
     rounded_square_sector_samples, select_shared_overlay_pad,
@@ -33,7 +33,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::config::{ModConfig, should_flush_auto_save};
 use crate::icons::IconTextureManager;
 use crate::spells::SpellSchool;
-use crate::state::{HudSnapshot, ManualTest, SharedState};
+use crate::state::{HudSnapshot, ManualTest, SharedState, lock};
 use crate::wheel_view::{
     SlotView, WheelSlot, WheelView, abbreviate_name, banner_text, empty_wheel_label, preview_pad,
     slot_caption,
@@ -56,20 +56,29 @@ const COL_WEAPON_SILVER: [f32; 3] = [0.88, 0.84, 0.72];
 const COL_LOW_FP: [f32; 3] = [0.88, 0.38, 0.34];
 const COL_FP_BLUE: [f32; 3] = [0.68, 0.84, 0.96];
 
-// Settings panel text colors.
+// Settings panel text colors. The near-duplicate pairs are distinct on purpose: merging them
+// would change the panel's pixels.
 const PANEL_OK: [f32; 4] = [0.35, 0.90, 0.45, 1.0];
 const PANEL_WAITING: [f32; 4] = [0.95, 0.80, 0.30, 1.0];
+/// Intentionally distinct from (redder than) `PANEL_ERROR`.
 const PANEL_DISCONNECTED: [f32; 4] = [0.95, 0.35, 0.30, 1.0];
+/// Intentionally distinct from (softer than) `PANEL_DISCONNECTED`.
 const PANEL_ERROR: [f32; 4] = [0.95, 0.45, 0.40, 1.0];
+/// Intentionally distinct from (slightly deeper than) `PANEL_TIP`.
 const PANEL_NOTE: [f32; 4] = [0.95, 0.78, 0.35, 0.95];
+/// Intentionally distinct from (slightly lighter than) `PANEL_NOTE`.
 const PANEL_TIP: [f32; 4] = [0.95, 0.80, 0.35, 0.95];
+/// Intentionally distinct from `PANEL_HINT_FAINT`: same color, more opaque.
 const PANEL_HINT: [f32; 4] = [0.72, 0.67, 0.56, 0.92];
+/// Intentionally distinct from `PANEL_HINT`: same color, fainter.
 const PANEL_HINT_FAINT: [f32; 4] = [0.72, 0.67, 0.56, 0.78];
+/// Intentionally distinct from `PANEL_SAVING`: same color, opaque.
 const PANEL_READOUT: [f32; 4] = [0.82, 0.76, 0.62, 1.0];
+/// Intentionally distinct from `PANEL_READOUT`: same color, fainter.
 const PANEL_SAVING: [f32; 4] = [0.82, 0.76, 0.62, 0.85];
 const PANEL_SAVED: [f32; 4] = [0.55, 0.86, 0.58, 0.90];
 
-pub struct SpellWheelOverlay {
+pub struct WheelOverlay {
     shared: Arc<SharedState>,
     icons: IconTextureManager,
     /// Atlas index of the larger banner serif font (stored as `usize` because `imgui::FontId`
@@ -94,7 +103,7 @@ pub struct SpellWheelOverlay {
     save_status: Option<(String, bool)>,
 }
 
-impl SpellWheelOverlay {
+impl WheelOverlay {
     pub fn new(shared: Arc<SharedState>, dll_dir: PathBuf) -> Self {
         Self {
             shared,
@@ -127,7 +136,7 @@ impl SpellWheelOverlay {
                 let was_open = self.shared.settings_open.fetch_xor(true, Ordering::AcqRel);
                 info!(
                     settings_open = !was_open,
-                    "Toggled Steam Controller spell settings UI"
+                    "Toggled Steam Controller settings UI"
                 );
             }
         }
@@ -149,7 +158,7 @@ impl SpellWheelOverlay {
     }
 }
 
-impl ImguiRenderLoop for SpellWheelOverlay {
+impl ImguiRenderLoop for WheelOverlay {
     fn initialize(&mut self, ctx: &mut Context, _render_context: &mut dyn RenderContext) {
         ctx.set_ini_filename(None);
         let disp_h = ctx.io().display_size[1];
@@ -209,11 +218,10 @@ impl ImguiRenderLoop for SpellWheelOverlay {
         render_context: &'a mut dyn RenderContext,
     ) {
         // Only these two settings are read here, so they are copied out instead of the config.
-        let (toggle_vk, overlay_enabled) = self
-            .shared
-            .config
-            .lock()
-            .map_or((0x21, false), |c| (c.settings_toggle_vk, c.overlay.enabled));
+        let (toggle_vk, overlay_enabled) = {
+            let c = lock(&self.shared.config);
+            (c.settings_toggle_vk, c.overlay.enabled)
+        };
         self.poll_settings_hotkey(toggle_vk);
 
         let settings_open = self.shared.settings_open.load(Ordering::Acquire);
@@ -258,36 +266,27 @@ impl ImguiRenderLoop for SpellWheelOverlay {
             return;
         }
         let mut icon_ids = Vec::new();
-        if let Some(snap) = self.shared.hud() {
-            for side in PadSide::BOTH {
-                let Some(wheel) = &snap.wheels[side] else {
-                    continue;
-                };
-                for &idx in &wheel.slots {
-                    icon_ids.extend(match wheel.category {
-                        PadCategory::Spells => snap.attuned_spells.get(idx).and_then(|s| s.icon_id),
-                        PadCategory::Consumables => {
-                            snap.equipped_consumables.get(idx).and_then(|c| c.icon_id)
-                        }
-                        PadCategory::Hardswaps => {
-                            snap.recent_weapons.get(idx).and_then(|w| w.icon_id)
-                        }
-                    });
-                }
+        let snap = self.shared.hud();
+        for side in PadSide::BOTH {
+            let Some(wheel) = &snap.wheels[side] else {
+                continue;
+            };
+            for &idx in &wheel.slots {
+                icon_ids.extend(match wheel.category {
+                    PadCategory::Spells => snap.attuned_spells.get(idx).and_then(|s| s.icon_id),
+                    PadCategory::Consumables => {
+                        snap.equipped_consumables.get(idx).and_then(|c| c.icon_id)
+                    }
+                    PadCategory::Hardswaps => snap.recent_weapons.get(idx).and_then(|w| w.icon_id),
+                });
             }
         }
         self.icons.sync(&icon_ids, render_context);
     }
 
     fn render(&mut self, ui: &mut Ui) {
-        let mut cfg = match self.shared.config.lock() {
-            Ok(g) => g.clone(),
-            Err(_) => return,
-        };
-
-        let Some(snap) = self.shared.hud() else {
-            return;
-        };
+        let mut cfg = lock(&self.shared.config).clone();
+        let snap = self.shared.hud();
 
         // Left before Right: when both pads are first touched on the same frame, Right gets the
         // later sequence number.
@@ -317,15 +316,16 @@ impl ImguiRenderLoop for SpellWheelOverlay {
             force_save_now = panel.force_save;
 
             if panel.dirty {
-                cfg.state.sanitize();
+                cfg.sanitize();
                 let now = Instant::now();
                 self.pending_save_since.get_or_insert(now);
                 self.last_edit_at = Some(now);
-                let mut haptics_toggled = false;
-                if let Ok(mut guard) = self.shared.config.lock() {
-                    haptics_toggled = guard.haptics_enabled != cfg.haptics_enabled;
+                let haptics_toggled = {
+                    let mut guard = lock(&self.shared.config);
+                    let toggled = guard.haptics_enabled != cfg.haptics_enabled;
                     *guard = cfg.clone();
-                }
+                    toggled
+                };
                 if haptics_toggled {
                     self.shared.reconcile_haptics();
                 }
@@ -347,7 +347,7 @@ impl ImguiRenderLoop for SpellWheelOverlay {
     }
 }
 
-impl SpellWheelOverlay {
+impl WheelOverlay {
     /// Draws the wheels: with Always Show each pad's wheel at its own anchor, otherwise at
     /// most one wheel (`tap_to_show_pad`), anchored at its own category's stock bottom-left
     /// HUD slot (Top Spell slot vs Bottom Quick Item slot) so adjacent wheels never collide.
@@ -382,11 +382,10 @@ impl SpellWheelOverlay {
         // The wheels come from the snapshot: the game task planned them for the pad states
         // published with them, and `cfg.state` here is the config it planned them with.
         if cfg.overlay.always_show {
-            let alpha = cfg.overlay.opacity.clamp(0.0, 1.0);
+            let alpha = cfg.overlay.opacity;
             // Built for the first wheel drawn and shared with the second.
             let ctx = LazyCell::new(|| ctx(alpha));
             for side in PadSide::BOTH {
-                // A NaN opacity (hand-edited config) fails this comparison and draws nothing.
                 if alpha > MIN_WHEEL_ALPHA
                     && let Some(wheel) = &snap.wheels[side]
                     && (!wheel.slots.is_empty() || force_preview)
@@ -415,7 +414,7 @@ impl SpellWheelOverlay {
         snap: &HudSnapshot,
         force_preview: bool,
     ) -> Option<(PadSide, f32)> {
-        let base_opacity = cfg.overlay.opacity.clamp(0.0, 1.0);
+        let base_opacity = cfg.overlay.opacity;
         let fade_out_ms = cfg.overlay.fade_out_ms.max(1) as f32;
         // One clock read for both pads, so pads released on the same game tick fade with equal
         // alpha and the tie goes to the primary pad.
@@ -787,7 +786,7 @@ impl SpellWheelOverlay {
 
     fn diagnostics_section(&self, ui: &Ui, snap: &HudSnapshot) {
         ui.separator();
-        if !ui.collapsing_header("Live Diagnostics & Attuned Spells", TreeNodeFlags::empty()) {
+        if !ui.collapsing_header("Live Diagnostics & Test Actions", TreeNodeFlags::empty()) {
             return;
         }
         ui.text(format!(
@@ -857,7 +856,7 @@ impl SpellWheelOverlay {
             snap.diag.raw_buttons,
             snap.diag.sprint_state.label(),
         ));
-        ui.text(format!("Last Action: {}", snap.diag.last_cast_summary));
+        ui.text(format!("Last Action: {}", snap.diag.last_action_summary));
         ui.text(format!(
             "Hardswap: {} | FMG: Goods={} Weapons={}",
             snap.diag.hardswap_status,
@@ -1204,10 +1203,8 @@ fn movement_section(p: &mut Panel<'_>, cfg: &mut ModConfig) {
 /// A small button on the current line that queues `action` as the manual test action.
 fn test_button(ui: &Ui, label: String, queue: &Mutex<Option<ManualTest>>, action: ManualTest) {
     ui.same_line();
-    if ui.small_button(label)
-        && let Ok(mut queued) = queue.lock()
-    {
-        *queued = Some(action);
+    if ui.small_button(label) {
+        *lock(queue) = Some(action);
     }
 }
 
@@ -1321,7 +1318,7 @@ struct ZoneShape {
 impl WheelGeometry {
     fn new(wheel: &PadWheel, cfg: &ModConfig, half: f32, scale: f32) -> Self {
         let zone_specs = dynamic_zones(wheel.slots.len(), wheel.rotate_half_step);
-        let corner_ratio = cfg.overlay.pad_corner_ratio.clamp(0.0, 0.5);
+        let corner_ratio = cfg.overlay.pad_corner_ratio;
 
         let has_wedges = zone_specs.len() >= 2;
         let deadzone = cfg.state.center_deadzone;
@@ -1628,7 +1625,7 @@ fn draw_medallion(c: &WheelCtx<'_>, w: &Wheel<'_>) {
     let (draw, scale, alpha) = (c.draw, c.scale, c.alpha);
     let (center, inner_r, side) = (w.center, w.geom.inner_r, w.view.side);
     let pad = &c.snap.pads[side].state;
-    let center_alpha = alpha * c.cfg.overlay.center_opacity.clamp(0.0, 1.0);
+    let center_alpha = alpha * c.cfg.overlay.center_opacity;
     if center_alpha > MIN_CENTER_ALPHA {
         let centered_hover = pad.sample.touched && pad.hovered_zone.is_none();
         let dead_fill = if centered_hover {
@@ -1851,7 +1848,7 @@ fn draw_slot_content(c: &WheelCtx<'_>, w: &Wheel<'_>, z: &SlotView<'_>) {
     };
     let usable = slot.can_use();
     let hover_boost = if is_acting {
-        er_sc_core::layout::acting_icon_boost(pulse)
+        acting_icon_boost(pulse)
     } else if is_hovered {
         1.04
     } else {

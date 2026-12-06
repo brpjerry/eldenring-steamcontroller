@@ -1,8 +1,8 @@
 //! Game-thread integration with Elden Ring via `fromsoftware-rs`.
 //!
 //! Runs once per frame at `CSTaskGroupIndex::GameFlowStep` (immediately after `PadStep`
-//! and before `InGameStep` / `ChrIns_PreBehavior`), so spell-slot changes and injected
-//! virtual cast button presses are processed natively by the engine on the same frame.
+//! and before `InGameStep` / `ChrIns_PreBehavior`), so slot changes and injected virtual
+//! button presses are processed natively by the engine on the same frame.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
@@ -39,7 +39,7 @@ use crate::pad::{
 use crate::spells::{AttunedSpellInfo, SpellSchool, lookup_spell_name};
 use crate::state::{
     HidDiag, HudSnapshot, InputIndices, ManualPulse, ManualTest, PlayerHud, SharedState, TickHud,
-    reject_action,
+    lock, reject_action,
 };
 use crate::weapons::{
     HardswapWeaponInfo, UNARMED_WEAPON_PARAM_ID, lookup_weapon_name, unupgraded_id, weapon_row,
@@ -71,7 +71,7 @@ struct GameTickState {
     last_touch: PerPad<Option<Instant>>,
     peak_pressure: PerPad<f32>,
     manual_pulse: Option<ManualPulse>,
-    last_cast_summary: String,
+    last_action_summary: String,
     logged_vidx: bool,
     equip_gear_fn: Option<EquipGearFn>,
     hardswap_status: String,
@@ -202,7 +202,7 @@ impl GameTickState {
             }
         };
         Self {
-            last_cast_summary: "None yet".to_string(),
+            last_action_summary: "None yet".to_string(),
             equip_gear_fn,
             hardswap_status,
             ..Self::default()
@@ -212,20 +212,13 @@ impl GameTickState {
     /// Starts a frame: copies the config and the HID view, measures the frame time, and tracks
     /// each pad's last touch and peak pressure.
     fn begin_frame<'a>(&mut self, shared: &'a SharedState) -> Frame<'a> {
-        let cfg = shared.config.lock().map(|g| g.clone()).unwrap_or_default();
+        let cfg = lock(&shared.config).clone();
         let now = Instant::now();
         // A frame after an ownership change reads as disconnected, so every controller's
         // disconnect handling resets it before the new owner's samples are stepped.
-        let (input, hid) = match shared.hid.lock() {
-            Ok(h) => (h.frame_input(now, &mut self.hid_generation), h.diag.clone()),
-            Err(_) => (
-                TouchpadState::default(),
-                HidDiag {
-                    backend: "Lock error".into(),
-                    haptics_status: "Lock error",
-                    ..HidDiag::default()
-                },
-            ),
+        let (input, hid) = {
+            let h = lock(&shared.hid);
+            (h.frame_input(now, &mut self.hid_generation), h.diag.clone())
         };
         let dt_ms = self
             .last_frame_at
@@ -279,10 +272,8 @@ impl GameTickState {
         shared.sprint_suppress_sp_move.store(false, Ordering::Release);
         self.last_touch = PerPad::default();
         self.manual_pulse = None;
-        self.last_cast_summary = "None yet".to_string();
-        if let Ok(mut manual) = shared.manual_test.lock() {
-            *manual = None;
-        }
+        self.last_action_summary = "None yet".to_string();
+        *lock(&shared.manual_test) = None;
         self.publish_hud(frame, wheels, None);
     }
 
@@ -323,7 +314,7 @@ impl GameTickState {
             wep.inventory_slot,
             GaitemHandle(wep.gaitem_handle),
         );
-        self.last_cast_summary = outcome.summary(hand_label(is_right_hand), &wep.name);
+        self.last_action_summary = outcome.summary(hand_label(is_right_hand), &wep.name);
         if outcome == HardswapOutcome::Swapped {
             loadout.arms = read_armaments(frame, game, loadout.right_slot, loadout.left_slot, true);
         }
@@ -343,7 +334,7 @@ impl GameTickState {
         let polling = game.pad().is_some_and(|pad| pad.allow_polling);
         let pooled = loadout.arms.weapons.iter().find(|w| w.gaitem_handle == gaitem_handle);
         let Some(wep) = pooled.filter(|_| polling).cloned() else {
-            self.last_cast_summary =
+            self.last_action_summary =
                 "Hardswap ignored (input blocked or weapon unavailable)".to_string();
             return;
         };
@@ -432,7 +423,7 @@ impl GameTickState {
             loadout.arms.left_catalyst,
         ) else {
             if intent.is_new_press {
-                self.last_cast_summary = format!("No matching catalyst for {}", spell.name);
+                self.last_action_summary = format!("No matching catalyst for {}", spell.name);
                 debug!(
                     spell = %spell.name,
                     school = ?spell.school,
@@ -449,7 +440,7 @@ impl GameTickState {
         if intent.is_new_press || intent.charge_lock_engaged {
             let btn = button.label();
             let suffix = if intent.is_charge_locked { " [FULL CHARGE]" } else { "" };
-            self.last_cast_summary =
+            self.last_action_summary =
                 format!("{} (slot {}, {btn}){suffix}", spell.name, spell.raw_slot_index + 1);
             if intent.charge_lock_engaged {
                 debug!(
@@ -495,7 +486,7 @@ impl GameTickState {
         };
         if !item.can_use {
             if intent.is_new_press {
-                self.last_cast_summary = if item.is_consumable && item.quantity == 0 {
+                self.last_action_summary = if item.is_consumable && item.quantity == 0 {
                     format!("Empty: {}", item.name)
                 } else {
                     format!("Not enough FP: {}", item.name)
@@ -515,7 +506,7 @@ impl GameTickState {
         }
         game.data.equipment.equip_item_data.selected_quick_slot = item.raw_slot_index as i32;
         if intent.is_new_press {
-            self.last_cast_summary =
+            self.last_action_summary =
                 format!("{} (quick slot {}, X)", item.name, item.raw_slot_index + 1);
             debug!(
                 item = %item.name,
@@ -575,7 +566,7 @@ impl GameTickState {
             game.data.equipment.equip_magic_data.selected_slot = slot2.raw_slot_index as i32;
             if action.cast_started {
                 let btn = button.label();
-                self.last_cast_summary =
+                self.last_action_summary =
                     format!("{} (slot {}, R2 -> {btn})", slot2.name, slot2.raw_slot_index + 1);
                 debug!(
                     spell = %slot2.name,
@@ -737,7 +728,7 @@ fn apply_slot_lock<'a>(
     }
 }
 
-/// Registers the recurring game-thread spell-casting, sprint/dodge & HUD-snapshot tasks. Call it
+/// Registers the recurring game-thread wheel-action, sprint/dodge & HUD-snapshot tasks. Call it
 /// on the init thread: it resolves `EquipGear` first.
 pub fn register_game_task(cs_task: &CSTaskImp, shared: Arc<SharedState>) {
     let mut local = GameTickState::new();
@@ -803,7 +794,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
     let cfg = &frame.cfg;
 
     // The loadout, and the Diagnostics panel's queued test action on top of it.
-    let manual_test = shared.manual_test.lock().ok().and_then(|mut m| m.take());
+    let manual_test = lock(&shared.manual_test).take();
     let hardswaps_assigned = cfg.state.has_category(PadCategory::Hardswaps);
     let want_weapons = frame.settings_open
         || hardswaps_assigned
@@ -908,7 +899,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         left_catalyst: loadout.arms.left_catalyst,
         vidx: pad.vidx,
         sprint_state,
-        last_cast_summary: local.last_cast_summary.clone(),
+        last_action_summary: local.last_action_summary.clone(),
     };
     local.publish_hud(frame, wheels, Some(player));
 }

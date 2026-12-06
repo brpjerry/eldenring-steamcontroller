@@ -24,7 +24,7 @@ use std::io::{Read, Write};
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::thread::Thread;
 use std::time::{Duration, Instant};
 
@@ -50,8 +50,7 @@ use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::core::{PCWSTR, s, w};
 
 use crate::state::{
-    ActiveHapticTarget, HapticMessage, HapticWriter, HidBackend, HidEffect, ReaderRetry,
-    SharedState,
+    ActiveHapticTarget, HapticMessage, HapticWriter, HidBackend, ReaderRetry, SharedState, lock,
 };
 
 /// Rescan interval while no reader is open, so a newly plugged controller attaches quickly.
@@ -82,10 +81,6 @@ struct ReaderSlot {
 }
 
 type ReaderSlots = Arc<Mutex<HashMap<String, ReaderSlot>>>;
-
-fn lock_slots(slots: &ReaderSlots) -> MutexGuard<'_, HashMap<String, ReaderSlot>> {
-    slots.lock().unwrap_or_else(PoisonError::into_inner)
-}
 
 /// Spawns the in-process HID manager thread (discovery, hotplug, passive report streaming)
 /// and the dedicated non-blocking Triton haptic writer thread.
@@ -138,7 +133,7 @@ pub fn spawn_hid_reader(shared: Arc<SharedState>) {
 
                 let now = Instant::now();
                 let (open_count, next_retry) = {
-                    let mut slots_guard = lock_slots(&slots);
+                    let mut slots_guard = lock(&slots);
                     // Retry state only matters while the device stays present.
                     slots_guard.retain(|path, slot| {
                         slot.open || candidates.iter().any(|dev| dev.target.path == *path)
@@ -162,7 +157,8 @@ pub fn spawn_hid_reader(shared: Arc<SharedState>) {
                     let open_count = slots_guard.values().filter(|slot| slot.open).count();
                     // Published under the slots lock (as reader exits are), so the count
                     // always reflects the latest slot change.
-                    if let Ok(mut hid) = shared.hid.lock() {
+                    {
+                        let mut hid = lock(&shared.hid);
                         hid.diag.backend = backend_name.into();
                         hid.diag.open_devices = open_count;
                     }
@@ -223,7 +219,7 @@ fn spawn_device_reader(
             let Err(err) = run_device_read_loop(&dev, &shared, &slots);
 
             let (error_changed, effect) = {
-                let mut slots = lock_slots(&slots);
+                let mut slots = lock(&slots);
                 let slot = slots.entry(path.clone()).or_default();
                 slot.open = false;
                 let error_changed = slot.retry.record_failure(&err, started_at);
@@ -231,10 +227,11 @@ fn spawn_device_reader(
                 // Still under the slots lock: the manager cannot start a replacement reader
                 // for this path until the exit is published, so the exit never resets state
                 // the replacement wrote.
-                let effect = shared.hid.lock().map_or(HidEffect::None, |mut hid| {
+                let effect = {
+                    let mut hid = lock(&shared.hid);
                     hid.diag.last_error = Some(format!("{path}: {err}").into());
                     hid.reader_exited(path, remaining)
-                });
+                };
                 (error_changed, effect)
             };
             if error_changed {
@@ -269,9 +266,7 @@ fn run_device_read_loop(
         "Attached to Steam Controller HID device (read-only)"
     );
 
-    if let Ok(mut hid) = shared.hid.lock() {
-        hid.diag.last_error = None;
-    }
+    lock(&shared.hid).diag.last_error = None;
 
     // Unbuffered: each `read` returns exactly one report.
     let mut buf = vec![0u8; dev.report_len.max(MIN_READ_BUFFER_LEN)];
@@ -285,7 +280,7 @@ fn run_device_read_loop(
 
         if !logged_first_packet {
             logged_first_packet = true;
-            lock_slots(slots).entry(path.clone()).or_default().retry = ReaderRetry::default();
+            lock(slots).entry(path.clone()).or_default().retry = ReaderRetry::default();
             info!(
                 %path,
                 len = n,
@@ -300,11 +295,12 @@ fn run_device_read_loop(
         }
 
         let now = Instant::now();
-        let effect = shared.hid.lock().map_or(HidEffect::None, |mut hid| {
+        let effect = {
+            let mut hid = lock(&shared.hid);
             hid.diag.reports_rx = hid.diag.reports_rx.saturating_add(1);
             hid.diag.last_report_id = report_id(&buf[..n]);
             hid.apply_report(&dev.target, parsed, now)
-        });
+        };
         shared.send_hid_effect(effect);
     }
 }
@@ -539,12 +535,11 @@ fn spawn_haptic_worker(shared: Arc<SharedState>) {
             let mut published = writer.status();
 
             while let Ok(msg) = rx.recv() {
-                let enabled = shared.config.lock().is_ok_and(|c| c.haptics_enabled);
-                let (generation, target) = shared
-                    .hid
-                    .lock()
-                    .map(|hid| (hid.owner_generation, hid.active_target.clone()))
-                    .unwrap_or_default();
+                let enabled = lock(&shared.config).haptics_enabled;
+                let (generation, target) = {
+                    let hid = lock(&shared.hid);
+                    (hid.owner_generation, hid.active_target.clone())
+                };
                 let now = Instant::now();
                 writer.ensure(enabled, generation, target.as_ref(), now, open_write_handle);
                 if let HapticMessage::Trigger(req) = msg
@@ -562,9 +557,8 @@ fn spawn_haptic_worker(shared: Arc<SharedState>) {
 
                 if writer.status() != published {
                     published = writer.status();
-                    if let Ok(mut hid) = shared.hid.lock() {
-                        (hid.diag.haptics_ok, hid.diag.haptics_status) = published;
-                    }
+                    let mut hid = lock(&shared.hid);
+                    (hid.diag.haptics_ok, hid.diag.haptics_status) = published;
                 }
             }
         })

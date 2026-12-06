@@ -17,7 +17,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Cursor;
 
-/// Target maximum pixel dimension for uploaded overlay spell icons (`128x128` RGBA8 = 64 KiB).
+/// Target maximum pixel dimension for uploaded overlay icons (`128x128` RGBA8 = 64 KiB).
 pub const ICON_MAX_DIM: u32 = 128;
 
 /// Maximum GPU texture uploads performed per DX12 `before_render` frame to prevent frame hitches.
@@ -406,13 +406,14 @@ mod runtime {
 
     use crate::bhd::{MAX_ENTRY_BYTES, SoloEntry, extract_tpf_dds, parse_bhf4_knowledge_index};
     use crate::game_files::GameFiles;
+    use crate::state::lock;
 
     use super::{
         DecodedIcon, ICON_MAX_DIM, IconCache, IconCacheStats, IconLoadOutcome, MAX_CACHED_ICONS,
         MAX_GPU_UPLOADS_PER_FRAME, decode_dds_rgba, decode_png_rgba,
     };
 
-    /// Windows DX12 icon texture manager owned by [`crate::overlay::SpellWheelOverlay`].
+    /// Windows DX12 icon texture manager owned by [`crate::overlay::WheelOverlay`].
     pub struct IconTextureManager {
         cache: IconCache<TextureId>,
         req_tx: Mutex<Sender<u16>>,
@@ -428,7 +429,7 @@ mod runtime {
                 .name("er-sc-icons".to_string())
                 .spawn(move || icon_worker_loop(dll_dir, req_rx, res_tx));
             if let Err(e) = spawn_res {
-                warn!("Failed to spawn spell icon worker thread: {e}");
+                warn!("Failed to spawn icon worker thread: {e}");
             }
 
             Self {
@@ -455,14 +456,14 @@ mod runtime {
                     "Icon cache is full of icons in use or on the GPU; new icons show as text until the next renderer reset"
                 );
             }
-            if !new_ids.is_empty()
-                && let Ok(tx) = self.req_tx.lock()
-            {
+            if !new_ids.is_empty() {
+                let tx = lock(&self.req_tx);
                 for id in new_ids {
                     let _ = tx.send(id);
                 }
             }
-            if let Ok(rx) = self.res_rx.lock() {
+            {
+                let rx = lock(&self.res_rx);
                 while let Ok(outcome) = rx.try_recv() {
                     self.cache.ingest_outcome(outcome);
                 }
@@ -605,7 +606,7 @@ mod runtime {
 
         while let Ok(icon_id) = req_rx.recv() {
             if let Some(icon) = try_load_loose_override(&icons_dir, icon_id) {
-                debug!(icon_id, w = icon.width, h = icon.height, "Loaded loose spell icon override");
+                debug!(icon_id, w = icon.width, h = icon.height, "Loaded loose icon override");
                 let _ = res_tx.send(IconLoadOutcome::Loaded(icon_id, icon));
                 continue;
             }
@@ -616,7 +617,7 @@ mod runtime {
                     .ok_or_else(|| "could not locate the Elden Ring game directory".to_string())
                     .and_then(SoloArchiveSource::open)
                     .map_err(|e| {
-                        warn!("Native spell icon archive unavailable (using text fallback): {e}")
+                        warn!("Native icon archive unavailable (using text fallback): {e}")
                     })
                     .ok()
             });
@@ -628,16 +629,16 @@ mod runtime {
                             icon_id,
                             w = icon.width,
                             h = icon.height,
-                            "Decoded native spell icon"
+                            "Decoded native icon"
                         );
                         IconLoadOutcome::Loaded(icon_id, icon)
                     }
                     Ok(None) => {
-                        debug!(icon_id, "Spell icon_id not found in 00_solo archive");
+                        debug!(icon_id, "Icon id not found in 00_solo archive");
                         IconLoadOutcome::Missing(icon_id)
                     }
                     Err(e) => {
-                        warn!(icon_id, "Failed decoding native spell icon: {e}");
+                        warn!(icon_id, "Failed decoding native icon: {e}");
                         IconLoadOutcome::Missing(icon_id)
                     }
                 },

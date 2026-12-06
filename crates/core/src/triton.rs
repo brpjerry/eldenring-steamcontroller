@@ -7,7 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::layout::{PadSide, PerPad};
+use crate::roles::{PadSide, PerPad};
 use crate::state::{PadSample, TouchpadState};
 
 pub const VALVE_VENDOR_ID: u16 = 0x28de;
@@ -114,16 +114,17 @@ pub const TRITON_HAPTIC_CMD_CLICK: u8 = 2;
 /// Default normalized haptic strength (`0.0..=1.0`).
 pub const DEFAULT_HAPTIC_STRENGTH: f32 = 0.75;
 
-/// Discrete haptic cue emitted on spell-wheel input events.
+/// Discrete haptic cue emitted on wheel input events.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HapticEvent {
-    /// Crisp click aligned 1:1 with a Stage 1 spell cast trigger.
+    /// Crisp click aligned 1:1 with a Stage 1 wheel action (spell cast, item use or hardswap).
     CastClick,
     /// Distinct firmer double-click aligned 1:1 with Stage 2 full-charge lock.
     ChargeLock,
-    /// Subtle tick when crossing spell zone or center deadzone boundaries.
+    /// Subtle tick when crossing zone or center deadzone boundaries.
     HoverTick,
-    /// Soft muted cue when a cast press cannot fire (missing catalyst or low FP).
+    /// Soft muted cue when an action press cannot fire (for example a missing catalyst or
+    /// low FP).
     BlockedSoft,
 }
 
@@ -301,10 +302,9 @@ fn parse_triton_pads(buttons: u32, data: &[u8], pad_offset: usize) -> ParsedRepo
     let right_touched = (buttons & TRITON_RIGHT_TOUCHPAD_TOUCH) != 0;
     let right_clicked = (buttons & TRITON_RIGHT_TOUCHPAD_CLICK) != 0;
 
-    let left =
-        PadSample::from_triton_raw(left_touched, left_clicked, left_x, left_y, left_pressure);
+    let left = PadSample::from_hid_raw(left_touched, left_clicked, left_x, left_y, left_pressure);
     let right =
-        PadSample::from_triton_raw(right_touched, right_clicked, right_x, right_y, right_pressure);
+        PadSample::from_hid_raw(right_touched, right_clicked, right_x, right_y, right_pressure);
 
     ParsedReport::State(TouchpadState {
         connected: true,
@@ -351,7 +351,7 @@ fn parse_legacy_valve_report(data: &[u8]) -> ParsedReport {
     // Both layouts: buttons_lo at 8, left pad x/y at 16..20, right pad x/y at 20..24.
     let buttons_lo = read_u32_le(data, 8);
     let pad = |touch: u32, click: u32, offset: usize, pressure: u16| {
-        PadSample::from_triton_raw(
+        PadSample::from_hid_raw(
             (buttons_lo & touch) != 0,
             (buttons_lo & click) != 0,
             read_i16_le(data, offset),

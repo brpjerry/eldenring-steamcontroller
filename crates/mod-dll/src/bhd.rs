@@ -5,7 +5,7 @@
 //! - `00_solo.tpfbhd` / `00_solo.tpfbdt` (BHF4) `MENU_Knowledge_XXXXX.tpf.dcx` index
 //! - `DCX` (`DFLT` zlib, or `KRAK` through a caller-supplied Oodle decompressor) and the `TPF`
 //!   texture container
-//! - `BND4` binders and `FMG` string tables (`item.msgbnd` / `GoodsName`).
+//! - `BND4` binders and `FMG` string tables (`item.msgbnd`: `GoodsName`, `WeaponName`).
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
