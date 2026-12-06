@@ -30,7 +30,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetWindowThreadProcessId, WM_INPUT, WM_MOUSEMOVE,
 };
 
-use crate::config::{ModConfig, should_flush_auto_save};
+use crate::config::{
+    ANCHOR_MAX, ANCHOR_MIN, ModConfig, WHEEL_RADIUS_PX_MAX, WHEEL_RADIUS_PX_MIN,
+    should_flush_auto_save,
+};
 use crate::icons::IconTextureManager;
 use crate::spells::SpellSchool;
 use crate::state::{HudSnapshot, ManualTest, SharedState, lock};
@@ -683,7 +686,13 @@ impl WheelOverlay {
         p.check("Show Cost / Qty / +Lvl", &mut overlay.show_fp_cost);
         ui.same_line();
         p.check("Show Slot Badges", &mut overlay.show_slot_badges);
-        p.slider("Overlay Size (1080p px)", 70.0, 260.0, "%.0f", &mut overlay.wheel_radius_px);
+        p.slider(
+            "Overlay Size (1080p px)",
+            WHEEL_RADIUS_PX_MIN,
+            WHEEL_RADIUS_PX_MAX,
+            "%.0f",
+            &mut overlay.wheel_radius_px,
+        );
         p.slider("Pad Corner Rounding", 0.0, 0.50, "%.2f", &mut overlay.pad_corner_ratio);
         p.slider("Opacity", 0.25, 1.0, "%.2f", &mut overlay.opacity);
         p.slider("Center Opacity", 0.0, 1.0, "%.2f", &mut overlay.center_opacity);
@@ -1077,8 +1086,9 @@ impl Panel<'_> {
 
     /// The `{name} Anchor X` and `{name} Anchor Y` sliders of a normalized screen position.
     fn anchor(&mut self, name: &str, x: &mut f32, y: &mut f32) -> bool {
-        let x_edited = self.slider(&format!("{name} Anchor X"), 0.020, 0.980, "%.3f", x);
-        let y_edited = self.slider(&format!("{name} Anchor Y"), 0.020, 0.980, "%.3f", y);
+        let (min, max) = (ANCHOR_MIN, ANCHOR_MAX);
+        let x_edited = self.slider(&format!("{name} Anchor X"), min, max, "%.3f", x);
+        let y_edited = self.slider(&format!("{name} Anchor Y"), min, max, "%.3f", y);
         x_edited || y_edited
     }
 }

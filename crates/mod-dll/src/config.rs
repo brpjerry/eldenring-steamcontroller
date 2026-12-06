@@ -13,6 +13,15 @@ use serde::{Deserialize, Serialize};
 pub const AUTO_SAVE_DEBOUNCE: Duration = Duration::from_millis(350);
 pub const AUTO_SAVE_MAX_DELAY: Duration = Duration::from_millis(1000);
 
+/// Bounds of `OverlayConfig::wheel_radius_px`, in 1080p pixels: the range of the Overlay Size
+/// slider, and what a loaded value is clamped into.
+pub const WHEEL_RADIUS_PX_MIN: f32 = 70.0;
+pub const WHEEL_RADIUS_PX_MAX: f32 = 260.0;
+/// Bounds of every overlay anchor coordinate, as a fraction of the screen: the range of the
+/// anchor sliders, and what a loaded value is clamped into.
+pub const ANCHOR_MIN: f32 = 0.020;
+pub const ANCHOR_MAX: f32 = 0.980;
+
 /// Decides whether pending in-memory settings edits should be flushed to disk on the current frame.
 pub fn should_flush_auto_save(
     force_save_now: bool,
@@ -270,21 +279,39 @@ impl OverlayConfig {
         }
     }
 
-    /// Clamps `pad_corner_ratio`, `opacity` and `center_opacity` into their documented ranges,
-    /// and a NaN to the field's default, so the drawing code uses them as they are. The size and
-    /// anchor floats are not sanitized here.
+    /// Clamps every float into its range, and a NaN to the field's default, so the drawing code
+    /// uses them as they are: `pad_corner_ratio`, `opacity` and `center_opacity` into their
+    /// documented ranges, the size and the anchors into the bounds of their settings sliders.
     pub fn sanitize(&mut self) {
         let default = Self::default();
-        let clamp = |value: f32, max: f32, nan: f32| {
-            if value.is_nan() {
-                nan
-            } else {
-                value.clamp(0.0, max)
-            }
+        let clamp = |value: &mut f32, min: f32, max: f32, nan: f32| {
+            *value = if value.is_nan() { nan } else { value.clamp(min, max) };
         };
-        self.pad_corner_ratio = clamp(self.pad_corner_ratio, 0.5, default.pad_corner_ratio);
-        self.opacity = clamp(self.opacity, 1.0, default.opacity);
-        self.center_opacity = clamp(self.center_opacity, 1.0, default.center_opacity);
+        clamp(&mut self.pad_corner_ratio, 0.0, 0.5, default.pad_corner_ratio);
+        clamp(&mut self.opacity, 0.0, 1.0, default.opacity);
+        clamp(&mut self.center_opacity, 0.0, 1.0, default.center_opacity);
+        clamp(
+            &mut self.wheel_radius_px,
+            WHEEL_RADIUS_PX_MIN,
+            WHEEL_RADIUS_PX_MAX,
+            default.wheel_radius_px,
+        );
+        for (anchor, nan) in [
+            (&mut self.spell_anchor_x, default.spell_anchor_x),
+            (&mut self.spell_anchor_y, default.spell_anchor_y),
+            (&mut self.consumable_anchor_x, default.consumable_anchor_x),
+            (&mut self.consumable_anchor_y, default.consumable_anchor_y),
+            (&mut self.right_weapon_anchor_x, default.right_weapon_anchor_x),
+            (&mut self.right_weapon_anchor_y, default.right_weapon_anchor_y),
+            (&mut self.left_weapon_anchor_x, default.left_weapon_anchor_x),
+            (&mut self.left_weapon_anchor_y, default.left_weapon_anchor_y),
+            (&mut self.right_anchor_x, default.right_anchor_x),
+            (&mut self.right_anchor_y, default.right_anchor_y),
+            (&mut self.left_anchor_x, default.left_anchor_x),
+            (&mut self.left_anchor_y, default.left_anchor_y),
+        ] {
+            clamp(anchor, ANCHOR_MIN, ANCHOR_MAX, nan);
+        }
     }
 
     /// `side`'s `always_show` anchor `[x, y]`, for the settings panel to edit in place.
@@ -506,6 +533,71 @@ mod tests {
         assert_close(edited.overlay.opacity, 0.5);
         assert_close(edited.overlay.center_opacity, 0.3);
         assert_close(edited.overlay.pad_corner_ratio, 0.25);
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn overlay_size_and_anchors_load_clamped_to_their_slider_bounds() {
+        const ANCHOR_KEYS: [&str; 12] = [
+            "spell_anchor_x",
+            "spell_anchor_y",
+            "consumable_anchor_x",
+            "consumable_anchor_y",
+            "right_weapon_anchor_x",
+            "right_weapon_anchor_y",
+            "left_weapon_anchor_x",
+            "left_weapon_anchor_y",
+            "right_anchor_x",
+            "right_anchor_y",
+            "left_anchor_x",
+            "left_anchor_y",
+        ];
+        // Every anchor key set to `anchor`, and the size to `size`, as the file would hold them.
+        let load = |size: &str, anchor: &str| {
+            let mut contents = format!("[overlay]\nwheel_radius_px = {size}\n");
+            for key in ANCHOR_KEYS {
+                contents.push_str(&format!("{key} = {anchor}\n"));
+            }
+            let cfg = ModConfig::from_toml_str(&contents).expect("the values should load");
+            let saved = saved_table(&cfg);
+            let anchors: Vec<f32> = ANCHOR_KEYS
+                .iter()
+                .map(|key| saved["overlay"][*key].as_float().expect("anchor is saved") as f32)
+                .collect();
+            (cfg.overlay.wheel_radius_px, anchors)
+        };
+        #[track_caller]
+        fn assert_all_close(actual: &[f32], expected: f32) {
+            assert_eq!(actual.len(), 12);
+            for &value in actual {
+                assert_close(value, expected);
+            }
+        }
+
+        let (size, anchors) = load("5.0", "-1.0");
+        assert_close(size, WHEEL_RADIUS_PX_MIN);
+        assert_all_close(&anchors, ANCHOR_MIN);
+
+        let (size, anchors) = load("9999.0", "inf");
+        assert_close(size, WHEEL_RADIUS_PX_MAX);
+        assert_all_close(&anchors, ANCHOR_MAX);
+
+        // In-range values, the bounds included, load unchanged.
+        let (size, anchors) = load("85.0", "0.5");
+        assert_close(size, 85.0);
+        assert_all_close(&anchors, 0.5);
+        let (size, anchors) = load("70.0", "0.02");
+        assert_close(size, 70.0);
+        assert_all_close(&anchors, 0.02);
+
+        // NaN loads as each field's own default.
+        let (size, anchors) = load("nan", "nan");
+        let default = OverlayConfig::default();
+        assert_close(size, default.wheel_radius_px);
+        let default_anchors = saved_table(&ModConfig::default());
+        for (key, anchor) in ANCHOR_KEYS.iter().zip(anchors) {
+            assert_close(anchor, default_anchors["overlay"][*key].as_float().unwrap() as f32);
+        }
     }
 
     // Bugs caught: 0, False positives: 0
