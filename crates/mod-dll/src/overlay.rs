@@ -56,16 +56,25 @@ const COL_WEAPON_SILVER: [f32; 3] = [0.88, 0.84, 0.72];
 const COL_LOW_FP: [f32; 3] = [0.88, 0.38, 0.34];
 const COL_FP_BLUE: [f32; 3] = [0.68, 0.84, 0.96];
 
-// Settings panel text colors.
+// Settings panel text colors. The near-duplicate pairs are distinct on purpose: merging them
+// would change the panel's pixels.
 const PANEL_OK: [f32; 4] = [0.35, 0.90, 0.45, 1.0];
 const PANEL_WAITING: [f32; 4] = [0.95, 0.80, 0.30, 1.0];
+/// Intentionally distinct from (redder than) `PANEL_ERROR`.
 const PANEL_DISCONNECTED: [f32; 4] = [0.95, 0.35, 0.30, 1.0];
+/// Intentionally distinct from (softer than) `PANEL_DISCONNECTED`.
 const PANEL_ERROR: [f32; 4] = [0.95, 0.45, 0.40, 1.0];
+/// Intentionally distinct from (slightly deeper than) `PANEL_TIP`.
 const PANEL_NOTE: [f32; 4] = [0.95, 0.78, 0.35, 0.95];
+/// Intentionally distinct from (slightly lighter than) `PANEL_NOTE`.
 const PANEL_TIP: [f32; 4] = [0.95, 0.80, 0.35, 0.95];
+/// Intentionally distinct from `PANEL_HINT_FAINT`: same color, more opaque.
 const PANEL_HINT: [f32; 4] = [0.72, 0.67, 0.56, 0.92];
+/// Intentionally distinct from `PANEL_HINT`: same color, fainter.
 const PANEL_HINT_FAINT: [f32; 4] = [0.72, 0.67, 0.56, 0.78];
+/// Intentionally distinct from `PANEL_SAVING`: same color, opaque.
 const PANEL_READOUT: [f32; 4] = [0.82, 0.76, 0.62, 1.0];
+/// Intentionally distinct from `PANEL_READOUT`: same color, fainter.
 const PANEL_SAVING: [f32; 4] = [0.82, 0.76, 0.62, 0.85];
 const PANEL_SAVED: [f32; 4] = [0.55, 0.86, 0.58, 0.90];
 
