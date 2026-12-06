@@ -1672,26 +1672,25 @@ fn draw_medallion(c: &WheelCtx<'_>, w: &Wheel<'_>) {
 
 /// Stage 2 charge progress arc, drawn after the icons so a centered single-slot icon cannot
 /// hide it. It hugs the deadzone medallion, or rings a small fixed radius at the wheel center
-/// when there is no medallion (single-slot pad or `center_deadzone = 0`).
+/// when there is no medallion (single-slot pad or `center_deadzone = 0`). There it lies on an
+/// icon, so a wider obsidian stroke under it keeps the gold readable over a gold or pale icon.
 fn draw_charge_arc(c: &WheelCtx<'_>, w: &Wheel<'_>) {
     if !w.view.charge_locked {
         return;
     }
     let scale = c.scale;
+    let progress = c.snap.active_cast_charge_progress.clamp(0.05, 1.0);
+    let thickness = (2.8 * scale).max(2.0);
     let arc_r = if w.geom.has_deadzone() {
         w.geom.inner_r + 1.5 * scale
     } else {
-        12.0 * scale
+        let arc_r = 12.0 * scale;
+        let backing = rgb_a(COL_OBSIDIAN, CHARGE_ARC_BACKING_ALPHA * c.alpha);
+        draw_arc(c.draw, w.center, arc_r, progress, backing, thickness + 3.0 * scale, 36);
+        arc_r
     };
-    draw_arc(
-        c.draw,
-        w.center,
-        arc_r,
-        c.snap.active_cast_charge_progress.clamp(0.05, 1.0),
-        pulsing_gold(CHARGE_ARC_GOLD, c.pulse, c.alpha),
-        (2.8 * scale).max(2.0),
-        36,
-    );
+    let gold = pulsing_gold(CHARGE_ARC_GOLD, c.pulse, c.alpha);
+    draw_arc(c.draw, w.center, arc_r, progress, gold, thickness, 36);
 }
 
 /// Layers 7 and 8: role-aware top ribbon and Elden Ring vignette banner with smart
@@ -2035,6 +2034,8 @@ impl WheelSlot<'_> {
 /// `[green, green swing, blue, blue swing, opacity]`. The three are tuned separately and all
 /// show in normal play, so each keeps its own coefficients.
 const CHARGE_ARC_GOLD: [f32; 5] = [0.89, 0.07, 0.46, 0.10, 0.96];
+/// Opacity of the obsidian stroke under a charge arc that is drawn over an icon.
+const CHARGE_ARC_BACKING_ALPHA: f32 = 0.85;
 const GAUGE_FLARE_GOLD: [f32; 5] = [0.90, 0.06, 0.45, 0.12, 0.98];
 const ACTING_RIM_GOLD: [f32; 5] = [0.89, 0.06, 0.52, 0.10, 0.98];
 
