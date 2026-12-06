@@ -1294,10 +1294,12 @@ pub struct SprintDodgeAction {
 ///   zero accidental roll when released early.
 /// - Whenever `allow_gameplay` is false (the game not polling the pad, or the settings panel
 ///   open) or `enabled` is false (Steam Controller disconnected), toggled sprint cancels cleanly
-///   and all inputs pass through untouched. A `B` press still held on the first gameplay frame
-///   after `allow_gameplay` was false is suppressed until release so resuming never triggers an
-///   accidental roll; a `B` held across a disconnect during gameplay passes through on reconnect
-///   without a new dodge.
+///   and all inputs pass through untouched, with one exception the caller must still apply: if
+///   going inactive ends a `Backstep` injected on Torrent or a ladder, the first inactive frame
+///   returns `suppress_sp_move` to guard that release (unless `B` is down on either frame). A
+///   `B` press still held on the first gameplay frame after `allow_gameplay` was false is
+///   suppressed until release so resuming never triggers an accidental roll; a `B` held across a
+///   disconnect during gameplay passes through on reconnect without a new dodge.
 #[derive(Debug, Default)]
 pub struct SprintDodgeController {
     prev_face_dodge_held: bool,
