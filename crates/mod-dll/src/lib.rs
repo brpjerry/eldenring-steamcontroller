@@ -7,6 +7,7 @@ pub mod names;
 pub mod spells;
 pub mod state;
 pub mod weapons;
+pub mod wheel_view;
 
 #[cfg(windows)]
 mod game;

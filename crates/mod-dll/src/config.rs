@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use er_sc_core::{
-    BackPaddle, CastHand, DEFAULT_HAPTIC_STRENGTH, DEFAULT_TRACKPAD_CORNER_RATIO, PadSide, PerPad,
-    StateConfig,
+    BackPaddle, CastHand, DEFAULT_HAPTIC_STRENGTH, DEFAULT_TRACKPAD_CORNER_RATIO, PadCategory,
+    PadSide, PerPad, StateConfig,
 };
 use serde::{Deserialize, Serialize};
 
@@ -249,6 +249,19 @@ impl OverlayConfig {
         }
     }
 
+    /// The tap-to-show anchor `[x, y]` of a `category` wheel. A Hardswaps wheel sits on the
+    /// armament slot of the hand it swaps into.
+    pub fn category_anchor(&self, category: PadCategory, hardswap_right_hand: bool) -> [f32; 2] {
+        match category {
+            PadCategory::Spells => [self.spell_anchor_x, self.spell_anchor_y],
+            PadCategory::Consumables => [self.consumable_anchor_x, self.consumable_anchor_y],
+            PadCategory::Hardswaps if hardswap_right_hand => {
+                [self.right_weapon_anchor_x, self.right_weapon_anchor_y]
+            }
+            PadCategory::Hardswaps => [self.left_weapon_anchor_x, self.left_weapon_anchor_y],
+        }
+    }
+
     /// `side`'s `always_show` anchor `[x, y]`, for the settings panel to edit in place.
     pub fn pad_anchor_mut(&mut self, side: PadSide) -> [&mut f32; 2] {
         match side {
@@ -351,6 +364,29 @@ mod tests {
         (*x, *y) = (0.7, 0.8);
         assert_eq!(overlay.pad_anchors(), PerPad { left: [0.5, 0.6], right: [0.7, 0.8] });
         assert_eq!((overlay.left_anchor_x, overlay.right_anchor_y), (0.5, 0.8));
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn overlay_category_anchor_picks_the_category_and_hardswap_hand_keys() {
+        let overlay = OverlayConfig {
+            spell_anchor_x: 0.11,
+            spell_anchor_y: 0.12,
+            consumable_anchor_x: 0.21,
+            consumable_anchor_y: 0.22,
+            right_weapon_anchor_x: 0.31,
+            right_weapon_anchor_y: 0.32,
+            left_weapon_anchor_x: 0.41,
+            left_weapon_anchor_y: 0.42,
+            ..OverlayConfig::default()
+        };
+        // The hand only matters to a Hardswaps wheel.
+        for hand in [false, true] {
+            assert_eq!(overlay.category_anchor(PadCategory::Spells, hand), [0.11, 0.12]);
+            assert_eq!(overlay.category_anchor(PadCategory::Consumables, hand), [0.21, 0.22]);
+        }
+        assert_eq!(overlay.category_anchor(PadCategory::Hardswaps, true), [0.31, 0.32]);
+        assert_eq!(overlay.category_anchor(PadCategory::Hardswaps, false), [0.41, 0.42]);
     }
 
     // Bugs caught: 0, False positives: 0

@@ -62,6 +62,18 @@ pub struct HardswapWeaponInfo {
     pub equipped_slot: Option<u32>,
 }
 
+impl HardswapWeaponInfo {
+    /// Whether this weapon is in the active Right-Hand slot (`right_hand`) or the active
+    /// Left-Hand slot.
+    pub fn equipped_in_active_hand(&self, right_hand: bool) -> bool {
+        if right_hand {
+            self.equipped_right_active
+        } else {
+            self.equipped_left_active
+        }
+    }
+}
+
 /// Extracts reinforcement level (`+N`) from an Elden Ring weapon `param_id`.
 pub fn weapon_upgrade_level(param_id: u32) -> u8 {
     (param_id % UPGRADE_DIVISOR) as u8

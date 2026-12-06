@@ -62,6 +62,22 @@ pub struct PadIconLayout {
     pub max_boosted_side: f32,
 }
 
+impl PadIconLayout {
+    /// The box around a wheel centered at `center`: its pad square of half-side `half` and
+    /// every unboosted icon (icons may overhang the pad), as `(min, max)` corners.
+    pub fn content_bounds(&self, center: [f32; 2], half: f32) -> ([f32; 2], [f32; 2]) {
+        let icon_r = self.base_side * 0.5;
+        let mut min = [center[0] - half, center[1] - half];
+        let mut max = [center[0] + half, center[1] + half];
+        for &[ox, oy] in &self.offsets {
+            let [x, y] = [center[0] + ox, center[1] + oy];
+            min = [min[0].min(x - icon_r), min[1].min(y - icon_r)];
+            max = [max[0].max(x + icon_r), max[1].max(y + icon_r)];
+        }
+        (min, max)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PadSide {
     Left,
@@ -938,17 +954,10 @@ pub fn clamp_wheel_center_to_viewport(
     disp_h: f32,
     scale: f32,
 ) -> [f32; 2] {
-    let icon_r = icon_layout.base_side * 0.5;
-    let mut ext_left = half;
-    let mut ext_right = half;
-    let mut ext_top = half;
-    let mut ext_bottom = half;
-    for &[ox, oy] in &icon_layout.offsets {
-        ext_left = ext_left.max(-ox + icon_r);
-        ext_right = ext_right.max(ox + icon_r);
-        ext_top = ext_top.max(-oy + icon_r);
-        ext_bottom = ext_bottom.max(oy + icon_r);
-    }
+    // How far the pad and its icons reach from the wheel center on each side.
+    let (min, max) = icon_layout.content_bounds([0.0, 0.0], half);
+    let [ext_left, ext_top] = [-min[0], -min[1]];
+    let [ext_right, ext_bottom] = max;
 
     let edge_pad = 4.0 * scale.max(0.5);
     let min_x = ext_left + edge_pad;
@@ -2024,6 +2033,34 @@ mod tests {
         // Degenerate tiny viewport centers gracefully without panicking or inverting clamp bounds.
         let tiny = clamp_wheel_center_to_viewport(item_anchor, half, &layout4, 120.0, 120.0, scale);
         assert!((tiny[0] - 60.0).abs() < 1e-4 && (tiny[1] - 60.0).abs() < 1e-4);
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn content_bounds_cover_the_pad_and_any_overhanging_icon() {
+        // Icons inside the pad: the bounds are the pad square around the center.
+        let inside = PadIconLayout {
+            offsets: vec![[0.0, -40.0], [40.0, 0.0]],
+            base_side: 30.0,
+            max_boosted_side: 32.0,
+        };
+        assert_eq!(inside.content_bounds([500.0, 300.0], 100.0), ([400.0, 200.0], [600.0, 400.0]));
+
+        // A 60 px icon centered 80 px below and 90 px left of the center overhangs the bottom
+        // edge by 10 px and the left edge by 20 px; the other two sides stay at the pad.
+        let overhang = PadIconLayout {
+            offsets: vec![[-90.0, 80.0]],
+            base_side: 60.0,
+            max_boosted_side: 65.0,
+        };
+        assert_eq!(
+            overhang.content_bounds([500.0, 300.0], 100.0),
+            ([380.0, 200.0], [600.0, 410.0])
+        );
+
+        // No icons (an empty wheel): the pad square alone.
+        let empty = compute_icon_layout(&[], 100.0, 0.0, DEFAULT_TRACKPAD_CORNER_RATIO, 1.0);
+        assert_eq!(empty.content_bounds([0.0, 0.0], 100.0), ([-100.0, -100.0], [100.0, 100.0]));
     }
 
     // Bugs caught: 0, False positives: 0
