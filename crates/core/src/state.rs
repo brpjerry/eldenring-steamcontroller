@@ -1240,9 +1240,8 @@ pub struct SprintDodgeInput {
     /// automatic cancel on stopping movement, dodging, crouching, mounting or dismounting,
     /// grabbing or leaving a ladder, `allow_gameplay` going false, or disconnect.
     pub toggle_sprint: bool,
-    /// True while the game polls the in-game pad and the settings panel is closed. The game
-    /// keeps polling under its pause menu, where it ignores the in-game dodge, so `B`/Circle
-    /// still backs out of menus normally.
+    /// True while the game polls the in-game pad and the settings panel is closed. The game's
+    /// pause menu keeps polling, so the controller also steps under it.
     pub allow_gameplay: bool,
     /// Physical `UserInputKey::Backstep` (`B`/Circle) state read before mod overrides.
     pub physical_face_dodge_held: bool,
@@ -1293,11 +1292,12 @@ pub struct SprintDodgeAction {
 /// - Holding (or toggling, when `toggle_sprint = true`) the configured back paddle drives native
 ///   sprinting (`movement_request_flags.dash` on foot; `Backstep` hold on Torrent/ladders) with
 ///   zero accidental roll when released early.
-/// - Whenever `allow_gameplay` is false (menus, dialogs, settings) or `enabled` is false
-///   (Steam Controller disconnected), toggled sprint cancels cleanly and all inputs pass through
-///   untouched. A `B` press still held on the first gameplay frame after `allow_gameplay` was
-///   false is suppressed until release so closing a menu never triggers an accidental roll; a `B`
-///   held across a disconnect during gameplay passes through on reconnect without a new dodge.
+/// - Whenever `allow_gameplay` is false (the game not polling the pad, or the settings panel
+///   open) or `enabled` is false (Steam Controller disconnected), toggled sprint cancels cleanly
+///   and all inputs pass through untouched. A `B` press still held on the first gameplay frame
+///   after `allow_gameplay` was false is suppressed until release so resuming never triggers an
+///   accidental roll; a `B` held across a disconnect during gameplay passes through on reconnect
+///   without a new dodge.
 #[derive(Debug, Default)]
 pub struct SprintDodgeController {
     prev_face_dodge_held: bool,
@@ -1327,6 +1327,12 @@ impl SprintDodgeController {
         prev_paddle_held: bool,
         was_gameplay_allowed: bool,
     ) -> SprintDodgeAction {
+        // Going inactive ends a `Backstep` injected for Torrent or a ladder. That release gets
+        // the same one-frame guard as an ordinary paddle release, unless `B` is physically down
+        // (then nothing is released, and the player's own press must not be swallowed).
+        let suppress_sp_move = self.prev_injected_backstep
+            && !self.prev_face_dodge_held
+            && !input.physical_face_dodge_held;
         self.prev_face_dodge_held = input.physical_face_dodge_held;
         self.face_hold_active = false;
         self.was_gameplay_allowed = was_gameplay_allowed;
@@ -1337,7 +1343,7 @@ impl SprintDodgeController {
         self.sprint_toggled = false;
         self.idle_elapsed_ms = 0.0;
         self.prev_injected_backstep = false;
-        SprintDodgeAction::default()
+        SprintDodgeAction { suppress_sp_move, ..SprintDodgeAction::default() }
     }
 
     pub fn step(&mut self, input: SprintDodgeInput) -> SprintDodgeAction {
@@ -3869,7 +3875,7 @@ mod tests {
 
     // Bugs caught: 0, False positives: 0
     #[test]
-    fn b_held_when_a_menu_closes_is_suppressed_instead_of_dodging() {
+    fn b_held_when_gameplay_resumes_is_suppressed_until_release() {
         let base = sprint_input(false);
         let mut ctrl = sprint_ctrl_in_gameplay(base);
 
@@ -3913,6 +3919,46 @@ mod tests {
         assert!(dismount.set_on_foot_dash);
         assert!(!dismount.inject_backstep_for_mount_or_ladder);
         assert!(dismount.suppress_sp_move);
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn sprint_interrupted_on_a_ladder_or_mount_still_guards_the_backstep_release() {
+        let gameplay_blocked = |i: SprintDodgeInput| SprintDodgeInput { allow_gameplay: false, ..i };
+        let disconnected = |i: SprintDodgeInput| SprintDodgeInput { enabled: false, ..i };
+        let interrupts: [fn(SprintDodgeInput) -> SprintDodgeInput; 2] =
+            [gameplay_blocked, disconnected];
+        let base = SprintDodgeInput { is_moving: false, ..sprint_input(false) };
+        let places = [
+            SprintDodgeInput { on_ladder: true, ..base },
+            SprintDodgeInput { is_mounted: true, ..base },
+        ];
+        for interrupt in interrupts {
+            for place in places {
+                let sprinting = SprintDodgeInput { sprint_paddle_held: true, ..place };
+                let mut ctrl = sprint_ctrl_in_gameplay(place);
+                assert!(ctrl.step(sprinting).inject_backstep_for_mount_or_ladder);
+
+                // The interrupting frame ends the injection: its release is guarded for that one
+                // frame, like an ordinary paddle release, and then everything passes through.
+                let guarded = SprintDodgeAction { suppress_sp_move: true, ..Default::default() };
+                assert_eq!(ctrl.step(interrupt(sprinting)), guarded);
+                assert_eq!(ctrl.step(interrupt(sprinting)), SprintDodgeAction::default());
+
+                // With `B` physically down on the interrupting frame nothing is released, and
+                // the player's own press is not swallowed.
+                let mut ctrl = sprint_ctrl_in_gameplay(place);
+                assert!(ctrl.step(sprinting).inject_backstep_for_mount_or_ladder);
+                let b_down = SprintDodgeInput { physical_face_dodge_held: true, ..sprinting };
+                assert_eq!(ctrl.step(interrupt(b_down)), SprintDodgeAction::default());
+            }
+        }
+
+        // An interruption with no injection running guards nothing.
+        let mut ctrl = sprint_ctrl_in_gameplay(sprint_input(false));
+        let on_foot = SprintDodgeInput { sprint_paddle_held: true, ..sprint_input(false) };
+        assert!(ctrl.step(on_foot).set_on_foot_dash);
+        assert_eq!(ctrl.step(gameplay_blocked(on_foot)), SprintDodgeAction::default());
     }
 
     // Bugs caught: 0, False positives: 0
@@ -4045,7 +4091,7 @@ mod tests {
 
     // Bugs caught: 0, False positives: 0
     #[test]
-    fn toggle_sprint_cancels_when_a_menu_opens_and_stays_off_after_it_closes() {
+    fn toggle_sprint_cancels_when_gameplay_is_blocked_and_stays_off_on_resume() {
         let (mut ctrl, base) = toggled_sprint_ctrl();
 
         assert!(!ctrl.step(SprintDodgeInput { allow_gameplay: false, ..base }).sprint_active);
@@ -4173,7 +4219,7 @@ mod tests {
 
     // Bugs caught: 0, False positives: 0
     #[test]
-    fn toggle_sprint_paddle_held_across_menu_close_does_not_latch() {
+    fn toggle_sprint_paddle_held_across_gameplay_resume_does_not_latch() {
         let base = sprint_input(true);
         let mut ctrl = sprint_ctrl_in_gameplay(base);
         let paddle_held = SprintDodgeInput { sprint_paddle_held: true, ..base };
