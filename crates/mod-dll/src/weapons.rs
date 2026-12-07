@@ -36,16 +36,16 @@ pub fn weapon_row(
         .or_else(|| params.get::<EquipParamWeapon>(base_id(param_id)))
 }
 
-/// Live metadata for one recent-acquisition weapon in the Hardswaps pool.
+/// Live metadata for one weapon in the Order-of-Acquisition Hardswaps pool.
 #[derive(Debug, Clone)]
 pub struct HardswapWeaponInfo {
-    /// Index in the top-N recent-acquisition Hardswaps pool (`0..N`).
+    /// Index in the first-N Order-of-Acquisition Hardswaps pool (`0..N`).
     pub compact_index: usize,
     /// Full inventory slot index (`key_items_capacity + normal_entry_index`).
     pub inventory_slot: u32,
     /// Unique `GaitemHandle` preserving upgrade level, affinity, and Ash of War.
     pub gaitem_handle: u32,
-    /// Acquisition order sort ID (`EquipInventoryDataListEntry.sort_id`; higher = more recent).
+    /// Acquisition order sort ID (`EquipInventoryDataListEntry.sort_id`; lower = earlier in the menu).
     pub sort_id: u32,
     /// Native `00_solo` icon ID (`EQUIP_PARAM_WEAPON_ST::icon_id`).
     pub icon_id: Option<u16>,

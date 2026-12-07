@@ -124,7 +124,7 @@ impl<'a> WheelView<'a> {
                         WheelSlot::Consumable(snap.equipped_consumables.get(slot_idx)?)
                     }
                     PadCategory::Hardswaps => WheelSlot::Weapon {
-                        info: snap.recent_weapons.get(slot_idx)?,
+                        info: snap.hardswap_weapons.get(slot_idx)?,
                         target_is_right: hardswap_target_is_right,
                         available: hardswap_available,
                     },
@@ -504,7 +504,7 @@ mod tests {
             compact_index,
             inventory_slot: compact_index as u32,
             gaitem_handle: 0x8000_0000 + compact_index as u32,
-            sort_id: 100 - compact_index as u32,
+            sort_id: compact_index as u32 + 1,
             icon_id: None,
             name: name.to_string(),
             upgrade_level,
@@ -556,7 +556,7 @@ mod tests {
         let counts = WheelCounts {
             spells: snap.attuned_spells.len(),
             consumables: snap.equipped_consumables.len(),
-            weapons: snap.recent_weapons.len(),
+            weapons: snap.hardswap_weapons.len(),
         };
         let wheels = plan_wheels(&cfg.state, counts, snap.slot2_reserved);
         wheels[side].clone().expect("the pad has a role")
@@ -798,14 +798,14 @@ mod tests {
         cfg.state.hardswap_hand = HardswapHand::MatchPad;
         cfg.state.primary_pad_max_hardswaps = 2;
         let mut snap = HudSnapshot {
-            recent_weapons: vec![
+            hardswap_weapons: vec![
                 weapon(0, "Claymore +25", 25),
                 weapon(1, "Uchigatana", 0),
                 weapon(2, "Dagger", 0),
             ],
             ..HudSnapshot::default()
         };
-        snap.recent_weapons[0].equipped_right_active = true;
+        snap.hardswap_weapons[0].equipped_right_active = true;
         snap.diag.hardswap_ready = true;
         // The Right primary wheel holds the first two weapons, the Left overflow the Dagger.
         assert_eq!(planned_wheel(&cfg, &snap, PadSide::Right).slots, [0, 1]);

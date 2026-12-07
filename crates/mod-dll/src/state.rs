@@ -197,8 +197,9 @@ pub struct HudSnapshot {
     pub active_quick_raw_slot: i32,
     /// Compacted list of currently equipped Quick Items (belt slots).
     pub equipped_consumables: Vec<EquippedConsumableInfo>,
-    /// Top recent-acquisition equippable weapons (`sort_id` descending, up to 10) for Hardswaps.
-    pub recent_weapons: Vec<HardswapWeaponInfo>,
+    /// First equippable weapons in Order of Acquisition (`sort_id` ascending, up to 10) for
+    /// Hardswaps.
+    pub hardswap_weapons: Vec<HardswapWeaponInfo>,
 
     pub pads: PerPad<PadHud>,
     /// The wheels this tick's pad states were resolved against (`plan_wheels`); `None` for a
@@ -250,7 +251,7 @@ pub struct PlayerHud {
     pub active_quick_raw_slot: i32,
     pub attuned_spells: Vec<AttunedSpellInfo>,
     pub equipped_consumables: Vec<EquippedConsumableInfo>,
-    pub recent_weapons: Vec<HardswapWeaponInfo>,
+    pub hardswap_weapons: Vec<HardswapWeaponInfo>,
     /// The state machine's pad states after the tick's step.
     pub pad_states: PerPad<PadRuntimeState>,
     /// `CastStateMachine::charge_locked_pad`.
@@ -303,7 +304,7 @@ impl HudSnapshot {
             attuned_spells: p.attuned_spells,
             active_quick_raw_slot: p.active_quick_raw_slot,
             equipped_consumables: p.equipped_consumables,
-            recent_weapons: p.recent_weapons,
+            hardswap_weapons: p.hardswap_weapons,
             pads,
             wheels: tick.wheels,
             wheel_config: tick.wheel_config,
@@ -1196,7 +1197,7 @@ mod tests {
         assert!(!snap.in_game);
         assert!(snap.hid_attached && snap.controller_connected);
         assert!(snap.attuned_spells.is_empty());
-        assert!(snap.equipped_consumables.is_empty() && snap.recent_weapons.is_empty());
+        assert!(snap.equipped_consumables.is_empty() && snap.hardswap_weapons.is_empty());
         assert_eq!(snap.active, None);
         assert_eq!(snap.wheels, wheels);
         let right = &snap.pads.right;

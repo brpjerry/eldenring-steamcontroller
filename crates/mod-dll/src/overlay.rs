@@ -280,7 +280,9 @@ impl ImguiRenderLoop for WheelOverlay {
                     PadCategory::Consumables => {
                         snap.equipped_consumables.get(idx).and_then(|c| c.icon_id)
                     }
-                    PadCategory::Hardswaps => snap.recent_weapons.get(idx).and_then(|w| w.icon_id),
+                    PadCategory::Hardswaps => {
+                        snap.hardswap_weapons.get(idx).and_then(|w| w.icon_id)
+                    }
                 });
             }
         }
@@ -883,9 +885,9 @@ impl WheelOverlay {
         self.diagnostics_lists(ui, snap);
     }
 
-    /// Every attuned spell, quick item and recent weapon, each with buttons that queue it as a
-    /// manual test action. The slot tags come from the config the published wheels were planned
-    /// with, so they describe the wheels on screen even in the frame of a settings edit.
+    /// Every attuned spell, quick item and pooled hardswap weapon, each with buttons that queue it
+    /// as a manual test action. The slot tags come from the config the published wheels were
+    /// planned with, so they describe the wheels on screen even in the frame of a settings edit.
     fn diagnostics_lists(&self, ui: &Ui, snap: &HudSnapshot) {
         ui.separator();
         let planned = &snap.wheel_config;
@@ -969,13 +971,13 @@ impl WheelOverlay {
             }
         }
 
-        if !snap.recent_weapons.is_empty() {
+        if !snap.hardswap_weapons.is_empty() {
             ui.separator();
             ui.text(format!(
-                "Recent Acquisition Weapons (top {}):",
-                snap.recent_weapons.len()
+                "Order of Acquisition Weapons (first {}):",
+                snap.hardswap_weapons.len()
             ));
-            for wep in &snap.recent_weapons {
+            for wep in &snap.hardswap_weapons {
                 let eq_tag = if wep.equipped_right_active {
                     " [RH]"
                 } else if wep.equipped_left_active {
@@ -1133,7 +1135,7 @@ const CATEGORY_SECTIONS: [CategorySection; 3] = [
     },
     CategorySection {
         category: PadCategory::Hardswaps,
-        title: "Hardswaps (Recent Weapons)",
+        title: "Hardswaps (Order of Acquisition)",
         orphan_overflow_note: "Note: Hardswap Overflow has no primary Hardswaps pad; showing weapons after Primary Pad Max Hardswaps.",
         primary_max_label: "Primary Pad Max Hardswaps",
         primary_max_limit: MAX_HARDSWAP_WEAPONS,

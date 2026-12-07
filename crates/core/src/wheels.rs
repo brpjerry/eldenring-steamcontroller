@@ -1,5 +1,5 @@
 //! What goes on each pad's wheel: the per-category caps, splitting a category between
-//! a primary and an overflow pad, the frame's wheel plan, and the recent-weapon pool.
+//! a primary and an overflow pad, the frame's wheel plan, and the hardswap weapon pool.
 
 use crate::roles::{PadAssignment, PadCategory, PadSide, PerPad};
 use crate::state::StateConfig;
@@ -16,10 +16,10 @@ pub const MAX_PRIMARY_PAD_CONSUMABLES: usize = 10;
 /// Default maximum consumables assigned to the primary touchpad before overflowing.
 pub const DEFAULT_PRIMARY_PAD_MAX_CONSUMABLES: usize = 4;
 
-/// Maximum number of recent-acquisition weapons pulled into the Hardswaps pool.
+/// Maximum number of Order-of-Acquisition weapons pulled into the Hardswaps pool.
 pub const MAX_HARDSWAP_WEAPONS: usize = 10;
 
-/// Default number of recent-acquisition weapons pulled into the Hardswaps pool.
+/// Default number of Order-of-Acquisition weapons pulled into the Hardswaps pool.
 pub const DEFAULT_HARDSWAP_MAX_WEAPONS: usize = 4;
 
 /// Default maximum weapons assigned to the primary Hardswaps pad before overflowing.
@@ -68,7 +68,7 @@ pub struct WheelCounts {
     pub spells: usize,
     /// Equipped Quick Items.
     pub consumables: usize,
-    /// Recent-acquisition weapons, before the `hardswap_max_weapons` pool cap.
+    /// Order-of-Acquisition weapons, before the `hardswap_max_weapons` pool cap.
     pub weapons: usize,
 }
 
@@ -94,7 +94,8 @@ pub struct PadWheel {
 ///   active catalyst can cast it).
 /// - Consumables: Quick Slot 1 (`index 0`, default `UseItem` button) is off the wheels when
 ///   `lock_slot1_default_consumable` is set.
-/// - Hardswaps: only the first `hardswap_max_weapons` recent weapons are in the pool.
+/// - Hardswaps: only the first `hardswap_max_weapons` weapons in Order of Acquisition are in the
+///   pool.
 ///
 /// What is left of a category is split between the pads by [`pad_category_slot_slice`].
 pub fn plan_wheels(
@@ -149,7 +150,7 @@ pub struct WeaponInventoryCandidate {
     pub gaitem_handle: u32,
     /// Full `ItemId` raw value (category bits in upper nibble, weapon param ID in lower 28 bits).
     pub item_id: u32,
-    /// Acquisition order ID (`EquipInventoryDataListEntry.sort_id`; higher = more recently acquired).
+    /// Acquisition order ID (`EquipInventoryDataListEntry.sort_id`; lower = earlier in the menu).
     pub sort_id: u32,
 }
 
@@ -160,15 +161,16 @@ impl WeaponInventoryCandidate {
     }
 }
 
-/// Sorts `candidates` by `sort_id` **descending** (matching Elden Ring's "Order of Acquisition
-/// (Descending)" sort), breaking ties deterministically by `inventory_slot` then `gaitem_handle`,
-/// and keeps the first [`MAX_HARDSWAP_WEAPONS`]. Callers pass only hand-equippable weapons.
-pub fn select_recent_weapons(
+/// Sorts `candidates` by `sort_id` **ascending** (matching Elden Ring's "Order of Acquisition
+/// (Ascending)" sort so the first items in the menu appear first), breaking ties deterministically
+/// by `inventory_slot` then `gaitem_handle`, and keeps the first [`MAX_HARDSWAP_WEAPONS`]. Callers
+/// pass only hand-equippable weapons.
+pub fn select_hardswap_weapons(
     mut candidates: Vec<WeaponInventoryCandidate>,
 ) -> Vec<WeaponInventoryCandidate> {
     candidates.sort_unstable_by(|a, b| {
-        b.sort_id
-            .cmp(&a.sort_id)
+        a.sort_id
+            .cmp(&b.sort_id)
             .then_with(|| a.inventory_slot.cmp(&b.inventory_slot))
             .then_with(|| a.gaitem_handle.cmp(&b.gaitem_handle))
     });
@@ -304,7 +306,7 @@ mod tests {
         category_slots(pad, &cfg, PadCategory::Consumables, counts, false)
     }
 
-    /// `pad`'s Hardswaps slots with `count` recent weapons.
+    /// `pad`'s Hardswaps slots with `count` pooled weapons.
     fn hardswap_slots(
         pad: PadSide,
         assignments: PerPad<PadAssignment>,
@@ -521,7 +523,7 @@ mod tests {
 
     // Bugs caught: 0, False positives: 0
     #[test]
-    fn select_recent_weapons_sorts_descending_breaks_ties_and_caps_at_10() {
+    fn select_hardswap_weapons_sorts_ascending_breaks_ties_and_caps_at_10() {
         let mk = |slot: u32, handle: u32, item_id: u32, sort_id: u32| WeaponInventoryCandidate {
             inventory_slot: slot,
             gaitem_handle: handle,
@@ -529,31 +531,31 @@ mod tests {
             sort_id,
         };
         let mut pool = vec![
-            mk(500, 0x8000_0001, 3_000_025, 100), // Claymore +25 (older)
+            mk(500, 0x8000_0001, 3_000_025, 100), // Claymore +25 (older / earlier in menu)
             mk(501, 0x8000_0002, 3_000_025, 250), // Duplicate Claymore +25 (newer, distinct handle)
             mk(510, 0x8000_0010, 3_050_000, 200), // Tie sort_id=200, slot 510
             mk(505, 0x8000_0011, 3_060_000, 200), // Tie sort_id=200, slot 505 (wins tie)
         ];
 
-        // Fewer than 10 weapons: all kept, newest first, ties broken by inventory slot.
-        let handles: Vec<u32> = select_recent_weapons(pool.clone())
+        // Fewer than 10 weapons: all kept, earliest first, ties broken by inventory slot.
+        let handles: Vec<u32> = select_hardswap_weapons(pool.clone())
             .iter()
             .map(|c| c.gaitem_handle)
             .collect();
         assert_eq!(
             handles,
-            vec![0x8000_0002, 0x8000_0011, 0x8000_0010, 0x8000_0001]
+            vec![0x8000_0001, 0x8000_0011, 0x8000_0010, 0x8000_0002]
         );
 
-        // 9 newer weapons push the total past 10; only the 10 most recent remain.
+        // 9 earlier weapons push the total past 10; only the first 10 (lowest sort_id) remain.
         for i in 0..9u32 {
-            pool.push(mk(600 + i, 0x8000_0100 + i, 1_000_000 + i * 100, 300 + i));
+            pool.push(mk(600 + i, 0x8000_0100 + i, 1_000_000 + i * 100, 10 + i));
         }
-        let top10 = select_recent_weapons(pool);
-        assert_eq!(top10.len(), MAX_HARDSWAP_WEAPONS);
-        assert_eq!(top10[0].sort_id, 308);
-        assert_eq!(top10[8].sort_id, 300);
-        assert_eq!(top10[9].gaitem_handle, 0x8000_0002);
+        let first10 = select_hardswap_weapons(pool);
+        assert_eq!(first10.len(), MAX_HARDSWAP_WEAPONS);
+        assert_eq!(first10[0].sort_id, 10);
+        assert_eq!(first10[8].sort_id, 18);
+        assert_eq!(first10[9].gaitem_handle, 0x8000_0001);
     }
 
     // Bugs caught: 0, False positives: 0

@@ -138,7 +138,7 @@ pub struct StateConfig {
     pub primary_pad_max_consumables: usize,
     /// Target hand swapped by Hardswaps trackpads (`RightActive`, `LeftActive`, or `MatchPad`).
     pub hardswap_hand: HardswapHand,
-    /// Total top recent-acquisition weapons pulled into the Hardswaps pool (`1..=10`). Default: 4.
+    /// Total Order-of-Acquisition weapons pulled into the Hardswaps pool (`1..=10`). Default: 4.
     pub hardswap_max_weapons: usize,
     /// Maximum number of weapons assigned to the primary Hardswaps pad when a
     /// `HardswapOverflow` pad is also assigned (`1..=10`); uncapped up to `hardswap_max_weapons`
@@ -300,7 +300,7 @@ pub enum PadActionTarget {
     Spell(usize),
     /// Compacted equipped Quick Item index (`0..equipped_consumable_count`).
     Consumable(usize),
-    /// Compacted recent-acquisition weapon index (`0..recent_weapon_count`) plus target hand.
+    /// Compacted Order-of-Acquisition weapon index (`0..hardswap_weapon_count`) plus target hand.
     Hardswap {
         weapon_index: usize,
         is_right_hand: bool,
@@ -308,7 +308,7 @@ pub enum PadActionTarget {
 }
 
 impl PadActionTarget {
-    /// The compacted index into the target's own list (spells, Quick Items or recent weapons).
+    /// The compacted index into the target's own list (spells, Quick Items or hardswap weapons).
     pub fn index(self) -> usize {
         match self {
             PadActionTarget::Spell(index)
