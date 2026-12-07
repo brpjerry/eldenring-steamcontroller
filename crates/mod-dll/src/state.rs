@@ -197,7 +197,8 @@ pub struct HudSnapshot {
     pub active_quick_raw_slot: i32,
     /// Compacted list of currently equipped Quick Items (belt slots).
     pub equipped_consumables: Vec<EquippedConsumableInfo>,
-    /// First equippable weapons in Order of Acquisition (`sort_id` ascending, up to 10) for Hardswaps.
+    /// First equippable weapons in Order of Acquisition (`sort_id` ascending, up to 10) for
+    /// Hardswaps.
     pub hardswap_weapons: Vec<HardswapWeaponInfo>,
 
     pub pads: PerPad<PadHud>,

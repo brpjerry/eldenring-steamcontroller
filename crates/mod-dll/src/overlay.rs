@@ -280,7 +280,9 @@ impl ImguiRenderLoop for WheelOverlay {
                     PadCategory::Consumables => {
                         snap.equipped_consumables.get(idx).and_then(|c| c.icon_id)
                     }
-                    PadCategory::Hardswaps => snap.hardswap_weapons.get(idx).and_then(|w| w.icon_id),
+                    PadCategory::Hardswaps => {
+                        snap.hardswap_weapons.get(idx).and_then(|w| w.icon_id)
+                    }
                 });
             }
         }
@@ -883,9 +885,9 @@ impl WheelOverlay {
         self.diagnostics_lists(ui, snap);
     }
 
-    /// Every attuned spell, quick item and pooled hardswap weapon, each with buttons that queue it as a
-    /// manual test action. The slot tags come from the config the published wheels were planned
-    /// with, so they describe the wheels on screen even in the frame of a settings edit.
+    /// Every attuned spell, quick item and pooled hardswap weapon, each with buttons that queue it
+    /// as a manual test action. The slot tags come from the config the published wheels were
+    /// planned with, so they describe the wheels on screen even in the frame of a settings edit.
     fn diagnostics_lists(&self, ui: &Ui, snap: &HudSnapshot) {
         ui.separator();
         let planned = &snap.wheel_config;
