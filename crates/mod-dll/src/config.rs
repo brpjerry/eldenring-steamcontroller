@@ -14,8 +14,9 @@ pub const AUTO_SAVE_DEBOUNCE: Duration = Duration::from_millis(350);
 pub const AUTO_SAVE_MAX_DELAY: Duration = Duration::from_millis(1000);
 
 /// Bounds of `OverlayConfig::wheel_radius_px`, in 1080p pixels: the range of the Overlay Size
-/// slider, and what a loaded value is clamped into.
-pub const WHEEL_RADIUS_PX_MIN: f32 = 70.0;
+/// slider, and what a loaded value is clamped into. The minimum is about the smallest size at
+/// which a four-item wheel still gets its minimum icon size (see `compute_icon_layout`).
+pub const WHEEL_RADIUS_PX_MIN: f32 = 90.0;
 pub const WHEEL_RADIUS_PX_MAX: f32 = 260.0;
 /// Bounds of every overlay anchor coordinate, as a fraction of the screen: the range of the
 /// anchor sliders, and what a loaded value is clamped into.
@@ -577,17 +578,20 @@ mod tests {
         let (size, anchors) = load("5.0", "-1.0");
         assert_close(size, WHEEL_RADIUS_PX_MIN);
         assert_all_close(&anchors, ANCHOR_MIN);
+        // A size saved when the slider went down to 70 comes up to the minimum.
+        let (size, _) = load("70.0", "0.5");
+        assert_close(size, 90.0);
 
         let (size, anchors) = load("9999.0", "inf");
         assert_close(size, WHEEL_RADIUS_PX_MAX);
         assert_all_close(&anchors, ANCHOR_MAX);
 
         // In-range values, the bounds included, load unchanged.
-        let (size, anchors) = load("85.0", "0.5");
-        assert_close(size, 85.0);
+        let (size, anchors) = load("125.0", "0.5");
+        assert_close(size, 125.0);
         assert_all_close(&anchors, 0.5);
-        let (size, anchors) = load("70.0", "0.02");
-        assert_close(size, 70.0);
+        let (size, anchors) = load("90.0", "0.02");
+        assert_close(size, 90.0);
         assert_all_close(&anchors, 0.02);
 
         // NaN loads as each field's own default.

@@ -632,8 +632,8 @@ mod tests {
 
         // Default Right Armament slot (0.146, 0.841) stays unshifted at default size, while the
         // Left Armament slot (0.047, 0.841) is clamped right just enough to keep the West icon
-        // inside the viewport without shifting Y (README quotes these numbers, including the
-        // smaller sizes below: x ~= 106 px at size 85, unshifted at 70).
+        // inside the viewport without shifting Y. README quotes these numbers, and the one below
+        // for the smallest Overlay Size: x ~= 110 px (0.057) at size 90, still right of the slot.
         let layout4 = compute_icon_layout(
             &dynamic_zones(4, false),
             half,
@@ -660,27 +660,26 @@ mod tests {
             (clamped_lh[1] - left_wep_anchor[1]).abs() < 1e-4,
             "Left Armament default Y should stay unshifted: got {clamped_lh:?}"
         );
-        for (small_half, expected_x) in [(85.0_f32, 106.0_f32), (70.0, left_wep_anchor[0])] {
-            let layout4_small = compute_icon_layout(
-                &dynamic_zones(4, false),
-                small_half,
-                small_half * DEFAULT_CENTER_DEADZONE,
-                DEFAULT_TRACKPAD_CORNER_RATIO,
-                scale,
-            );
-            let clamped_lh_small = clamp_wheel_center_to_viewport(
-                left_wep_anchor,
-                small_half,
-                &layout4_small,
-                disp_w,
-                disp_h,
-                scale,
-            );
-            assert!(
-                (clamped_lh_small[0] - expected_x).abs() < 1.0,
-                "Left Armament at size {small_half} should clamp to x ~= {expected_x} px: got {clamped_lh_small:?}"
-            );
-        }
+        let min_half = 90.0_f32;
+        let layout4_min = compute_icon_layout(
+            &dynamic_zones(4, false),
+            min_half,
+            min_half * DEFAULT_CENTER_DEADZONE,
+            DEFAULT_TRACKPAD_CORNER_RATIO,
+            scale,
+        );
+        let clamped_lh_min = clamp_wheel_center_to_viewport(
+            left_wep_anchor,
+            min_half,
+            &layout4_min,
+            disp_w,
+            disp_h,
+            scale,
+        );
+        assert!(
+            (clamped_lh_min[0] - 110.4).abs() < 1.0,
+            "Left Armament at size 90 should clamp to x ~= 110 px (0.057): got {clamped_lh_min:?}"
+        );
 
         // Degenerate tiny viewport centers gracefully without panicking or inverting clamp bounds.
         let tiny = clamp_wheel_center_to_viewport(item_anchor, half, &layout4, 120.0, 120.0, scale);
