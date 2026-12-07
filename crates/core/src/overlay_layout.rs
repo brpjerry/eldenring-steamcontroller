@@ -3,7 +3,7 @@
 
 use crate::geometry::ray_distance_along;
 use crate::roles::{PadAssignment, PadSide, PerPad, priority_pad};
-use crate::zones::{PadZoneSpec, ZoneGeometry};
+use crate::zones::{PadZoneSpec, ZoneGeometry, dynamic_zones};
 
 /// Maximum hover/cast pulse scale factor applied to a slot icon ([`acting_icon_boost`] at its
 /// peak); [`compute_icon_layout`] reserves room for it.
@@ -51,13 +51,17 @@ fn min_dist_origin_to_square(cx: f32, cy: f32, half_side: f32) -> f32 {
     (dx * dx + dy * dy).sqrt()
 }
 
-/// Computes generous, legible slot icon centers and sizes for a pad overlay.
+/// Computes generous, legible slot icon centers and sizes for a pad overlay. `zones` is one wheel
+/// as [`dynamic_zones`] returns it: its first wedge tells whether the layout is half-step rotated.
 ///
 /// Icons are allowed to overflow the outer bounds of the rounded-square trackpad graphic so they
-/// remain crisp and readable on compact overlays, while strictly obeying two geometric invariants
-/// even at peak hover/cast pulse scale ([`MAX_ICON_HOVER_BOOST`]):
+/// remain crisp and readable on compact overlays, while obeying two geometric invariants even at
+/// peak hover/cast pulse scale ([`MAX_ICON_HOVER_BOOST`]):
 /// 1. Every icon's peak-boosted bounding square clears the center deadzone (`inner_r`) so Elden
-///    Ring's stock HUD slot remains unobstructed when centered behind the deadzone.
+///    Ring's stock HUD slot remains unobstructed when centered behind the deadzone. Exception:
+///    in a half-step rotated layout whose zone count is a multiple of four (see below) the
+///    inner corner of an icon's square may enter the deadzone circle, by about 14 px at peak
+///    boost for 4 zones at size 110 with the default deadzone.
 /// 2. No two slot icons can ever overlap each other.
 ///
 /// The per-zone-count minimum side is a target, not a guarantee. When neighbors sit too close
@@ -66,6 +70,19 @@ fn min_dist_origin_to_square(cx: f32, cy: f32, half_side: f32) -> f32 {
 /// spacing and shrinks them again. After three passes the side can end below both the minimum
 /// and what the first placement allowed (4 zones at size 70: 51.3 px against a 64 px minimum,
 /// where the first placement allowed 57.2). Changing that changes tuned visuals; see ticket 38.
+/// At size 90 (the mod's smallest Overlay Size), with the default deadzone and corner ratio, 7
+/// zones fall short of their minimum (42.7 px against 44), as do 8 rotated zones (32.0 px
+/// against 40) and 11 to 14 zones; the other counts from 2 to 10 get at least their minimum.
+/// Larger sizes give all of them more room.
+///
+/// Half-step rotation: a rotated layout places no icon farther from the center than the farthest
+/// icon of the unrotated layout for the same zone count, not even to clear the deadzone. For 4
+/// zones that puts the corner icons on the one ring the four unrotated icons sit on, at full
+/// size (size 110, default deadzone: 77 px icons 89.5 px out). A square icon toward a pad corner
+/// points a corner at the center, so clearing the deadzone there would take 106.9 px; staying on
+/// the ring is the exception to invariant 1. Only a count that is a multiple of four is
+/// affected: for any other count the rotated layout is the unrotated one mirrored or turned a
+/// quarter turn, so its icons already sit at the same distances and clear the deadzone.
 pub fn compute_icon_layout(
     zones: &[PadZoneSpec],
     half: f32,
@@ -109,6 +126,20 @@ pub fn compute_icon_layout(
     let pair_gap = 4.0 * scale;
     let inner_r = inner_r.max(0.0);
 
+    // How far out a half-step rotated layout may place an icon (see above). A layout is rotated
+    // when its first wedge is not centered on North, which is where `dynamic_zones` puts it.
+    let rotated =
+        matches!(zones[0].geometry, ZoneGeometry::Wedge { center_deg, .. } if center_deg != 0.0);
+    let unrotated_reach = if rotated && n.is_multiple_of(4) {
+        compute_icon_layout(&dynamic_zones(n, false), half, inner_r, corner_ratio, scale)
+            .offsets
+            .iter()
+            .map(|o| o[0].hypot(o[1]))
+            .fold(0.0, f32::max)
+    } else {
+        f32::INFINITY
+    };
+
     let place_for_side = |side: f32| -> Vec<[f32; 2]> {
         let peak_half = side * MAX_ICON_HOVER_BOOST * 0.5;
         zones
@@ -119,7 +150,8 @@ pub fn compute_icon_layout(
                     let (ux, cos) = center_deg.to_radians().sin_cos();
                     let uy = -cos;
                     let outer_r = half * ray_distance_along(ux, uy, corner_ratio);
-                    let r = icon_radius([ux, uy], outer_r, inner_r, dz_margin, peak_half);
+                    let r = icon_radius([ux, uy], outer_r, inner_r, dz_margin, peak_half)
+                        .min(unrotated_reach);
                     [ux * r, uy * r]
                 }
             })
@@ -632,8 +664,8 @@ mod tests {
 
         // Default Right Armament slot (0.146, 0.841) stays unshifted at default size, while the
         // Left Armament slot (0.047, 0.841) is clamped right just enough to keep the West icon
-        // inside the viewport without shifting Y (README quotes these numbers, including the
-        // smaller sizes below: x ~= 106 px at size 85, unshifted at 70).
+        // inside the viewport without shifting Y. README quotes these numbers, and the one below
+        // for the smallest Overlay Size: x ~= 110 px (0.057) at size 90, still right of the slot.
         let layout4 = compute_icon_layout(
             &dynamic_zones(4, false),
             half,
@@ -660,27 +692,26 @@ mod tests {
             (clamped_lh[1] - left_wep_anchor[1]).abs() < 1e-4,
             "Left Armament default Y should stay unshifted: got {clamped_lh:?}"
         );
-        for (small_half, expected_x) in [(85.0_f32, 106.0_f32), (70.0, left_wep_anchor[0])] {
-            let layout4_small = compute_icon_layout(
-                &dynamic_zones(4, false),
-                small_half,
-                small_half * DEFAULT_CENTER_DEADZONE,
-                DEFAULT_TRACKPAD_CORNER_RATIO,
-                scale,
-            );
-            let clamped_lh_small = clamp_wheel_center_to_viewport(
-                left_wep_anchor,
-                small_half,
-                &layout4_small,
-                disp_w,
-                disp_h,
-                scale,
-            );
-            assert!(
-                (clamped_lh_small[0] - expected_x).abs() < 1.0,
-                "Left Armament at size {small_half} should clamp to x ~= {expected_x} px: got {clamped_lh_small:?}"
-            );
-        }
+        let min_half = 90.0_f32;
+        let layout4_min = compute_icon_layout(
+            &dynamic_zones(4, false),
+            min_half,
+            min_half * DEFAULT_CENTER_DEADZONE,
+            DEFAULT_TRACKPAD_CORNER_RATIO,
+            scale,
+        );
+        let clamped_lh_min = clamp_wheel_center_to_viewport(
+            left_wep_anchor,
+            min_half,
+            &layout4_min,
+            disp_w,
+            disp_h,
+            scale,
+        );
+        assert!(
+            (clamped_lh_min[0] - 110.4).abs() < 1.0,
+            "Left Armament at size 90 should clamp to x ~= 110 px (0.057): got {clamped_lh_min:?}"
+        );
 
         // Degenerate tiny viewport centers gracefully without panicking or inverting clamp bounds.
         let tiny = clamp_wheel_center_to_viewport(item_anchor, half, &layout4, 120.0, 120.0, scale);
@@ -841,7 +872,10 @@ mod tests {
 
                                 let peak_half = layout.max_boosted_side * 0.5;
                                 for (i, offset) in layout.offsets.iter().enumerate() {
-                                    if effective_inner_r > 0.0 {
+                                    // Four rotated zones reach into the deadzone and twelve
+                                    // can; eight never do.
+                                    let may_intrude = rotate && (n == 4 || n == 12);
+                                    if effective_inner_r > 0.0 && !may_intrude {
                                         let clear =
                                             min_dist_origin_to_square(offset[0], offset[1], peak_half);
                                         assert!(
@@ -908,10 +942,19 @@ mod tests {
             let peak_half = layout.max_boosted_side * 0.5;
             for offset in &layout.offsets {
                 let clear = min_dist_origin_to_square(offset[0], offset[1], peak_half);
-                assert!(
-                    clear > inner_r,
-                    "peak-boosted icon must stay clear of transparent center deadzone (clear={clear} <= inner_r={inner_r}, rotate={rotate})"
-                );
+                if rotate {
+                    // The documented exception: on the unrotated ring, the inner corner of the
+                    // peak-boosted square is about 14 px inside the 44 px deadzone circle.
+                    assert!(
+                        (inner_r - clear - 13.9).abs() < 0.5,
+                        "rotated peak-boosted icon corner should be ~14 px inside the deadzone (clear={clear}, inner_r={inner_r})"
+                    );
+                } else {
+                    assert!(
+                        clear > inner_r,
+                        "peak-boosted icon must stay clear of transparent center deadzone (clear={clear} <= inner_r={inner_r})"
+                    );
+                }
             }
         }
         // Zero deadzone keeps four-zone icons generous too (~64 px at r=110).
@@ -923,6 +966,61 @@ mod tests {
             scale,
         );
         assert!(zero_dz.base_side >= 62.0, "zero-dz 4-zone icon was {}", zero_dz.base_side);
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn half_step_rotated_icons_stay_within_the_unrotated_layouts_reach() {
+        let scale = 1.0_f32;
+        let farthest = |layout: &PadIconLayout| {
+            layout.offsets.iter().map(|o| o[0].hypot(o[1])).fold(0.0, f32::max)
+        };
+        for &half in &[90.0_f32, 110.0, 160.0, 260.0] {
+            for &dz in &[0.0_f32, 0.15, 0.40, 0.65, 0.75] {
+                for n in 2..=14 {
+                    let layout = |rotate| {
+                        compute_icon_layout(
+                            &dynamic_zones(n, rotate),
+                            half,
+                            half * dz,
+                            DEFAULT_TRACKPAD_CORNER_RATIO,
+                            scale,
+                        )
+                    };
+                    let (unrotated, rotated) = (layout(false), layout(true));
+                    let reach = farthest(&unrotated);
+                    assert!(
+                        farthest(&rotated) <= reach + 0.01,
+                        "rotated icon beyond the unrotated layout (n={n} half={half} dz={dz}): {} > {reach}",
+                        farthest(&rotated)
+                    );
+                    if n == 4 {
+                        // Four rotated icons fit on the unrotated ring at their full size.
+                        for offset in &rotated.offsets {
+                            let r = offset[0].hypot(offset[1]);
+                            assert!(
+                                (r - reach).abs() < 0.01,
+                                "rotated 4-zone icon off the unrotated ring (half={half} dz={dz}): {r} vs {reach}"
+                            );
+                        }
+                        let full_side = (half * 0.70).clamp(64.0 * scale, 150.0 * scale);
+                        assert!(
+                            (rotated.base_side - full_side).abs() < 0.01,
+                            "rotated 4-zone icon not full size (half={half} dz={dz}): {} vs {full_side}",
+                            rotated.base_side
+                        );
+                    }
+                    // Any count but a multiple of four: the unrotated layout mirrored or turned.
+                    if !n.is_multiple_of(4) {
+                        assert!(
+                            (rotated.base_side - unrotated.base_side).abs() < 0.01
+                                && (farthest(&rotated) - reach).abs() < 0.01,
+                            "rotating {n} zones should only mirror or turn the layout (half={half} dz={dz})"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     // Bugs caught: 0, False positives: 0
@@ -998,7 +1096,7 @@ mod tests {
             70 rot  1: 75.60 82.40 0.00\n\
             70 rot  2: 72.00 78.48 70.74\n\
             70 rot  3: 68.00 74.12 75.56\n\
-            70 rot  4: 64.00 69.76 80.83\n\
+            70 rot  4: 64.00 69.76 59.92\n\
             70 rot  5: 50.81 55.38 64.78\n\
             70 rot  6: 49.30 53.73 63.91\n\
             70 rot  7: 32.46 35.38 56.77\n\
@@ -1006,7 +1104,7 @@ mod tests {
             70 rot  9: 26.41 28.79 56.76\n\
             70 rot 10: 27.18 29.63 56.85\n\
             70 rot 11: 22.35 24.36 56.77\n\
-            70 rot 12: 22.99 25.06 56.90\n\
+            70 rot 12: 22.74 24.79 55.41\n\
             70 rot 13: 19.30 21.04 56.77\n\
             70 rot 14: 19.62 21.39 56.77\n\
             85 std  1: 91.80 100.06 0.00\n\
@@ -1026,7 +1124,7 @@ mod tests {
             85 rot  1: 91.80 100.06 0.00\n\
             85 rot  2: 72.00 78.48 76.74\n\
             85 rot  3: 68.00 74.12 81.91\n\
-            85 rot  4: 64.00 69.76 86.83\n\
+            85 rot  4: 64.00 69.76 71.17\n\
             85 rot  5: 56.00 61.04 74.02\n\
             85 rot  6: 50.00 54.50 70.50\n\
             85 rot  7: 40.12 43.74 68.94\n\
@@ -1034,7 +1132,7 @@ mod tests {
             85 rot  9: 32.07 34.96 68.92\n\
             85 rot 10: 32.30 35.21 69.03\n\
             85 rot 11: 27.14 29.58 68.94\n\
-            85 rot 12: 27.92 30.43 69.10\n\
+            85 rot 12: 27.62 30.10 67.28\n\
             85 rot 13: 23.44 25.54 68.94\n\
             85 rot 14: 23.83 25.97 68.94\n\
             110 std  1: 118.80 129.49 0.00\n\
@@ -1054,7 +1152,7 @@ mod tests {
             110 rot  1: 118.80 129.49 0.00\n\
             110 rot  2: 72.60 79.13 87.07\n\
             110 rot  3: 81.40 88.73 100.78\n\
-            110 rot  4: 77.00 83.93 106.85\n\
+            110 rot  4: 77.00 83.93 89.47\n\
             110 rot  5: 68.20 74.34 92.02\n\
             110 rot  6: 61.60 67.14 88.86\n\
             110 rot  7: 53.01 57.78 89.22\n\
@@ -1062,7 +1160,7 @@ mod tests {
             110 rot  9: 41.80 45.56 89.19\n\
             110 rot 10: 41.80 45.56 89.33\n\
             110 rot 11: 35.35 38.53 89.21\n\
-            110 rot 12: 36.47 39.76 89.42\n\
+            110 rot 12: 36.04 39.28 87.07\n\
             110 rot 13: 30.33 33.06 89.22\n\
             110 rot 14: 30.84 33.61 89.22\n\
             160 std  1: 160.00 174.40 0.00\n\
@@ -1082,7 +1180,7 @@ mod tests {
             160 rot  1: 160.00 174.40 0.00\n\
             160 rot  2: 105.60 115.10 125.05\n\
             160 rot  3: 118.40 129.06 144.93\n\
-            160 rot  4: 112.00 122.08 153.82\n\
+            160 rot  4: 112.00 122.08 128.54\n\
             160 rot  5: 99.20 108.13 132.22\n\
             160 rot  6: 89.60 97.66 129.25\n\
             160 rot  7: 78.77 85.86 129.77\n\
@@ -1090,7 +1188,7 @@ mod tests {
             160 rot  9: 60.80 66.27 129.73\n\
             160 rot 10: 60.80 66.27 129.94\n\
             160 rot 11: 53.09 57.87 129.76\n\
-            160 rot 12: 54.72 59.65 130.06\n\
+            160 rot 12: 54.09 58.96 126.65\n\
             160 rot 13: 45.35 49.43 129.77\n\
             160 rot 14: 46.17 50.32 129.77\n";
         assert_eq!(icon_layout_table(), golden);
