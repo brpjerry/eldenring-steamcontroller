@@ -3,7 +3,7 @@
 
 use crate::geometry::ray_distance_along;
 use crate::roles::{PadAssignment, PadSide, PerPad, priority_pad};
-use crate::zones::{PadZoneSpec, ZoneGeometry};
+use crate::zones::{PadZoneSpec, ZoneGeometry, dynamic_zones};
 
 /// Maximum hover/cast pulse scale factor applied to a slot icon ([`acting_icon_boost`] at its
 /// peak); [`compute_icon_layout`] reserves room for it.
@@ -66,6 +66,18 @@ fn min_dist_origin_to_square(cx: f32, cy: f32, half_side: f32) -> f32 {
 /// spacing and shrinks them again. After three passes the side can end below both the minimum
 /// and what the first placement allowed (4 zones at size 70: 51.3 px against a 64 px minimum,
 /// where the first placement allowed 57.2). Changing that changes tuned visuals; see ticket 38.
+/// From size 90 up (the mod's smallest Overlay Size), at the default deadzone and corner ratio,
+/// 2 to 6, 9 and 10 zones and 8 unrotated zones get at least their minimum; 7 zones (42.7 px
+/// against 44 at size 90), 8 rotated zones (32.0 px against 40) and 11 or more zones do not.
+///
+/// Half-step rotation: a rotated layout rests no icon farther from the center than the farthest
+/// icon of the unrotated layout for the same zone count (for 4 zones, the one ring all four
+/// unrotated icons sit on). Only a count that is a multiple of four has anything to hold in: for
+/// any other count the rotated layout is the unrotated one mirrored or turned a quarter turn, so
+/// its icons already sit at the same distances. Invariant 1 still pushes an icon out from there,
+/// and at the default deadzone that push decides where four rotated icons end up: a square icon
+/// toward a pad corner points a corner at the center, so it clears the deadzone farther out than
+/// one on an axis (size 110: 106.9 px against the unrotated 89.5 px, for 77 px icons).
 pub fn compute_icon_layout(
     zones: &[PadZoneSpec],
     half: f32,
@@ -109,6 +121,20 @@ pub fn compute_icon_layout(
     let pair_gap = 4.0 * scale;
     let inner_r = inner_r.max(0.0);
 
+    // How far out a half-step rotated layout may rest an icon (see above). A layout is rotated
+    // when its first wedge is not centered on North, which is where `dynamic_zones` puts it.
+    let rotated =
+        matches!(zones[0].geometry, ZoneGeometry::Wedge { center_deg, .. } if center_deg != 0.0);
+    let unrotated_reach = if rotated && n.is_multiple_of(4) {
+        compute_icon_layout(&dynamic_zones(n, false), half, inner_r, corner_ratio, scale)
+            .offsets
+            .iter()
+            .map(|o| o[0].hypot(o[1]))
+            .fold(0.0, f32::max)
+    } else {
+        f32::INFINITY
+    };
+
     let place_for_side = |side: f32| -> Vec<[f32; 2]> {
         let peak_half = side * MAX_ICON_HOVER_BOOST * 0.5;
         zones
@@ -119,7 +145,8 @@ pub fn compute_icon_layout(
                     let (ux, cos) = center_deg.to_radians().sin_cos();
                     let uy = -cos;
                     let outer_r = half * ray_distance_along(ux, uy, corner_ratio);
-                    let r = icon_radius([ux, uy], outer_r, inner_r, dz_margin, peak_half);
+                    let r = resting_radius(outer_r, inner_r).min(unrotated_reach);
+                    let r = clear_of_deadzone([ux, uy], r, inner_r, dz_margin, peak_half);
                     [ux * r, uy * r]
                 }
             })
@@ -148,15 +175,22 @@ pub fn compute_icon_layout(
     }
 }
 
-/// Distance from the pad center at which to place an icon along the unit direction `dir`: 58% of
-/// the way from `inner_r` to the pad edge `outer_r` (67% of `outer_r` without a deadzone), pushed
-/// outward until the icon's peak-boosted square (half-side `peak_half`) clears
-/// `inner_r + dz_margin`.
-fn icon_radius(dir: [f32; 2], outer_r: f32, inner_r: f32, dz_margin: f32, peak_half: f32) -> f32 {
+/// Distance from the pad center at which an icon sits when the deadzone does not push it out: 58%
+/// of the way from `inner_r` to the pad edge `outer_r` (67% of `outer_r` without a deadzone).
+fn resting_radius(outer_r: f32, inner_r: f32) -> f32 {
     if inner_r <= 0.0 {
         return outer_r * 0.67;
     }
-    let r = inner_r + (outer_r - inner_r).max(0.0) * 0.58;
+    inner_r + (outer_r - inner_r).max(0.0) * 0.58
+}
+
+/// The distance `r` of an icon along the unit direction `dir`, pushed outward until the icon's
+/// peak-boosted square (half-side `peak_half`) clears `inner_r + dz_margin`. Without a deadzone
+/// it is `r`.
+fn clear_of_deadzone(dir: [f32; 2], r: f32, inner_r: f32, dz_margin: f32, peak_half: f32) -> f32 {
+    if inner_r <= 0.0 {
+        return r;
+    }
     let target_clear = inner_r + dz_margin;
     let clears = |r: f32| min_dist_origin_to_square(dir[0] * r, dir[1] * r, peak_half) >= target_clear;
     if clears(r) {
@@ -926,6 +960,66 @@ mod tests {
 
     // Bugs caught: 0, False positives: 0
     #[test]
+    fn half_step_rotated_icons_stay_within_the_unrotated_layouts_reach() {
+        let scale = 1.0_f32;
+        let radius = |offset: &[f32; 2]| offset[0].hypot(offset[1]);
+        for &half in &[90.0_f32, 110.0, 160.0, 260.0] {
+            for &dz in &[0.0_f32, 0.15, 0.40, 0.65] {
+                let inner_r = half * dz;
+                for n in 2..=14 {
+                    let layout = |rotate| {
+                        compute_icon_layout(
+                            &dynamic_zones(n, rotate),
+                            half,
+                            inner_r,
+                            DEFAULT_TRACKPAD_CORNER_RATIO,
+                            scale,
+                        )
+                    };
+                    let (unrotated, rotated) = (layout(false), layout(true));
+                    let reach = unrotated.offsets.iter().map(radius).fold(0.0, f32::max);
+                    let peak_half = rotated.base_side * MAX_ICON_HOVER_BOOST * 0.5;
+                    for offset in &rotated.offsets {
+                        // Farther out than the unrotated layout reaches only where the deadzone
+                        // pushed the icon there: its peak square then just clears the deadzone
+                        // margin (3.5 px), with nothing to spare.
+                        let spare = min_dist_origin_to_square(offset[0], offset[1], peak_half)
+                            - (inner_r + 3.5 * scale);
+                        assert!(
+                            radius(offset) <= reach + 0.01 || (inner_r > 0.0 && spare < 0.05),
+                            "rotated icon rests beyond the unrotated layout (n={n} half={half} dz={dz}): r={} reach={reach} spare={spare}",
+                            radius(offset)
+                        );
+                    }
+                    // Any count but a multiple of four: the unrotated layout mirrored or turned.
+                    if !n.is_multiple_of(4) {
+                        assert!(
+                            (rotated.base_side - unrotated.base_side).abs() < 0.01
+                                && (rotated.offsets.iter().map(radius).fold(0.0, f32::max) - reach)
+                                    .abs()
+                                    < 0.01,
+                            "rotating {n} zones should only mirror or turn the layout (half={half} dz={dz})"
+                        );
+                    }
+                }
+            }
+        }
+        // Four zones without a deadzone: nothing pushes, so both layouts share one ring.
+        let ring = |rotate| {
+            let layout = compute_icon_layout(
+                &dynamic_zones(4, rotate),
+                110.0,
+                0.0,
+                DEFAULT_TRACKPAD_CORNER_RATIO,
+                scale,
+            );
+            radius(&layout.offsets[0])
+        };
+        assert!((ring(true) - ring(false)).abs() < 1e-3, "{} vs {}", ring(true), ring(false));
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
     fn icon_layout_stays_finite_for_coinciding_zone_centers() {
         let full = PadZoneSpec {
             geometry: ZoneGeometry::FullPad,
@@ -1005,7 +1099,7 @@ mod tests {
             70 rot  9: 26.41 28.79 56.76\n\
             70 rot 10: 27.18 29.63 56.85\n\
             70 rot 11: 22.35 24.36 56.77\n\
-            70 rot 12: 22.99 25.06 56.90\n\
+            70 rot 12: 22.74 24.79 55.41\n\
             70 rot 13: 19.30 21.04 56.77\n\
             70 rot 14: 19.62 21.39 56.77\n\
             85 std  1: 91.80 100.06 0.00\n\
@@ -1033,7 +1127,7 @@ mod tests {
             85 rot  9: 32.07 34.96 68.92\n\
             85 rot 10: 32.30 35.21 69.03\n\
             85 rot 11: 27.14 29.58 68.94\n\
-            85 rot 12: 27.92 30.43 69.10\n\
+            85 rot 12: 27.62 30.10 67.28\n\
             85 rot 13: 23.44 25.54 68.94\n\
             85 rot 14: 23.83 25.97 68.94\n\
             110 std  1: 118.80 129.49 0.00\n\
@@ -1061,7 +1155,7 @@ mod tests {
             110 rot  9: 41.80 45.56 89.19\n\
             110 rot 10: 41.80 45.56 89.33\n\
             110 rot 11: 35.35 38.53 89.21\n\
-            110 rot 12: 36.47 39.76 89.42\n\
+            110 rot 12: 36.04 39.28 87.07\n\
             110 rot 13: 30.33 33.06 89.22\n\
             110 rot 14: 30.84 33.61 89.22\n\
             160 std  1: 160.00 174.40 0.00\n\
@@ -1089,7 +1183,7 @@ mod tests {
             160 rot  9: 60.80 66.27 129.73\n\
             160 rot 10: 60.80 66.27 129.94\n\
             160 rot 11: 53.09 57.87 129.76\n\
-            160 rot 12: 54.72 59.65 130.06\n\
+            160 rot 12: 54.09 58.96 126.65\n\
             160 rot 13: 45.35 49.43 129.77\n\
             160 rot 14: 46.17 50.32 129.77\n";
         assert_eq!(icon_layout_table(), golden);
