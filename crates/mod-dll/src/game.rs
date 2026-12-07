@@ -21,7 +21,7 @@ use er_sc_core::{
     PerPad, Slot1LockController, Slot1LockInput, SprintDodgeAction, SprintDodgeController,
     SprintDodgeInput, SprintState, StepInput, TouchpadState, WeaponInventoryCandidate,
     WeaponStance, WheelCounts, active_cast_buttons, plan_wheels, resolve_cast_button,
-    resolve_heavy_slot2_cast_button, select_frame_haptic, select_recent_weapons,
+    resolve_heavy_slot2_cast_button, select_frame_haptic, select_hardswap_weapons,
 };
 use fromsoftware_shared::{FromStatic, SharedTaskImpExt};
 use tracing::{debug, info, warn};
@@ -903,7 +903,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         active_quick_raw_slot: equipment.equip_item_data.selected_quick_slot,
         attuned_spells: loadout.spells,
         equipped_consumables: loadout.consumables,
-        recent_weapons: loadout.arms.weapons,
+        hardswap_weapons: loadout.arms.weapons,
         pad_states: local.sm.pads,
         charge_locked_pad: local.sm.charge_locked_pad(),
         last_touch: local.last_touch,
@@ -982,7 +982,7 @@ fn read_armaments(
         right_catalyst: inspect_catalyst(game.params, right_weapon_id),
         left_catalyst: inspect_catalyst(game.params, left_weapon_id),
         weapons: if want_weapons {
-            extract_recent_weapons(
+            extract_hardswap_weapons(
                 equipment,
                 game.params,
                 right_slot,
@@ -1136,7 +1136,7 @@ fn extract_equipped_consumables(
         .collect()
 }
 
-fn extract_recent_weapons(
+fn extract_hardswap_weapons(
     equipment: &EquipGameData,
     solo_param: Option<&SoloParamRepository>,
     active_right_slot: ChrAsmSlot,
@@ -1182,7 +1182,7 @@ fn extract_recent_weapons(
         });
     }
 
-    let selected = select_recent_weapons(candidates);
+    let selected = select_hardswap_weapons(candidates);
     let active_rh_handle = equipment.chr_asm.gaitem_handles[active_right_slot].0;
     let active_lh_handle = equipment.chr_asm.gaitem_handles[active_left_slot].0;
 

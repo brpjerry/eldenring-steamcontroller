@@ -205,7 +205,7 @@ pub enum PadAssignment {
     /// Primary Quick Items (Consumables) wheel (all quick items if no `ConsumableOverflow`
     /// pad is assigned, otherwise up to `primary_pad_max_consumables`).
     Consumables,
-    /// Primary recent-acquisition weapon Hardswaps wheel (all pooled weapons up to
+    /// Primary Order-of-Acquisition weapon Hardswaps wheel (all pooled weapons up to
     /// `hardswap_max_weapons` if no `HardswapOverflow` pad is assigned, otherwise up to
     /// `primary_pad_max_hardswaps`).
     Hardswaps,
