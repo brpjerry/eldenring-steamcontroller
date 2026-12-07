@@ -51,7 +51,8 @@ fn min_dist_origin_to_square(cx: f32, cy: f32, half_side: f32) -> f32 {
     (dx * dx + dy * dy).sqrt()
 }
 
-/// Computes generous, legible slot icon centers and sizes for a pad overlay.
+/// Computes generous, legible slot icon centers and sizes for a pad overlay. `zones` is one wheel
+/// as [`dynamic_zones`] returns it: its first wedge tells whether the layout is half-step rotated.
 ///
 /// Icons are allowed to overflow the outer bounds of the rounded-square trackpad graphic so they
 /// remain crisp and readable on compact overlays, while obeying two geometric invariants even at
@@ -69,9 +70,10 @@ fn min_dist_origin_to_square(cx: f32, cy: f32, half_side: f32) -> f32 {
 /// spacing and shrinks them again. After three passes the side can end below both the minimum
 /// and what the first placement allowed (4 zones at size 70: 51.3 px against a 64 px minimum,
 /// where the first placement allowed 57.2). Changing that changes tuned visuals; see ticket 38.
-/// From size 90 up (the mod's smallest Overlay Size), at the default deadzone and corner ratio,
-/// 2 to 6, 9 and 10 zones and 8 unrotated zones get at least their minimum; 7 zones (42.7 px
-/// against 44 at size 90), 8 rotated zones (32.0 px against 40) and 11 or more zones do not.
+/// At size 90 (the mod's smallest Overlay Size), with the default deadzone and corner ratio, 7
+/// zones fall short of their minimum (42.7 px against 44), as do 8 rotated zones (32.0 px
+/// against 40) and 11 to 14 zones; the other counts from 2 to 10 get at least their minimum.
+/// Larger sizes give all of them more room.
 ///
 /// Half-step rotation: a rotated layout places no icon farther from the center than the farthest
 /// icon of the unrotated layout for the same zone count, not even to clear the deadzone. For 4
@@ -870,8 +872,9 @@ mod tests {
 
                                 let peak_half = layout.max_boosted_side * 0.5;
                                 for (i, offset) in layout.offsets.iter().enumerate() {
-                                    // Rotated multiples of four may reach into the deadzone.
-                                    let may_intrude = rotate && n.is_multiple_of(4);
+                                    // Four rotated zones reach into the deadzone and twelve
+                                    // can; eight never do.
+                                    let may_intrude = rotate && (n == 4 || n == 12);
                                     if effective_inner_r > 0.0 && !may_intrude {
                                         let clear =
                                             min_dist_origin_to_square(offset[0], offset[1], peak_half);
@@ -973,7 +976,7 @@ mod tests {
             layout.offsets.iter().map(|o| o[0].hypot(o[1])).fold(0.0, f32::max)
         };
         for &half in &[90.0_f32, 110.0, 160.0, 260.0] {
-            for &dz in &[0.0_f32, 0.15, 0.40, 0.65] {
+            for &dz in &[0.0_f32, 0.15, 0.40, 0.65, 0.75] {
                 for n in 2..=14 {
                     let layout = |rotate| {
                         compute_icon_layout(
@@ -992,7 +995,7 @@ mod tests {
                         farthest(&rotated)
                     );
                     if n == 4 {
-                        // The unrotated ring, at no less than the unrotated size.
+                        // Four rotated icons fit on the unrotated ring at their full size.
                         for offset in &rotated.offsets {
                             let r = offset[0].hypot(offset[1]);
                             assert!(
@@ -1000,7 +1003,12 @@ mod tests {
                                 "rotated 4-zone icon off the unrotated ring (half={half} dz={dz}): {r} vs {reach}"
                             );
                         }
-                        assert!(rotated.base_side >= unrotated.base_side - 0.01);
+                        let full_side = (half * 0.70).clamp(64.0 * scale, 150.0 * scale);
+                        assert!(
+                            (rotated.base_side - full_side).abs() < 0.01,
+                            "rotated 4-zone icon not full size (half={half} dz={dz}): {} vs {full_side}",
+                            rotated.base_side
+                        );
                     }
                     // Any count but a multiple of four: the unrotated layout mirrored or turned.
                     if !n.is_multiple_of(4) {
