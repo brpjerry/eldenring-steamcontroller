@@ -37,7 +37,7 @@ defaults:
 
 jobs:
   test:
-    name: Unit tests and clippy
+    name: Format, unit tests, and clippy
     if: ${{ !inputs.skip-ci }}
     runs-on: windows-latest
     timeout-minutes: 30
@@ -50,9 +50,12 @@ jobs:
 
       - name: Install Rust toolchain
         run: |
-          rustup toolchain install stable --profile minimal --component clippy --target $env:RUST_TARGET
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt --target $env:RUST_TARGET
           rustup default stable
           rustc --version
+
+      - name: Check formatting
+        run: cargo fmt --all --check
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3

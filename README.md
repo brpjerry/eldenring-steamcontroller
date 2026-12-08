@@ -64,7 +64,7 @@ cargo build --release --locked --target x86_64-pc-windows-msvc -p er-steamcontro
 
 ## CI and Releases
 
-`.github/workflows/ci.yml` runs unit tests and clippy on Windows for every push to `main` and every pull request, and builds the packaged zip as a workflow artifact.
+`.github/workflows/ci.yml` runs `cargo fmt --check`, unit tests, and clippy on Windows for every push to `main` and every pull request, and builds the packaged zip as a workflow artifact.
 
 `.github/workflows/release.yml` publishes a GitHub Release with `er-steamcontroller-<version>-windows-x64.zip` and `SHA256SUMS`, using the shared preflight/publish workflows in [`brpjerry/workflows`](https://github.com/brpjerry/workflows). To release, bump `version` in the root `Cargo.toml`, merge, then tag the merged commit:
 
