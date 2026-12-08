@@ -137,7 +137,9 @@ pub const MOUSE_BUTTON_STATE_COUNT: i32 = 80;
 /// reads (`CSPad::index_digital_input` applies the same bounds).
 pub fn mouse_button_index(code: i32) -> Option<usize> {
     let index = code.checked_sub(MOUSE_BUTTON_CODE_BASE)?;
-    (1..=MOUSE_BUTTON_STATE_COUNT).contains(&index).then_some(index as usize)
+    (1..=MOUSE_BUTTON_STATE_COUNT)
+        .contains(&index)
+        .then_some(index as usize)
 }
 
 /// Diagnostics snapshot for the Page Up in-game settings panel.
@@ -355,7 +357,10 @@ pub enum ManualTest {
     /// Use the Quick Item at this compacted index.
     UseItem(usize),
     /// Equip the weapon instance with this `GaitemHandle` in the given hand.
-    Hardswap { gaitem_handle: u32, is_right_hand: bool },
+    Hardswap {
+        gaitem_handle: u32,
+        is_right_hand: bool,
+    },
 }
 
 /// Fewest frames a Diagnostics test press is held, whatever `min_cast_pulse_frames` is.
@@ -384,7 +389,10 @@ impl ManualPulse {
     /// a new press on its first frame. A call with no frames left, or while the game is not
     /// polling the pad, clears `pulse` and returns `None`.
     pub fn next_frame(pulse: &mut Option<Self>, allow_polling: bool) -> Option<CastIntent> {
-        let Some(running) = pulse.as_mut().filter(|p| p.frames_left > 0 && allow_polling) else {
+        let Some(running) = pulse
+            .as_mut()
+            .filter(|p| p.frames_left > 0 && allow_polling)
+        else {
             *pulse = None;
             return None;
         };
@@ -476,9 +484,9 @@ impl LiveHidState {
                 let claims = !is_owner
                     && self.active_target.as_ref().is_none_or(|owner| {
                         (is_triton_pid(src.product_id) && !is_triton_pid(owner.product_id))
-                            || self.last_report_at.is_none_or(|at| {
-                                now.duration_since(at) >= OWNER_SILENCE_TAKEOVER
-                            })
+                            || self
+                                .last_report_at
+                                .is_none_or(|at| now.duration_since(at) >= OWNER_SILENCE_TAKEOVER)
                     });
                 if !is_owner && !claims {
                     return HidEffect::None;
@@ -700,7 +708,10 @@ impl<H> HapticWriter<H> {
                     std::thread::sleep(HAPTIC_DOUBLE_PULSE_GAP);
                 }
                 let gain_db = haptic_strength_to_gain_db(req.strength, offset_db);
-                write(handle, &encode_triton_haptic_command(req.side, command, gain_db))
+                write(
+                    handle,
+                    &encode_triton_haptic_command(req.side, command, gain_db),
+                )
             },
         );
         match result {
@@ -824,13 +835,15 @@ impl SharedState {
         if !strength.is_finite() || strength <= MIN_HAPTIC_STRENGTH {
             return;
         }
-        let _ = self.haptic_tx.try_send(HapticMessage::Trigger(HapticRequest {
-            side,
-            event,
-            strength: strength.clamp(0.0, 1.0),
-            created_at: Instant::now(),
-            generation,
-        }));
+        let _ = self
+            .haptic_tx
+            .try_send(HapticMessage::Trigger(HapticRequest {
+                side,
+                event,
+                strength: strength.clamp(0.0, 1.0),
+                created_at: Instant::now(),
+                generation,
+            }));
     }
 
     /// Wakes the haptic writer thread to follow a change of the haptics setting or of the pad
@@ -878,7 +891,10 @@ mod tests {
         };
         ParsedReport::State(TouchpadState {
             connected: true,
-            pads: PerPad { left: pad, right: pad },
+            pads: PerPad {
+                left: pad,
+                right: pad,
+            },
             back_paddles: BackPaddles {
                 l4: true,
                 l5: true,
@@ -900,7 +916,10 @@ mod tests {
         let triton = device("a", PID_TRITON_WIRED);
         let mut hid = LiveHidState::default();
 
-        assert_eq!(hid.apply_report(&triton, ParsedReport::Ignored, t0), HidEffect::None);
+        assert_eq!(
+            hid.apply_report(&triton, ParsedReport::Ignored, t0),
+            HidEffect::None
+        );
         assert_eq!(
             hid.apply_report(&triton, ParsedReport::Wireless { connected: true }, t0),
             HidEffect::None
@@ -974,7 +993,10 @@ mod tests {
         for ms in (4..3000).step_by(4) {
             let now = t0 + Duration::from_millis(ms);
             assert_eq!(hid.apply_report(&b, untouched, now), HidEffect::None);
-            assert!(hid.state.pads.left.touched, "non-owner report leaked at {ms} ms");
+            assert!(
+                hid.state.pads.left.touched,
+                "non-owner report leaked at {ms} ms"
+            );
             assert_eq!(hid.apply_report(&a, held(7), now), HidEffect::None);
         }
         assert_eq!(owner_path(&hid), Some("a"));
@@ -984,7 +1006,10 @@ mod tests {
     #[test]
     fn triton_preempts_legacy_owner_but_not_the_reverse() {
         let t0 = Instant::now();
-        let (deck, triton) = (device("deck", PID_STEAM_DECK), device("triton", PID_TRITON_WIRED));
+        let (deck, triton) = (
+            device("deck", PID_STEAM_DECK),
+            device("triton", PID_TRITON_WIRED),
+        );
         let mut hid = LiveHidState::default();
 
         assert_eq!(hid.apply_report(&deck, held(1), t0), HidEffect::Probe);
@@ -1043,7 +1068,10 @@ mod tests {
     #[test]
     fn preempted_owner_reclaims_after_the_new_owner_goes_silent() {
         let t0 = Instant::now();
-        let (deck, triton) = (device("deck", PID_STEAM_DECK), device("triton", PID_TRITON_WIRED));
+        let (deck, triton) = (
+            device("deck", PID_STEAM_DECK),
+            device("triton", PID_TRITON_WIRED),
+        );
         let mut hid = LiveHidState::default();
         let _ = hid.apply_report(&deck, held(1), t0);
         let _ = hid.apply_report(&triton, held(2), t0);
@@ -1065,7 +1093,10 @@ mod tests {
     fn right_pad(right: PadSample) -> ParsedReport {
         ParsedReport::State(TouchpadState {
             connected: true,
-            pads: PerPad { left: PadSample::default(), right },
+            pads: PerPad {
+                left: PadSample::default(),
+                right,
+            },
             ..TouchpadState::default()
         })
     }
@@ -1111,7 +1142,14 @@ mod tests {
             }),
         ];
         // 4 spells with Slot 2 reserved for R2, no Quick Items or Hardswap weapons.
-        let wheels = plan_wheels(&cfg, WheelCounts { spells: 4, ..WheelCounts::default() }, true);
+        let wheels = plan_wheels(
+            &cfg,
+            WheelCounts {
+                spells: 4,
+                ..WheelCounts::default()
+            },
+            true,
+        );
         let mut fired_cases = Vec::new();
         for (case, handoff) in cases {
             let mut hid = LiveHidState::default();
@@ -1154,32 +1192,69 @@ mod tests {
         assert_eq!(hud.acting_slot(PadSide::Right, PadCategory::Spells), None);
 
         hud.active = Some((PadSide::Right, PadActionTarget::Spell(3)));
-        assert_eq!(hud.acting_slot(PadSide::Right, PadCategory::Spells), Some(3));
+        assert_eq!(
+            hud.acting_slot(PadSide::Right, PadCategory::Spells),
+            Some(3)
+        );
         assert_eq!(hud.acting_slot(PadSide::Left, PadCategory::Spells), None);
         // A Diagnostics test cast reports the Right pad whatever that pad's role is.
-        assert_eq!(hud.acting_slot(PadSide::Right, PadCategory::Consumables), None);
+        assert_eq!(
+            hud.acting_slot(PadSide::Right, PadCategory::Consumables),
+            None
+        );
 
-        let weapon = PadActionTarget::Hardswap { weapon_index: 2, is_right_hand: false };
+        let weapon = PadActionTarget::Hardswap {
+            weapon_index: 2,
+            is_right_hand: false,
+        };
         hud.active = Some((PadSide::Left, weapon));
-        assert_eq!(hud.acting_slot(PadSide::Left, PadCategory::Hardswaps), Some(2));
+        assert_eq!(
+            hud.acting_slot(PadSide::Left, PadCategory::Hardswaps),
+            Some(2)
+        );
         assert_eq!(hud.acting_slot(PadSide::Left, PadCategory::Spells), None);
     }
 
     /// A tick with a connected controller whose right pad is touched over a wheel zone.
     fn hud_tick() -> TickHud {
         let cfg = StateConfig::default();
-        let touching = PadSample { touched: true, y: -0.8, pressure: 0.3, ..PadSample::default() };
+        let touching = PadSample {
+            touched: true,
+            y: -0.8,
+            pressure: 0.3,
+            ..PadSample::default()
+        };
         TickHud {
             input: TouchpadState {
                 connected: true,
-                pads: PerPad { left: PadSample::default(), right: touching },
-                back_paddles: BackPaddles { r4: true, ..BackPaddles::default() },
+                pads: PerPad {
+                    left: PadSample::default(),
+                    right: touching,
+                },
+                back_paddles: BackPaddles {
+                    r4: true,
+                    ..BackPaddles::default()
+                },
                 raw_buttons: 0x40,
             },
-            hid: HidDiag { backend: "Wine-hidraw".into(), open_devices: 2, ..HidDiag::default() },
-            wheels: plan_wheels(&cfg, WheelCounts { spells: 4, ..WheelCounts::default() }, false),
+            hid: HidDiag {
+                backend: "Wine-hidraw".into(),
+                open_devices: 2,
+                ..HidDiag::default()
+            },
+            wheels: plan_wheels(
+                &cfg,
+                WheelCounts {
+                    spells: 4,
+                    ..WheelCounts::default()
+                },
+                false,
+            ),
             wheel_config: cfg,
-            peak_pressure: PerPad { left: 0.0, right: 0.7 },
+            peak_pressure: PerPad {
+                left: 0.0,
+                right: 0.7,
+            },
             goods_names_loaded: 11,
             weapon_names_loaded: 22,
             hardswap_ready: true,
@@ -1207,7 +1282,10 @@ mod tests {
         assert_eq!(snap.diag.back_paddles, input.back_paddles);
         assert_eq!(snap.diag.raw_buttons, 0x40);
         assert_eq!(&*snap.diag.hid.backend, "Wine-hidraw");
-        assert_eq!((snap.diag.goods_names_loaded, snap.diag.weapon_names_loaded), (11, 22));
+        assert_eq!(
+            (snap.diag.goods_names_loaded, snap.diag.weapon_names_loaded),
+            (11, 22)
+        );
         assert!(snap.diag.hardswap_ready);
         assert_eq!(snap.diag.hardswap_status, "Ready");
         assert_eq!(snap.diag.last_action_summary, "");
@@ -1235,10 +1313,16 @@ mod tests {
             active_quick_raw_slot: 7,
             right_weapon_id: 33_000_000,
             left_weapon_id: 34_000_000,
-            right_catalyst: CatalystCapabilities { can_sorcery: true, ..Default::default() },
+            right_catalyst: CatalystCapabilities {
+                can_sorcery: true,
+                ..Default::default()
+            },
             pad_states: sm.pads,
             charge_locked_pad: Some(PadSide::Right),
-            last_touch: PerPad { left: None, right: Some(touched_at) },
+            last_touch: PerPad {
+                left: None,
+                right: Some(touched_at),
+            },
             active: Some((PadSide::Right, PadActionTarget::Spell(0))),
             active_cast_charge_locked,
             charge_progress: 0.4,
@@ -1249,25 +1333,40 @@ mod tests {
 
         let snap = HudSnapshot::assemble(hud_tick(), Some(player(true)));
         assert!(snap.in_game);
-        assert_eq!((snap.current_fp, snap.max_fp, snap.unlocked_magic_slots), (80, 120, 9));
+        assert_eq!(
+            (snap.current_fp, snap.max_fp, snap.unlocked_magic_slots),
+            (80, 120, 9)
+        );
         assert_eq!((snap.active_raw_slot, snap.active_quick_raw_slot), (3, 7));
         let diag = &snap.diag;
-        assert_eq!((diag.right_weapon_id, diag.left_weapon_id), (33_000_000, 34_000_000));
+        assert_eq!(
+            (diag.right_weapon_id, diag.left_weapon_id),
+            (33_000_000, 34_000_000)
+        );
         assert!(diag.right_catalyst.can_sorcery && !diag.left_catalyst.can_sorcery);
         assert!(snap.pads.right.state.hovered_zone.is_some());
         assert_eq!(snap.pads.right.last_touch, Some(touched_at));
         assert!(snap.pads.right.charge_locked && !snap.pads.left.charge_locked);
-        assert_eq!(snap.acting_slot(PadSide::Right, PadCategory::Spells), Some(0));
+        assert_eq!(
+            snap.acting_slot(PadSide::Right, PadCategory::Spells),
+            Some(0)
+        );
         assert_eq!(snap.active_cast_charge_progress, 0.4);
         assert!(snap.diag.allow_polling);
-        assert_eq!(snap.diag.last_action_summary, "Glintstone Pebble (slot 1, R1)");
+        assert_eq!(
+            snap.diag.last_action_summary,
+            "Glintstone Pebble (slot 1, R1)"
+        );
 
         // Progress of a charge that is not the active cast's is not shown.
         let snap = HudSnapshot::assemble(hud_tick(), Some(player(false)));
         assert_eq!(snap.active_cast_charge_progress, 0.0);
 
         // No reader thread open: attached is derived from the HID status.
-        let no_reader = TickHud { hid: HidDiag::default(), ..hud_tick() };
+        let no_reader = TickHud {
+            hid: HidDiag::default(),
+            ..hud_tick()
+        };
         assert!(!HudSnapshot::assemble(no_reader, Some(player(false))).hid_attached);
     }
 
@@ -1277,7 +1376,10 @@ mod tests {
         let shared = SharedState::new(PathBuf::new(), ModConfig::default());
         assert!(!shared.hud().in_game);
 
-        let player = PlayerHud { current_fp: 80, ..PlayerHud::default() };
+        let player = PlayerHud {
+            current_fp: 80,
+            ..PlayerHud::default()
+        };
         shared.publish_hud(HudSnapshot::assemble(hud_tick(), Some(player)));
         let (held, again) = (shared.hud(), shared.hud());
         assert!(held.in_game);
@@ -1337,7 +1439,11 @@ mod tests {
         let target = PadActionTarget::Consumable(3);
         for (min_cast_pulse_frames, held) in [(0, 4), (4, 4), (9, 9)] {
             let frames = pulse_frames(Some(ManualPulse::new(target, min_cast_pulse_frames)));
-            assert_eq!(frames.len(), held, "min_cast_pulse_frames {min_cast_pulse_frames}");
+            assert_eq!(
+                frames.len(),
+                held,
+                "min_cast_pulse_frames {min_cast_pulse_frames}"
+            );
             for (frame, intent) in frames.into_iter().enumerate() {
                 let expected = CastIntent {
                     source_pad: PadSide::Right,
@@ -1373,12 +1479,25 @@ mod tests {
     #[test]
     fn reject_action_stops_the_source_of_the_action_and_leaves_the_other_running() {
         let cfg = StateConfig::default();
-        let wheels = plan_wheels(&cfg, WheelCounts { spells: 4, ..WheelCounts::default() }, false);
+        let wheels = plan_wheels(
+            &cfg,
+            WheelCounts {
+                spells: 4,
+                ..WheelCounts::default()
+            },
+            false,
+        );
         let clicking = TouchpadState {
             connected: true,
             pads: PerPad {
                 left: PadSample::default(),
-                right: PadSample { touched: true, clicked: true, y: -0.8, pressure: 1.0, x: 0.0 },
+                right: PadSample {
+                    touched: true,
+                    clicked: true,
+                    y: -0.8,
+                    pressure: 1.0,
+                    x: 0.0,
+                },
             },
             ..TouchpadState::default()
         };
@@ -1401,19 +1520,32 @@ mod tests {
         let mut pulse = armed;
         assert!(!reject_action(false, &mut sm, &mut pulse));
         assert_eq!(pulse, None);
-        assert!(step(&mut sm).is_some(), "a rejected test pulse must not cancel the pad's cast");
+        assert!(
+            step(&mut sm).is_some(),
+            "a rejected test pulse must not cancel the pad's cast"
+        );
 
         let mut pulse = armed;
         assert!(reject_action(true, &mut sm, &mut pulse));
-        assert_eq!(pulse, armed, "a rejected pad cast must not end a queued test pulse");
-        assert_eq!(step(&mut sm), None, "the click still held must not cast again");
+        assert_eq!(
+            pulse, armed,
+            "a rejected pad cast must not end a queued test pulse"
+        );
+        assert_eq!(
+            step(&mut sm),
+            None,
+            "the click still held must not cast again"
+        );
     }
 
     // Bugs caught: 0, False positives: 0
     #[test]
     fn owner_generation_changes_on_every_claim_and_release_only() {
         let t0 = Instant::now();
-        let (deck, triton) = (device("deck", PID_STEAM_DECK), device("triton", PID_TRITON_WIRED));
+        let (deck, triton) = (
+            device("deck", PID_STEAM_DECK),
+            device("triton", PID_TRITON_WIRED),
+        );
         let gone = ParsedReport::Wireless { connected: false };
         let mut hid = LiveHidState::default();
         let mut last = hid.owner_generation;
@@ -1455,7 +1587,10 @@ mod tests {
         assert_eq!(hid.frame_input(t0, &mut seen), TouchpadState::default());
         assert_eq!(seen, hid.owner_generation);
         assert_eq!(hid.frame_input(t0, &mut seen), hid.state);
-        assert_eq!(hid.frame_input(t0 + STALE_HID_TIMEOUT, &mut seen), hid.state);
+        assert_eq!(
+            hid.frame_input(t0 + STALE_HID_TIMEOUT, &mut seen),
+            hid.state
+        );
         let stale = t0 + STALE_HID_TIMEOUT + Duration::from_millis(1);
         assert_eq!(hid.frame_input(stale, &mut seen), TouchpadState::default());
         assert_eq!(seen, hid.owner_generation);
@@ -1484,18 +1619,23 @@ mod tests {
             now: Instant,
             cue: Option<HapticRequest>,
         ) {
-            self.writer.ensure(enabled, generation, owner, now, |target| {
-                self.opened.push(target.path.clone());
-                (!self.deny.contains(&target.path.as_str())).then(|| target.path.clone())
-            });
-            if let Some(cue) = cue {
-                let _ = self.writer.emit(&cue, || now, |handle, report| {
-                    if self.fail_writes {
-                        return Err("device gone".to_string());
-                    }
-                    self.written.push((handle.clone(), report.to_vec()));
-                    Ok(())
+            self.writer
+                .ensure(enabled, generation, owner, now, |target| {
+                    self.opened.push(target.path.clone());
+                    (!self.deny.contains(&target.path.as_str())).then(|| target.path.clone())
                 });
+            if let Some(cue) = cue {
+                let _ = self.writer.emit(
+                    &cue,
+                    || now,
+                    |handle, report| {
+                        if self.fail_writes {
+                            return Err("device gone".to_string());
+                        }
+                        self.written.push((handle.clone(), report.to_vec()));
+                        Ok(())
+                    },
+                );
             }
         }
 
@@ -1527,7 +1667,13 @@ mod tests {
 
         // A denied open is not retried while the same owner stays.
         h.wake(true, 1, Some(&a), t0, None);
-        h.wake(true, 1, Some(&a), t0, Some(cue(HapticEvent::CastClick, t0, Some(1))));
+        h.wake(
+            true,
+            1,
+            Some(&a),
+            t0,
+            Some(cue(HapticEvent::CastClick, t0, Some(1))),
+        );
         assert_eq!(h.opened, ["a"]);
         assert_eq!(h.status(), "Read-Only (write unavailable)");
         assert!(h.written.is_empty());
@@ -1563,7 +1709,13 @@ mod tests {
 
         // Disabling closes; enabling again retries a denied open.
         h.deny.clear();
-        h.wake(false, 1, Some(&a), t0, Some(cue(HapticEvent::CastClick, t0, None)));
+        h.wake(
+            false,
+            1,
+            Some(&a),
+            t0,
+            Some(cue(HapticEvent::CastClick, t0, None)),
+        );
         assert_eq!(h.status(), "Disabled (read-only)");
         assert!(h.written.is_empty());
         h.wake(true, 1, Some(&a), t0, None);
@@ -1572,7 +1724,13 @@ mod tests {
 
         // A cue that arrives after the owner was released, ahead of any control message, still
         // closes the handle and is not played.
-        h.wake(true, 2, None, t0, Some(cue(HapticEvent::CastClick, t0, None)));
+        h.wake(
+            true,
+            2,
+            None,
+            t0,
+            Some(cue(HapticEvent::CastClick, t0, None)),
+        );
         assert_eq!(h.status(), "Idle (waiting for controller)");
         assert!(h.written.is_empty());
 
@@ -1614,11 +1772,23 @@ mod tests {
 
         // An expired hover tick still retargets before it is dropped.
         let late = t0 + STALE_HOVER_TICK_MAX_AGE + Duration::from_millis(1);
-        h.wake(true, 3, Some(&c), late, Some(cue(HapticEvent::HoverTick, t0, Some(3))));
+        h.wake(
+            true,
+            3,
+            Some(&c),
+            late,
+            Some(cue(HapticEvent::HoverTick, t0, Some(3))),
+        );
         assert_eq!(h.opened, ["a", "b", "c"]);
         assert_eq!(h.written.len(), 3);
         let fresh = t0 + STALE_HOVER_TICK_MAX_AGE;
-        h.wake(true, 3, Some(&c), fresh, Some(cue(HapticEvent::HoverTick, t0, Some(3))));
+        h.wake(
+            true,
+            3,
+            Some(&c),
+            fresh,
+            Some(cue(HapticEvent::HoverTick, t0, Some(3))),
+        );
         assert_eq!(h.written.len(), 4);
     }
 
@@ -1635,9 +1805,15 @@ mod tests {
         // strength 1.0 (+3 dB) plus the event's offset, capped at +6 dB.
         for (event, reports) in [
             (HapticEvent::CastClick, vec![[0x82, 0x02, 2, 3]]),
-            (HapticEvent::ChargeLock, vec![[0x82, 0x02, 2, 3], [0x82, 0x02, 2, 6]]),
+            (
+                HapticEvent::ChargeLock,
+                vec![[0x82, 0x02, 2, 3], [0x82, 0x02, 2, 6]],
+            ),
             (HapticEvent::HoverTick, vec![[0x82, 0x02, 1, (-3i8) as u8]]),
-            (HapticEvent::BlockedSoft, vec![[0x82, 0x02, 1, (-7i8) as u8]]),
+            (
+                HapticEvent::BlockedSoft,
+                vec![[0x82, 0x02, 1, (-7i8) as u8]],
+            ),
         ] {
             h.written.clear();
             h.wake(true, 1, Some(&a), t0, Some(cue(event, t0, Some(1))));
@@ -1647,7 +1823,13 @@ mod tests {
         assert_eq!(h.writer.status(), (true, "Read-Write (Haptics OK)"));
 
         h.fail_writes = true;
-        h.wake(true, 1, Some(&a), t0, Some(cue(HapticEvent::CastClick, t0, Some(1))));
+        h.wake(
+            true,
+            1,
+            Some(&a),
+            t0,
+            Some(cue(HapticEvent::CastClick, t0, Some(1))),
+        );
         assert_eq!(h.writer.status(), (false, "Read-Only (write failed)"));
         h.wake(true, 1, Some(&a), t0 + HAPTIC_WRITE_RETRY_BACKOFF / 2, None);
         assert_eq!(h.opened, ["a"]);
@@ -1665,11 +1847,15 @@ mod tests {
         let mut writer = HapticWriter::default();
         writer.ensure(true, 1, Some(&a), t0, |_| Some(()));
         let click = cue(HapticEvent::CastClick, t0, Some(1));
-        let failed = writer.emit(&click, || clock.get(), |_, _| {
-            // The write blocks for a whole backoff period before it fails.
-            clock.set(t0 + HAPTIC_WRITE_RETRY_BACKOFF);
-            Err("timed out".to_string())
-        });
+        let failed = writer.emit(
+            &click,
+            || clock.get(),
+            |_, _| {
+                // The write blocks for a whole backoff period before it fails.
+                clock.set(t0 + HAPTIC_WRITE_RETRY_BACKOFF);
+                Err("timed out".to_string())
+            },
+        );
         assert!(failed.is_err());
 
         let mut opens = 0;
@@ -1679,10 +1865,16 @@ mod tests {
             Some(())
         });
         assert_eq!(opens, 0, "backoff measured from before the write");
-        writer.ensure(true, 1, Some(&a), after_write + HAPTIC_WRITE_RETRY_BACKOFF, |_| {
-            opens += 1;
-            Some(())
-        });
+        writer.ensure(
+            true,
+            1,
+            Some(&a),
+            after_write + HAPTIC_WRITE_RETRY_BACKOFF,
+            |_| {
+                opens += 1;
+                Some(())
+            },
+        );
         assert_eq!(opens, 1);
     }
 
@@ -1698,7 +1890,10 @@ mod tests {
             let _ = retry.record_failure("CreateFileW failed", t0);
             let delay = Duration::from_secs(secs);
             assert_eq!(retry.retry_after(), Some(t0 + delay), "{secs} s");
-            assert!(!retry.due(t0 + delay - Duration::from_millis(1)), "{secs} s");
+            assert!(
+                !retry.due(t0 + delay - Duration::from_millis(1)),
+                "{secs} s"
+            );
             assert!(retry.due(t0 + delay), "{secs} s");
         }
 

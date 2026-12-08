@@ -35,11 +35,10 @@ pub use state::{
     select_frame_haptic,
 };
 pub use triton::{
-    BackPaddle, BackPaddles, DEFAULT_HAPTIC_STRENGTH, HapticEvent, PID_STEAM_DECK,
-    PID_TRITON_PUCK, PID_TRITON_WIRED, ParsedReport, VALVE_VENDOR_ID,
-    encode_triton_haptic_command, frame_hid_output_report, haptic_strength_to_gain_db,
-    is_supported_valve_pid, is_triton_pid, is_triton_puck, parse_hidraw_uevent, parse_report,
-    report_id,
+    BackPaddle, BackPaddles, DEFAULT_HAPTIC_STRENGTH, HapticEvent, PID_STEAM_DECK, PID_TRITON_PUCK,
+    PID_TRITON_WIRED, ParsedReport, VALVE_VENDOR_ID, encode_triton_haptic_command,
+    frame_hid_output_report, haptic_strength_to_gain_db, is_supported_valve_pid, is_triton_pid,
+    is_triton_puck, parse_hidraw_uevent, parse_report, report_id,
 };
 pub use wheels::{
     DEFAULT_HARDSWAP_MAX_WEAPONS, DEFAULT_PRIMARY_PAD_MAX_HARDSWAPS, MAX_HARDSWAP_WEAPONS,

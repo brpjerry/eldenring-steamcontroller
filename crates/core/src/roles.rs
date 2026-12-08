@@ -329,14 +329,29 @@ mod tests {
     #[test]
     fn per_pad_indexes_by_side_and_both_lists_right_first() {
         let mut pads = PerPad::from_fn(PadSide::letter);
-        assert_eq!(pads, PerPad { left: "L", right: "R" });
+        assert_eq!(
+            pads,
+            PerPad {
+                left: "L",
+                right: "R"
+            }
+        );
         assert_eq!((pads[PadSide::Left], pads[PadSide::Right]), ("L", "R"));
         pads[PadSide::Left] = "x";
-        assert_eq!(pads, PerPad { left: "x", right: "R" });
+        assert_eq!(
+            pads,
+            PerPad {
+                left: "x",
+                right: "R"
+            }
+        );
 
         // Right first is the order the wheels are drawn and the settings list the pads in.
         assert_eq!(PadSide::BOTH, [PadSide::Right, PadSide::Left]);
-        assert_eq!(PadSide::BOTH.map(PadSide::other), [PadSide::Left, PadSide::Right]);
+        assert_eq!(
+            PadSide::BOTH.map(PadSide::other),
+            [PadSide::Left, PadSide::Right]
+        );
         assert_eq!(PadSide::BOTH.map(PadSide::label), ["Right", "Left"]);
     }
 
@@ -345,14 +360,20 @@ mod tests {
     fn preferred_pad_for_category_handles_primary_overflow_ties_and_absent_roles() {
         assert_eq!(
             preferred_pad_for_category(
-                PerPad { left: PadAssignment::SpellOverflow, right: PadAssignment::Spells },
+                PerPad {
+                    left: PadAssignment::SpellOverflow,
+                    right: PadAssignment::Spells
+                },
                 PadCategory::Spells
             ),
             Some(PadSide::Right)
         );
         assert_eq!(
             preferred_pad_for_category(
-                PerPad { left: PadAssignment::Spells, right: PadAssignment::SpellOverflow },
+                PerPad {
+                    left: PadAssignment::Spells,
+                    right: PadAssignment::SpellOverflow
+                },
                 PadCategory::Spells
             ),
             Some(PadSide::Left)
@@ -360,14 +381,20 @@ mod tests {
         // Duplicate primary or duplicate overflow breaks ties in favor of Right.
         assert_eq!(
             preferred_pad_for_category(
-                PerPad { left: PadAssignment::Spells, right: PadAssignment::Spells },
+                PerPad {
+                    left: PadAssignment::Spells,
+                    right: PadAssignment::Spells
+                },
                 PadCategory::Spells
             ),
             Some(PadSide::Right)
         );
         assert_eq!(
             preferred_pad_for_category(
-                PerPad { left: PadAssignment::SpellOverflow, right: PadAssignment::SpellOverflow },
+                PerPad {
+                    left: PadAssignment::SpellOverflow,
+                    right: PadAssignment::SpellOverflow
+                },
                 PadCategory::Spells
             ),
             Some(PadSide::Right)
@@ -375,14 +402,20 @@ mod tests {
         // Single-category pad wins regardless of side; absent category returns None.
         assert_eq!(
             preferred_pad_for_category(
-                PerPad { left: PadAssignment::Consumables, right: PadAssignment::Spells },
+                PerPad {
+                    left: PadAssignment::Consumables,
+                    right: PadAssignment::Spells
+                },
                 PadCategory::Consumables
             ),
             Some(PadSide::Left)
         );
         assert_eq!(
             preferred_pad_for_category(
-                PerPad { left: PadAssignment::Disabled, right: PadAssignment::Disabled },
+                PerPad {
+                    left: PadAssignment::Disabled,
+                    right: PadAssignment::Disabled
+                },
                 PadCategory::Spells
             ),
             None

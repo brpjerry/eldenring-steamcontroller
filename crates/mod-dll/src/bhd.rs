@@ -233,8 +233,8 @@ pub fn decrypt_bhd5(raw: &[u8], keys: &[RsaPublicKey]) -> Result<Vec<u8>, String
         let dec = decrypt_rsa_block(first_block, key).ok()?;
         dec.starts_with(b"BHD5").then_some((key, dec))
     });
-    let (key, first_dec) = matched
-        .ok_or_else(|| format!("none of {} RSA keys decrypted BHD5 header", keys.len()))?;
+    let (key, first_dec) =
+        matched.ok_or_else(|| format!("none of {} RSA keys decrypted BHD5 header", keys.len()))?;
 
     let mut out = Vec::with_capacity((1 + rest.len()) * RSA_PLAIN_BYTES);
     out.extend_from_slice(&first_dec);
@@ -248,9 +248,13 @@ fn decrypt_rsa_block(
     block: &[u8; RSA_BLOCK_BYTES],
     key: &RsaPublicKey,
 ) -> Result<[u8; RSA_PLAIN_BYTES], String> {
-    let bytes = BigUint::from_bytes_be(block).modpow(&key.e, &key.n).to_bytes_be();
+    let bytes = BigUint::from_bytes_be(block)
+        .modpow(&key.e, &key.n)
+        .to_bytes_be();
     if bytes.len() > RSA_BLOCK_BYTES {
-        return Err(format!("RSA decrypted block exceeded {RSA_BLOCK_BYTES} bytes"));
+        return Err(format!(
+            "RSA decrypted block exceeded {RSA_BLOCK_BYTES} bytes"
+        ));
     }
     let mut full = [0u8; RSA_BLOCK_BYTES];
     full[RSA_BLOCK_BYTES - bytes.len()..].copy_from_slice(&bytes);
@@ -336,7 +340,9 @@ impl Bhd5Archive {
                 let s = start as usize;
                 let e = end as usize;
                 if e > buf.len() || !(e - s).is_multiple_of(16) {
-                    return Err(format!("invalid AES range [{s}..{e}) for {padded}-byte entry"));
+                    return Err(format!(
+                        "invalid AES range [{s}..{e}) for {padded}-byte entry"
+                    ));
                 }
                 for block in buf[s..e].as_chunks_mut::<16>().0 {
                     cipher.decrypt_block(block.into());
@@ -407,13 +413,21 @@ fn parse_binder_entries(data: &[u8], magic: &[u8; 4]) -> Result<Vec<BinderEntry>
     // name offset's position, and the entry size.
     let layout = |format: u8| {
         let has = |flag: u8| format & flag != 0;
-        let offset_at = if has(BINDER_HAS_UNCOMPRESSED_SIZE) { 24 } else { 16 };
+        let offset_at = if has(BINDER_HAS_UNCOMPRESSED_SIZE) {
+            24
+        } else {
+            16
+        };
         let long_offsets = has(BINDER_LONG_OFFSETS);
-        let name_at = offset_at
-            + if long_offsets { 8 } else { 4 }
-            + 4 * usize::from(has(BINDER_HAS_IDS));
+        let name_at =
+            offset_at + if long_offsets { 8 } else { 4 } + 4 * usize::from(has(BINDER_HAS_IDS));
         let names = has(BINDER_HAS_NAMES);
-        (offset_at, long_offsets, names.then_some(name_at), name_at + 4 * usize::from(names))
+        (
+            offset_at,
+            long_offsets,
+            names.then_some(name_at),
+            name_at + 4 * usize::from(names),
+        )
     };
     let primary_fmt = if bit_big_endian {
         raw_format
@@ -726,8 +740,14 @@ mod tests {
     fn bhd5_hash64_matches_hashes_in_the_game_archive() {
         // Both hashes were found in the bucket table of a decrypted Elden Ring `Data0.bhd`,
         // looked up with an independent implementation of the hash.
-        assert_eq!(bhd5_hash64("/menu/low/00_solo.tpfbhd"), 0xd690_e7d4_eca7_9e3a);
-        assert_eq!(bhd5_hash64("/msg/engus/item.msgbnd.dcx"), 0xe76f_70e7_b171_07af);
+        assert_eq!(
+            bhd5_hash64("/menu/low/00_solo.tpfbhd"),
+            0xd690_e7d4_eca7_9e3a
+        );
+        assert_eq!(
+            bhd5_hash64("/msg/engus/item.msgbnd.dcx"),
+            0xe76f_70e7_b171_07af
+        );
     }
 
     // Bugs caught: 0, False positives: 0
@@ -882,8 +902,7 @@ mod tests {
         bhd[headers_off + 8..headers_off + 12].copy_from_slice(&32u32.to_le_bytes()); // padded
         bhd[headers_off + 12..headers_off + 16].copy_from_slice(&28u32.to_le_bytes()); // unpadded
         bhd[headers_off + 16..headers_off + 24].copy_from_slice(&0u64.to_le_bytes()); // file_off
-        bhd[headers_off + 32..headers_off + 40]
-            .copy_from_slice(&(aes_off as u64).to_le_bytes());
+        bhd[headers_off + 32..headers_off + 40].copy_from_slice(&(aes_off as u64).to_le_bytes());
         // AES table
         bhd[aes_off..aes_off + 16].copy_from_slice(&aes_key);
         bhd[aes_off + 16..aes_off + 20].copy_from_slice(&1u32.to_le_bytes());
@@ -891,11 +910,16 @@ mod tests {
         bhd[aes_off + 28..aes_off + 36].copy_from_slice(&32i64.to_le_bytes());
 
         // An AES range table cut short is an error, not a partial decryption.
-        let truncated = Bhd5Archive::parse(bhd[..bhd.len() - 4].to_vec()).expect("BHD5 should parse");
-        let entry = truncated.find_entry(target_path).expect("entry should be found");
-        assert!(truncated
-            .read_entry(&mut Cursor::new(encrypted_bdt.clone()), &entry)
-            .is_err());
+        let truncated =
+            Bhd5Archive::parse(bhd[..bhd.len() - 4].to_vec()).expect("BHD5 should parse");
+        let entry = truncated
+            .find_entry(target_path)
+            .expect("entry should be found");
+        assert!(
+            truncated
+                .read_entry(&mut Cursor::new(encrypted_bdt.clone()), &entry)
+                .is_err()
+        );
 
         let archive = Bhd5Archive::parse(bhd).expect("BHD5 should parse");
         let entry = archive
@@ -988,7 +1012,8 @@ mod tests {
         stream.extend_from_slice(pem(&n, &e).as_bytes());
         stream.extend_from_slice(&[0u8; 64]);
 
-        let keys = extract_rsa_keys_from_reader(Cursor::new(stream)).expect("PEM scan should succeed");
+        let keys =
+            extract_rsa_keys_from_reader(Cursor::new(stream)).expect("PEM scan should succeed");
         assert_eq!(keys.len(), 2);
         let decrypted = decrypt_bhd5(&ciphertext, &keys).expect("BHD5 should decrypt");
         assert_eq!(decrypted, plaintext);
@@ -1119,7 +1144,10 @@ mod tests {
         let er_entries = parse_bnd4(&er_bnd4).expect("Elden Ring 0x74 BND4 should parse");
         assert_eq!(er_entries.len(), 1);
         assert!(er_entries[0].name.ends_with("GoodsName.fmg"));
-        assert_eq!(parse_fmg(er_entries[0].data).expect("nested FMG"), parsed_fmg);
+        assert_eq!(
+            parse_fmg(er_entries[0].data).expect("nested FMG"),
+            parsed_fmg
+        );
 
         // Truncated/corrupt inputs return Err cleanly instead of panicking.
         assert!(parse_bnd4(&bnd4[..20]).is_err());

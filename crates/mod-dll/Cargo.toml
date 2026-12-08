@@ -3,6 +3,7 @@ name = "er-steamcontroller-mod"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 
 [lib]
 name = "er_steamcontroller"

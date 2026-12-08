@@ -108,7 +108,9 @@ impl Default for ModConfig {
 fn deserialize_state<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<StateConfig, D::Error> {
-    toml::Table::deserialize(deserializer)?.try_into().map_err(serde::de::Error::custom)
+    toml::Table::deserialize(deserializer)?
+        .try_into()
+        .map_err(serde::de::Error::custom)
 }
 
 /// Moves `table[old]` to `table[new]`, unless `new` is already set (the newer key wins) or the
@@ -146,11 +148,17 @@ fn migrate_legacy_keys(table: &mut toml::Table) {
         return;
     }
     let split_order = table.get("split_order").and_then(toml::Value::as_str);
-    let secondary_enabled = table.get("secondary_pad_enabled").and_then(toml::Value::as_bool);
+    let secondary_enabled = table
+        .get("secondary_pad_enabled")
+        .and_then(toml::Value::as_bool);
     if split_order.is_none() && secondary_enabled.is_none() {
         return;
     }
-    let secondary = if secondary_enabled.unwrap_or(true) { "SpellOverflow" } else { "Disabled" };
+    let secondary = if secondary_enabled.unwrap_or(true) {
+        "SpellOverflow"
+    } else {
+        "Disabled"
+    };
     let (right, left) = if split_order == Some("LeftFirst") {
         (secondary, "Spells")
     } else {
@@ -286,9 +294,18 @@ impl OverlayConfig {
     pub fn sanitize(&mut self) {
         let default = Self::default();
         let clamp = |value: &mut f32, min: f32, max: f32, nan: f32| {
-            *value = if value.is_nan() { nan } else { value.clamp(min, max) };
+            *value = if value.is_nan() {
+                nan
+            } else {
+                value.clamp(min, max)
+            };
         };
-        clamp(&mut self.pad_corner_ratio, 0.0, 0.5, default.pad_corner_ratio);
+        clamp(
+            &mut self.pad_corner_ratio,
+            0.0,
+            0.5,
+            default.pad_corner_ratio,
+        );
         clamp(&mut self.opacity, 0.0, 1.0, default.opacity);
         clamp(&mut self.center_opacity, 0.0, 1.0, default.center_opacity);
         clamp(
@@ -302,8 +319,14 @@ impl OverlayConfig {
             (&mut self.spell_anchor_y, default.spell_anchor_y),
             (&mut self.consumable_anchor_x, default.consumable_anchor_x),
             (&mut self.consumable_anchor_y, default.consumable_anchor_y),
-            (&mut self.right_weapon_anchor_x, default.right_weapon_anchor_x),
-            (&mut self.right_weapon_anchor_y, default.right_weapon_anchor_y),
+            (
+                &mut self.right_weapon_anchor_x,
+                default.right_weapon_anchor_x,
+            ),
+            (
+                &mut self.right_weapon_anchor_y,
+                default.right_weapon_anchor_y,
+            ),
             (&mut self.left_weapon_anchor_x, default.left_weapon_anchor_x),
             (&mut self.left_weapon_anchor_y, default.left_weapon_anchor_y),
             (&mut self.right_anchor_x, default.right_anchor_x),
@@ -362,8 +385,10 @@ mod i32_key_map {
         map: &BTreeMap<i32, String>,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
-        let string_map: BTreeMap<String, &str> =
-            map.iter().map(|(k, v)| (k.to_string(), v.as_str())).collect();
+        let string_map: BTreeMap<String, &str> = map
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.as_str()))
+            .collect();
         string_map.serialize(serializer)
     }
 
@@ -396,7 +421,10 @@ mod tests {
 
     #[track_caller]
     fn assert_close(actual: f32, expected: f32) {
-        assert!((actual - expected).abs() < 1e-6, "expected {expected}, got {actual}");
+        assert!(
+            (actual - expected).abs() < 1e-6,
+            "expected {expected}, got {actual}"
+        );
     }
 
     // Bugs caught: 0, False positives: 0
@@ -409,13 +437,25 @@ mod tests {
             right_anchor_y: 0.4,
             ..OverlayConfig::default()
         };
-        assert_eq!(overlay.pad_anchors(), PerPad { left: [0.1, 0.2], right: [0.3, 0.4] });
+        assert_eq!(
+            overlay.pad_anchors(),
+            PerPad {
+                left: [0.1, 0.2],
+                right: [0.3, 0.4]
+            }
+        );
 
         let [x, y] = overlay.pad_anchor_mut(PadSide::Left);
         (*x, *y) = (0.5, 0.6);
         let [x, y] = overlay.pad_anchor_mut(PadSide::Right);
         (*x, *y) = (0.7, 0.8);
-        assert_eq!(overlay.pad_anchors(), PerPad { left: [0.5, 0.6], right: [0.7, 0.8] });
+        assert_eq!(
+            overlay.pad_anchors(),
+            PerPad {
+                left: [0.5, 0.6],
+                right: [0.7, 0.8]
+            }
+        );
         assert_eq!((overlay.left_anchor_x, overlay.right_anchor_y), (0.5, 0.8));
     }
 
@@ -435,11 +475,23 @@ mod tests {
         };
         // The hand only matters to a Hardswaps wheel.
         for hand in [false, true] {
-            assert_eq!(overlay.category_anchor(PadCategory::Spells, hand), [0.11, 0.12]);
-            assert_eq!(overlay.category_anchor(PadCategory::Consumables, hand), [0.21, 0.22]);
+            assert_eq!(
+                overlay.category_anchor(PadCategory::Spells, hand),
+                [0.11, 0.12]
+            );
+            assert_eq!(
+                overlay.category_anchor(PadCategory::Consumables, hand),
+                [0.21, 0.22]
+            );
         }
-        assert_eq!(overlay.category_anchor(PadCategory::Hardswaps, true), [0.31, 0.32]);
-        assert_eq!(overlay.category_anchor(PadCategory::Hardswaps, false), [0.41, 0.42]);
+        assert_eq!(
+            overlay.category_anchor(PadCategory::Hardswaps, true),
+            [0.31, 0.32]
+        );
+        assert_eq!(
+            overlay.category_anchor(PadCategory::Hardswaps, false),
+            [0.41, 0.42]
+        );
     }
 
     // Bugs caught: 0, False positives: 0
@@ -494,7 +546,10 @@ mod tests {
         )
         .expect("out-of-range values should load");
         assert_eq!(high.state.primary_pad_max_spells, MAX_PRIMARY_PAD_SPELLS);
-        assert_eq!(high.state.primary_pad_max_consumables, MAX_PRIMARY_PAD_CONSUMABLES);
+        assert_eq!(
+            high.state.primary_pad_max_consumables,
+            MAX_PRIMARY_PAD_CONSUMABLES
+        );
         assert_eq!(high.state.hardswap_max_weapons, MAX_HARDSWAP_WEAPONS);
         assert_eq!(high.state.primary_pad_max_hardswaps, MAX_HARDSWAP_WEAPONS);
         assert_close(high.state.center_deadzone, 0.75);
@@ -600,7 +655,10 @@ mod tests {
         assert_close(size, default.wheel_radius_px);
         let default_anchors = saved_table(&ModConfig::default());
         for (key, anchor) in ANCHOR_KEYS.iter().zip(anchors) {
-            assert_close(anchor, default_anchors["overlay"][*key].as_float().unwrap() as f32);
+            assert_close(
+                anchor,
+                default_anchors["overlay"][*key].as_float().unwrap() as f32,
+            );
         }
     }
 
@@ -650,11 +708,8 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let dir = std::env::temp_dir().join(format!(
-            "er_sc_test_{tag}_{}_{}",
-            std::process::id(),
-            nanos
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("er_sc_test_{tag}_{}_{}", std::process::id(), nanos));
         fs::create_dir(&dir).expect("should create fresh test dir");
         dir
     }
@@ -783,7 +838,10 @@ mod tests {
         let default_overlay = defaults["overlay"].as_table().expect("overlay table");
         for key in default_overlay.keys() {
             let mut file = custom.clone();
-            file["overlay"].as_table_mut().expect("overlay table").remove(key);
+            file["overlay"]
+                .as_table_mut()
+                .expect("overlay table")
+                .remove(key);
             let mut expected = custom.clone();
             expected["overlay"]
                 .as_table_mut()
@@ -809,7 +867,10 @@ mod tests {
             "unknown_date".to_string(),
             toml::Value::Datetime("1979-05-27T07:32:00Z".parse().expect("valid datetime")),
         );
-        file.insert("unknown_table".to_string(), toml::Value::Table(custom.clone()));
+        file.insert(
+            "unknown_table".to_string(),
+            toml::Value::Table(custom.clone()),
+        );
         file["overlay"]
             .as_table_mut()
             .expect("overlay table")
@@ -847,10 +908,16 @@ mod tests {
             ] {
                 assert!(pretty.contains(table), "missing {table} in:\n{pretty}");
             }
-            assert_eq!(ModConfig::from_toml_str(&pretty).expect("saved text should load"), cfg);
+            assert_eq!(
+                ModConfig::from_toml_str(&pretty).expect("saved text should load"),
+                cfg
+            );
 
             cfg.save(&path).expect("save should succeed");
-            assert_eq!(ModConfig::load_or_create(&path).expect("saved file should load"), cfg);
+            assert_eq!(
+                ModConfig::load_or_create(&path).expect("saved file should load"),
+                cfg
+            );
         }
         let _ = fs::remove_dir_all(&dir);
     }
@@ -865,7 +932,8 @@ mod tests {
         let mut cfg = ModConfig::default();
         cfg.state.primary_pad_max_spells = 7;
         Arc::make_mut(&mut cfg.custom_item_names).insert(1014, "Crimson Estus".to_string());
-        cfg.save(&path).expect("save over an existing file should succeed");
+        cfg.save(&path)
+            .expect("save over an existing file should succeed");
 
         let reloaded = ModConfig::load_or_create(&path).expect("saved config should load");
         assert_eq!(reloaded.cast_hand, CastHand::Auto);
@@ -878,7 +946,10 @@ mod tests {
             .expect("test dir should be readable")
             .map(|e| e.expect("dir entry").file_name())
             .collect();
-        assert_eq!(entries, [std::ffi::OsString::from("er-steamcontroller.toml")]);
+        assert_eq!(
+            entries,
+            [std::ffi::OsString::from("er-steamcontroller.toml")]
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -937,10 +1008,9 @@ mod tests {
         assert!(!m1.state.rotate_consumable_zones_half_step);
 
         // LeftFirst + secondary enabled -> Left = Spells, Right = SpellOverflow.
-        let m2 = ModConfig::from_toml_str(
-            "split_order = \"LeftFirst\"\nsecondary_pad_enabled = true\n",
-        )
-        .expect("legacy left-first enabled should parse");
+        let m2 =
+            ModConfig::from_toml_str("split_order = \"LeftFirst\"\nsecondary_pad_enabled = true\n")
+                .expect("legacy left-first enabled should parse");
         assert_eq!(m2.state.left_pad_assignment, PadAssignment::Spells);
         assert_eq!(m2.state.right_pad_assignment, PadAssignment::SpellOverflow);
 
@@ -1035,7 +1105,10 @@ mod tests {
         let res = ModConfig::load_or_create(&tmp);
         assert!(res.is_err(), "malformed TOML should return Err");
         let on_disk = fs::read_to_string(&tmp).expect("file should still exist");
-        assert_eq!(on_disk, bad_toml, "malformed config file must not be overwritten");
+        assert_eq!(
+            on_disk, bad_toml,
+            "malformed config file must not be overwritten"
+        );
         let _ = fs::remove_file(&tmp);
     }
 
@@ -1098,7 +1171,10 @@ mod tests {
         let def = ModConfig::default();
         assert_eq!(def.state.hardswap_hand, HardswapHand::RightActive);
         assert_eq!(def.state.hardswap_max_weapons, DEFAULT_HARDSWAP_MAX_WEAPONS);
-        assert_eq!(def.state.primary_pad_max_hardswaps, DEFAULT_PRIMARY_PAD_MAX_HARDSWAPS);
+        assert_eq!(
+            def.state.primary_pad_max_hardswaps,
+            DEFAULT_PRIMARY_PAD_MAX_HARDSWAPS
+        );
         assert!(!def.state.rotate_hardswap_zones_half_step);
         assert_close(def.overlay.right_weapon_anchor_x, 0.146);
         assert_close(def.overlay.right_weapon_anchor_y, 0.841);
@@ -1120,7 +1196,10 @@ mod tests {
         )
         .expect("Hardswaps TOML config should parse cleanly");
         assert_eq!(custom.state.right_pad_assignment, PadAssignment::Hardswaps);
-        assert_eq!(custom.state.left_pad_assignment, PadAssignment::HardswapOverflow);
+        assert_eq!(
+            custom.state.left_pad_assignment,
+            PadAssignment::HardswapOverflow
+        );
         assert_eq!(custom.state.hardswap_hand, HardswapHand::MatchPad);
         assert_eq!(custom.state.hardswap_max_weapons, 8);
         assert_eq!(custom.state.primary_pad_max_hardswaps, 5);

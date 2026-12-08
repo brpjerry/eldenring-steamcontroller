@@ -55,18 +55,43 @@ Build and run unit tests:
 Output:
 - `target/x86_64-pc-windows-msvc/release/er_steamcontroller.dll`
 
+From a Git checkout on Windows, build the DLL and create a snapshot zip in `dist/` (packaging needs [`cargo-about`](https://github.com/EmbarkStudios/cargo-about) for the bundled `THIRD_PARTY_LICENSES.txt`: `cargo install --locked cargo-about`):
+```powershell
+cargo test --workspace --locked
+if ($LASTEXITCODE -eq 0) {
+    cargo build --release --locked --target x86_64-pc-windows-msvc -p er-steamcontroller-mod
+    if ($LASTEXITCODE -eq 0) { ./scripts/package.ps1 -Snapshot }
+}
+```
+
+The snapshot filename and its `source-revision` entry record the checkout's `HEAD`; packaging with uncommitted changes adds `-dirty` to both. Build and package from a clean commit when sharing a snapshot so the revision identifies its source.
+
+## CI and Releases
+
+`.github/workflows/ci.yml` runs rustfmt, unit tests, and clippy on Windows for every push to `main` and every pull request, and builds the packaged zip as a workflow artifact. `cargo fmt` doesn't see modules declared through `shared_modules!`, so CI also runs `rustfmt --edition 2024 --check` on every file under `crates/`; run the same locally before pushing.
+
+`.github/workflows/release.yml` publishes a GitHub Release with `er-steamcontroller-<version>-windows-x64.zip` and `SHA256SUMS`, using the shared preflight/publish workflows in [`brpjerry/workflows`](https://github.com/brpjerry/workflows). To release, bump `version` in the root `Cargo.toml` and run `cargo update --workspace`, commit both `Cargo.toml` and `Cargo.lock`, merge, then tag the merged commit:
+
+```sh
+git tag -a vX.Y.Z -m "vX.Y.Z" && git push origin vX.Y.Z
+```
+
+Preflight checks that the tag matches the Cargo workspace version. Minor and patch tags skip re-running tests when CI already passed on that commit (or its merged PR); major tags and prereleases (`vX.Y.Z-rc.N`) always run them, and dispatching `release.yml` with `run-ci=true` forces them. Optional notes go in `release-notes/vX.Y.Z.md`; otherwise GitHub generates them.
+
 ## Steam Input Configuration
 
 In Steam's Controller Layout for **ELDEN RING**, set both **Left Trackpad** and **Right Trackpad** behaviors to **None** (and disable Steam Input's trackpad click haptics if enabled) so Steam Input does not send conflicting inputs or double-click haptics while the mod's aligned Triton haptics drive the trackpads. All sticks, triggers, face buttons, gyro, and rear paddles continue working through Steam Input normally. If you enable **Split Sprint / Dodge**, leave your chosen sprint rear paddle (default `R5`) **Unbound** in Steam Input so Steam does not duplicate the press; the mod reads the rear paddle directly over HID.
 
 ## Mod Engine 3 (`me3`) Setup
 
-Add the built DLL to your `me3` profile (e.g., `~/.config/me3/profiles/eldenring-default.me3`):
+Download `er-steamcontroller-<version>-windows-x64.zip` from [Releases](https://github.com/brpjerry/eldenring-steamcontroller/releases) and extract it into an `eldenring-mods/` folder beside your `me3` profile (e.g. `~/.config/me3/profiles/` on Linux, `%LOCALAPPDATA%\garyttierney\me3\config\profiles\` on Windows), so the DLL ends up at `eldenring-mods/er-steamcontroller/er_steamcontroller.dll`. Then add it to the profile (e.g. `eldenring-default.me3`); relative paths resolve from the profile's folder:
 
 ```toml
 [[natives]]
-path = "/path/to/eldenring-steamcontroller/target/x86_64-pc-windows-msvc/release/er_steamcontroller.dll"
+path = "eldenring-mods/er-steamcontroller/er_steamcontroller.dll"
 ```
+
+If you build from source instead, point `path` at the absolute path of `target/x86_64-pc-windows-msvc/release/er_steamcontroller.dll` in your checkout, or copy the DLL into that folder.
 
 Launch Elden Ring through `me3` as usual—no extra helper process needed.
 

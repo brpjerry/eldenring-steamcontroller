@@ -333,13 +333,22 @@ mod tests {
         let counts = merge_item_names(&bnd4, &mut names).expect("BND4 FMG merge should succeed");
         assert_eq!(counts, (4, 1));
         let (merged, weapons) = names;
-        assert_eq!(merged.get(&1000).map(String::as_str), Some("DLC02 Override"));
+        assert_eq!(
+            merged.get(&1000).map(String::as_str),
+            Some("DLC02 Override")
+        );
         assert_eq!(
             merged.get(&1050).map(String::as_str),
             Some("Flask of Cerulean Tears")
         );
-        assert_eq!(merged.get(&2000).map(String::as_str), Some("Hefty Fire Pot"));
-        assert_eq!(merged.get(&3000).map(String::as_str), Some("Earlier Binder Only"));
+        assert_eq!(
+            merged.get(&2000).map(String::as_str),
+            Some("Hefty Fire Pot")
+        );
+        assert_eq!(
+            merged.get(&3000).map(String::as_str),
+            Some("Earlier Binder Only")
+        );
         assert_eq!(weapons.len(), 1);
         assert_eq!(weapons.get(&1000).map(String::as_str), Some("Wrong Table"));
 
@@ -362,7 +371,10 @@ mod tests {
         // What the two worker threads rely on: one parsed index, a file cursor each.
         let (index_a, mut bdt_a) = files.open_data0().expect("open Data0");
         let (index_b, mut bdt_b) = files.open_data0().expect("open Data0 again");
-        assert!(std::ptr::eq(index_a, index_b), "Data0.bhd must be parsed once");
+        assert!(
+            std::ptr::eq(index_a, index_b),
+            "Data0.bhd must be parsed once"
+        );
         bdt_a.seek(SeekFrom::Start(4096)).expect("seek");
         assert_eq!(bdt_b.stream_position().expect("position"), 0);
 
@@ -397,7 +409,11 @@ mod tests {
             (6000, "Catch Flame"),
             (2004320, "Rellana's Twin Moons"),
         ] {
-            assert_eq!(goods.get(&id).map(String::as_str), Some(spell), "spell {id}");
+            assert_eq!(
+                goods.get(&id).map(String::as_str),
+                Some(spell),
+                "spell {id}"
+            );
         }
         assert!(
             weapons.values().any(|v| v == "Milady"),

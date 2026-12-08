@@ -303,8 +303,13 @@ fn parse_triton_pads(buttons: u32, data: &[u8], pad_offset: usize) -> ParsedRepo
     let right_clicked = (buttons & TRITON_RIGHT_TOUCHPAD_CLICK) != 0;
 
     let left = PadSample::from_hid_raw(left_touched, left_clicked, left_x, left_y, left_pressure);
-    let right =
-        PadSample::from_hid_raw(right_touched, right_clicked, right_x, right_y, right_pressure);
+    let right = PadSample::from_hid_raw(
+        right_touched,
+        right_clicked,
+        right_x,
+        right_y,
+        right_pressure,
+    );
 
     ParsedReport::State(TouchpadState {
         connected: true,
@@ -385,8 +390,18 @@ fn parse_legacy_valve_report(data: &[u8]) -> ParsedReport {
     ParsedReport::State(TouchpadState {
         connected: true,
         pads: PerPad {
-            left: pad(LEGACY_LEFT_PAD_TOUCH, LEGACY_LEFT_PAD_CLICK, 16, left_pressure),
-            right: pad(LEGACY_RIGHT_PAD_TOUCH, LEGACY_RIGHT_PAD_CLICK, 20, right_pressure),
+            left: pad(
+                LEGACY_LEFT_PAD_TOUCH,
+                LEGACY_LEFT_PAD_CLICK,
+                16,
+                left_pressure,
+            ),
+            right: pad(
+                LEGACY_RIGHT_PAD_TOUCH,
+                LEGACY_RIGHT_PAD_CLICK,
+                20,
+                right_pressure,
+            ),
         },
         back_paddles,
         raw_buttons: buttons_lo,
@@ -590,17 +605,27 @@ mod tests {
             pkt[58..60].copy_from_slice(&(32768u16).to_le_bytes());
             pkt
         };
-        for (pid, report_type, pressures) in
-            [(PID_SC1_DONGLE, 1, [0.0, 0.0]), (PID_STEAM_DECK, 9, [0.5, 1.0])]
-        {
+        for (pid, report_type, pressures) in [
+            (PID_SC1_DONGLE, 1, [0.0, 0.0]),
+            (PID_STEAM_DECK, 9, [0.5, 1.0]),
+        ] {
             match parse_report(pid, &legacy(report_type)) {
-                ParsedReport::State(TouchpadState { pads: PerPad { left, right }, .. }) => {
+                ParsedReport::State(TouchpadState {
+                    pads: PerPad { left, right },
+                    ..
+                }) => {
                     assert!(left.touched && left.clicked, "type {report_type}");
                     assert!(right.touched && !right.clicked, "type {report_type}");
                     assert!((left.x - 0.5).abs() < 1e-3 && (left.y - 0.5).abs() < 1e-3);
                     assert!((right.x + 1.0).abs() < 1e-3 && right.y < -0.99);
-                    assert!((left.pressure - pressures[0]).abs() < 1e-3, "type {report_type}");
-                    assert!((right.pressure - pressures[1]).abs() < 1e-3, "type {report_type}");
+                    assert!(
+                        (left.pressure - pressures[0]).abs() < 1e-3,
+                        "type {report_type}"
+                    );
+                    assert!(
+                        (right.pressure - pressures[1]).abs() < 1e-3,
+                        "type {report_type}"
+                    );
                 }
                 other => panic!("expected State for type {report_type}, got {other:?}"),
             }
@@ -610,15 +635,24 @@ mod tests {
         let mut right_click = legacy(1);
         right_click[8..12].copy_from_slice(&(1u32 << 18).to_le_bytes());
         match parse_report(PID_SC1_DONGLE, &right_click) {
-            ParsedReport::State(TouchpadState { pads: PerPad { left, right }, .. }) => {
+            ParsedReport::State(TouchpadState {
+                pads: PerPad { left, right },
+                ..
+            }) => {
                 assert!(right.clicked && !right.touched && !left.clicked && !left.touched);
             }
             other => panic!("expected SC1 State, got {other:?}"),
         }
 
         // Truncated state reports and legacy wireless notifications.
-        assert_eq!(parse_report(PID_STEAM_DECK, &legacy(9)[..59]), ParsedReport::Ignored);
-        assert_eq!(parse_report(PID_SC1_DONGLE, &legacy(1)[..23]), ParsedReport::Ignored);
+        assert_eq!(
+            parse_report(PID_STEAM_DECK, &legacy(9)[..59]),
+            ParsedReport::Ignored
+        );
+        assert_eq!(
+            parse_report(PID_SC1_DONGLE, &legacy(1)[..23]),
+            ParsedReport::Ignored
+        );
         assert_eq!(
             parse_report(PID_SC1_DONGLE, &[0x01, 0x00, 3, 1, 2]),
             ParsedReport::Wireless { connected: true }
@@ -645,7 +679,10 @@ mod tests {
         pkt[24..26].copy_from_slice(&(16384u16).to_le_bytes());
 
         match parse_report(PID_TRITON_PUCK, &pkt) {
-            ParsedReport::State(TouchpadState { pads: PerPad { left, .. }, .. }) => {
+            ParsedReport::State(TouchpadState {
+                pads: PerPad { left, .. },
+                ..
+            }) => {
                 assert!(left.touched);
                 assert!(left.clicked);
                 assert!(left.x.abs() < 0.001);
@@ -668,7 +705,10 @@ mod tests {
         pkt[27..29].copy_from_slice(&(32767i16).to_le_bytes()); // North -> y = -1.0
 
         match parse_report(PID_TRITON_PUCK, &pkt) {
-            ParsedReport::State(TouchpadState { pads: PerPad { right, .. }, .. }) => {
+            ParsedReport::State(TouchpadState {
+                pads: PerPad { right, .. },
+                ..
+            }) => {
                 assert!(right.touched);
                 assert!(right.y < -0.99);
             }
@@ -693,7 +733,10 @@ mod tests {
         let tick = TRITON_HAPTIC_CMD_TICK;
         assert_eq!(HapticEvent::CastClick.triton_commands(), [(click, 0)]);
         // The charge lock is a double click, the second one firmer.
-        assert_eq!(HapticEvent::ChargeLock.triton_commands(), [(click, 0), (click, 3)]);
+        assert_eq!(
+            HapticEvent::ChargeLock.triton_commands(),
+            [(click, 0), (click, 3)]
+        );
         assert_eq!(HapticEvent::HoverTick.triton_commands(), [(tick, -6)]);
         assert_eq!(HapticEvent::BlockedSoft.triton_commands(), [(tick, -10)]);
     }

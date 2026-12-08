@@ -237,15 +237,30 @@ mod tests {
     use super::*;
 
     fn staff() -> CatalystCapabilities {
-        CatalystCapabilities::from_weapon_param(true, false, false, CatalystCapabilities::WEP_TYPE_STAFF)
+        CatalystCapabilities::from_weapon_param(
+            true,
+            false,
+            false,
+            CatalystCapabilities::WEP_TYPE_STAFF,
+        )
     }
 
     fn seal() -> CatalystCapabilities {
-        CatalystCapabilities::from_weapon_param(false, true, false, CatalystCapabilities::WEP_TYPE_SEAL)
+        CatalystCapabilities::from_weapon_param(
+            false,
+            true,
+            false,
+            CatalystCapabilities::WEP_TYPE_SEAL,
+        )
     }
 
     fn dual_staff() -> CatalystCapabilities {
-        CatalystCapabilities::from_weapon_param(true, true, false, CatalystCapabilities::WEP_TYPE_STAFF)
+        CatalystCapabilities::from_weapon_param(
+            true,
+            true,
+            false,
+            CatalystCapabilities::WEP_TYPE_STAFF,
+        )
     }
 
     fn carian_sorcery_sword() -> CatalystCapabilities {
@@ -271,20 +286,40 @@ mod tests {
     #[test]
     fn auto_int_fth_staff_right_seal_left_picks_matching_hand() {
         assert_eq!(
-            auto(SpellSchool::Sorcery, WeaponStance::OneHanded, staff(), seal()),
+            auto(
+                SpellSchool::Sorcery,
+                WeaponStance::OneHanded,
+                staff(),
+                seal()
+            ),
             Some(CastButton::RightLight)
         );
         assert_eq!(
-            auto(SpellSchool::Incantation, WeaponStance::OneHanded, staff(), seal()),
+            auto(
+                SpellSchool::Incantation,
+                WeaponStance::OneHanded,
+                staff(),
+                seal()
+            ),
             Some(CastButton::LeftLight)
         );
         // Reversed hands (Seal Right, Staff Left)
         assert_eq!(
-            auto(SpellSchool::Sorcery, WeaponStance::OneHanded, seal(), staff()),
+            auto(
+                SpellSchool::Sorcery,
+                WeaponStance::OneHanded,
+                seal(),
+                staff()
+            ),
             Some(CastButton::LeftLight)
         );
         assert_eq!(
-            auto(SpellSchool::Incantation, WeaponStance::OneHanded, seal(), staff()),
+            auto(
+                SpellSchool::Incantation,
+                WeaponStance::OneHanded,
+                seal(),
+                staff()
+            ),
             Some(CastButton::RightLight)
         );
     }
@@ -306,11 +341,21 @@ mod tests {
         );
         // Staff of the Great Beyond in Left hand only -> L1 for both schools
         assert_eq!(
-            auto(SpellSchool::Sorcery, WeaponStance::OneHanded, plain_sword(), dual_staff()),
+            auto(
+                SpellSchool::Sorcery,
+                WeaponStance::OneHanded,
+                plain_sword(),
+                dual_staff()
+            ),
             Some(CastButton::LeftLight)
         );
         assert_eq!(
-            auto(SpellSchool::Incantation, WeaponStance::OneHanded, plain_sword(), dual_staff()),
+            auto(
+                SpellSchool::Incantation,
+                WeaponStance::OneHanded,
+                plain_sword(),
+                dual_staff()
+            ),
             Some(CastButton::LeftLight)
         );
     }
@@ -328,12 +373,22 @@ mod tests {
         );
         // Incantation still goes to Seal in Left hand (L1)
         assert_eq!(
-            auto(SpellSchool::Incantation, WeaponStance::OneHanded, css, seal()),
+            auto(
+                SpellSchool::Incantation,
+                WeaponStance::OneHanded,
+                css,
+                seal()
+            ),
             Some(CastButton::LeftLight)
         );
         // Left hand 1H -> L2 (Skill)
         assert_eq!(
-            auto(SpellSchool::Sorcery, WeaponStance::OneHanded, plain_sword(), css),
+            auto(
+                SpellSchool::Sorcery,
+                WeaponStance::OneHanded,
+                plain_sword(),
+                css
+            ),
             Some(CastButton::LeftSkill)
         );
         // Explicit Right override with weapon catalyst still injects R2 instead of thrusting R1
@@ -355,21 +410,41 @@ mod tests {
     fn two_handing_ignores_sheathed_hand_and_maps_left_2h_to_right_attacks() {
         // Two-handing right staff -> left seal is sheathed, so incantation skips instead of blocking
         assert_eq!(
-            auto(SpellSchool::Sorcery, WeaponStance::TwoHandRight, staff(), seal()),
+            auto(
+                SpellSchool::Sorcery,
+                WeaponStance::TwoHandRight,
+                staff(),
+                seal()
+            ),
             Some(CastButton::RightLight)
         );
         assert_eq!(
-            auto(SpellSchool::Incantation, WeaponStance::TwoHandRight, staff(), seal()),
+            auto(
+                SpellSchool::Incantation,
+                WeaponStance::TwoHandRight,
+                staff(),
+                seal()
+            ),
             None
         );
 
         // Two-handing left seal (or left seal drawn on Torrent) -> casts via R1, right staff sheathed
         assert_eq!(
-            auto(SpellSchool::Incantation, WeaponStance::TwoHandLeft, staff(), seal()),
+            auto(
+                SpellSchool::Incantation,
+                WeaponStance::TwoHandLeft,
+                staff(),
+                seal()
+            ),
             Some(CastButton::RightLight)
         );
         assert_eq!(
-            auto(SpellSchool::Sorcery, WeaponStance::TwoHandLeft, staff(), seal()),
+            auto(
+                SpellSchool::Sorcery,
+                WeaponStance::TwoHandLeft,
+                staff(),
+                seal()
+            ),
             None
         );
 
@@ -389,11 +464,21 @@ mod tests {
     #[test]
     fn auto_returns_none_when_no_matching_catalyst_is_active() {
         assert_eq!(
-            auto(SpellSchool::Sorcery, WeaponStance::OneHanded, plain_sword(), seal()),
+            auto(
+                SpellSchool::Sorcery,
+                WeaponStance::OneHanded,
+                plain_sword(),
+                seal()
+            ),
             None
         );
         assert_eq!(
-            auto(SpellSchool::Incantation, WeaponStance::OneHanded, plain_sword(), plain_sword()),
+            auto(
+                SpellSchool::Incantation,
+                WeaponStance::OneHanded,
+                plain_sword(),
+                plain_sword()
+            ),
             None
         );
     }
@@ -491,7 +576,12 @@ mod tests {
 
         // SpellSchool::Other in Auto mode matches any active catalyst (prefers Right).
         assert_eq!(
-            auto(SpellSchool::Other, WeaponStance::OneHanded, plain_sword(), seal()),
+            auto(
+                SpellSchool::Other,
+                WeaponStance::OneHanded,
+                plain_sword(),
+                seal()
+            ),
             Some(CastButton::LeftLight)
         );
     }

@@ -5,8 +5,8 @@
 //! button presses are processed natively by the engine on the same frame.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use eldenring::cs::{
@@ -17,8 +17,8 @@ use eldenring::cs::{
 use eldenring::fd4::{FD4PadManager, FD4TaskData};
 use er_sc_core::{
     CastButton, CastIntent, CastStateMachine, CatalystCapabilities, FrameHapticInput,
-    HeavySlot2Controller, HeavySlot2Input, PadActionTarget, PadCategory, PadSide, PadWheel,
-    PerPad, Slot1LockController, Slot1LockInput, SprintDodgeAction, SprintDodgeController,
+    HeavySlot2Controller, HeavySlot2Input, PadActionTarget, PadCategory, PadSide, PadWheel, PerPad,
+    Slot1LockController, Slot1LockInput, SprintDodgeAction, SprintDodgeController,
     SprintDodgeInput, SprintState, StepInput, TouchpadState, WeaponInventoryCandidate,
     WeaponStance, WheelCounts, active_cast_buttons, plan_wheels, resolve_cast_button,
     resolve_heavy_slot2_cast_button, select_frame_haptic, select_hardswap_weapons,
@@ -114,7 +114,10 @@ impl Game {
     /// player data or the pad manager) is alive, so hold at most one and drop it before
     /// returning.
     unsafe fn acquire() -> Option<Self> {
-        let player = unsafe { WorldChrMan::instance() }.ok()?.main_player.as_deref()?;
+        let player = unsafe { WorldChrMan::instance() }
+            .ok()?
+            .main_player
+            .as_deref()?;
         let game_data_man = unsafe { GameDataMan::instance_mut() }.ok()?;
         Some(Self {
             player,
@@ -126,7 +129,10 @@ impl Game {
 
     /// The in-game pad to poll, unless the game window is in the background.
     fn pad(&self) -> Option<&CSInGamePad> {
-        let pad_man = self.pad_man.as_deref().filter(|pm| !pm.is_back_ground_window)?;
+        let pad_man = self
+            .pad_man
+            .as_deref()
+            .filter(|pm| !pm.is_back_ground_window)?;
         pad_man.get_in_game_pad()
     }
 
@@ -137,7 +143,8 @@ impl Game {
     /// Presses `key` on the in-game pad for this frame. False when there is no pad or the key
     /// has no usable binding.
     fn inject(&mut self, key: UserInputKey) -> bool {
-        self.pad_mut().is_some_and(|pad| inject_digital_key(pad, key))
+        self.pad_mut()
+            .is_some_and(|pad| inject_digital_key(pad, key))
     }
 
     /// Releases `key` on the in-game pad (`clear_digital_key`).
@@ -222,9 +229,9 @@ impl GameTickState {
             let h = lock(&shared.hid);
             (h.frame_input(now, &mut self.hid_generation), h.diag.clone())
         };
-        let dt_ms = self
-            .last_frame_at
-            .map_or(FIRST_FRAME_DT_MS, |t| now.duration_since(t).as_secs_f32() * 1000.0);
+        let dt_ms = self.last_frame_at.map_or(FIRST_FRAME_DT_MS, |t| {
+            now.duration_since(t).as_secs_f32() * 1000.0
+        });
         self.last_frame_at = Some(now);
 
         if shared.reset_peak_pressure.swap(false, Ordering::AcqRel) {
@@ -274,13 +281,18 @@ impl GameTickState {
         let _ = self.sprint_dodge.step(SprintDodgeInput {
             enabled: frame.input.connected,
             sprint_paddle_held: frame.input.connected
-                && frame.cfg.sprint_back_paddle.is_pressed(frame.input.back_paddles),
+                && frame
+                    .cfg
+                    .sprint_back_paddle
+                    .is_pressed(frame.input.back_paddles),
             ..SprintDodgeInput::default()
         });
         self.log_sprint_state(SprintState::Idle);
         let shared = frame.shared;
         shared.sprint_dash_active.store(false, Ordering::Release);
-        shared.sprint_suppress_sp_move.store(false, Ordering::Release);
+        shared
+            .sprint_suppress_sp_move
+            .store(false, Ordering::Release);
         self.last_touch = PerPad::default();
         self.manual_pulse = None;
         self.last_action_summary = "None yet".to_string();
@@ -291,7 +303,11 @@ impl GameTickState {
     /// Logs a change of the sprint state, from the frames with a player and without one.
     fn log_sprint_state(&mut self, state: SprintState) {
         if state != self.sprint_state {
-            debug!(from = self.sprint_state.label(), to = state.label(), "Sprint state changed");
+            debug!(
+                from = self.sprint_state.label(),
+                to = state.label(),
+                "Sprint state changed"
+            );
             self.sprint_state = state;
         }
     }
@@ -324,7 +340,11 @@ impl GameTickState {
         wep: &HardswapWeaponInfo,
         is_right_hand: bool,
     ) -> HardswapOutcome {
-        let target_slot = if is_right_hand { loadout.right_slot } else { loadout.left_slot };
+        let target_slot = if is_right_hand {
+            loadout.right_slot
+        } else {
+            loadout.left_slot
+        };
         let outcome = execute_hardswap(
             self.equip_gear_fn,
             game.player,
@@ -351,7 +371,11 @@ impl GameTickState {
         is_right_hand: bool,
     ) {
         let polling = game.pad().is_some_and(|pad| pad.allow_polling);
-        let pooled = loadout.arms.weapons.iter().find(|w| w.gaitem_handle == gaitem_handle);
+        let pooled = loadout
+            .arms
+            .weapons
+            .iter()
+            .find(|w| w.gaitem_handle == gaitem_handle);
         let Some(wep) = pooled.filter(|_| polling).cloned() else {
             self.last_action_summary =
                 "Hardswap ignored (input blocked or weapon unavailable)".to_string();
@@ -394,11 +418,17 @@ impl GameTickState {
             PadActionTarget::Consumable(idx) => {
                 self.use_item(game, loadout, intent, from_state_machine, idx)
             }
-            PadActionTarget::Hardswap { weapon_index, is_right_hand } => {
+            PadActionTarget::Hardswap {
+                weapon_index,
+                is_right_hand,
+            } => {
                 let active = Some((intent.source_pad, intent.target));
                 if !intent.is_new_press {
                     // The swap ran on the press; the pad still held keeps showing it.
-                    return Acted { active, ..Acted::default() };
+                    return Acted {
+                        active,
+                        ..Acted::default()
+                    };
                 }
                 let Some(wep) = loadout.arms.weapons.get(weapon_index).cloned() else {
                     return self.rejected(from_state_machine);
@@ -414,7 +444,11 @@ impl GameTickState {
                     inv_slot = wep.inventory_slot,
                     "Executed trackpad weapon hardswap"
                 );
-                Acted { active, sm_succeeded: from_state_machine, ..Acted::default() }
+                Acted {
+                    active,
+                    sm_succeeded: from_state_machine,
+                    ..Acted::default()
+                }
             }
         }
     }
@@ -458,9 +492,16 @@ impl GameTickState {
         game.data.equipment.equip_magic_data.selected_slot = spell.raw_slot_index as i32;
         if intent.is_new_press || intent.charge_lock_engaged {
             let btn = button.label();
-            let suffix = if intent.is_charge_locked { " [FULL CHARGE]" } else { "" };
-            self.last_action_summary =
-                format!("{} (slot {}, {btn}){suffix}", spell.name, spell.raw_slot_index + 1);
+            let suffix = if intent.is_charge_locked {
+                " [FULL CHARGE]"
+            } else {
+                ""
+            };
+            self.last_action_summary = format!(
+                "{} (slot {}, {btn}){suffix}",
+                spell.name,
+                spell.raw_slot_index + 1
+            );
             if intent.charge_lock_engaged {
                 debug!(
                     spell = %spell.name,
@@ -585,8 +626,11 @@ impl GameTickState {
             game.data.equipment.equip_magic_data.selected_slot = slot2.raw_slot_index as i32;
             if action.cast_started {
                 let btn = button.label();
-                self.last_action_summary =
-                    format!("{} (slot {}, R2 -> {btn})", slot2.name, slot2.raw_slot_index + 1);
+                self.last_action_summary = format!(
+                    "{} (slot {}, R2 -> {btn})",
+                    slot2.name,
+                    slot2.raw_slot_index + 1
+                );
                 debug!(
                     spell = %slot2.name,
                     raw_slot = slot2.raw_slot_index,
@@ -601,7 +645,10 @@ impl GameTickState {
         let selected = &mut game.data.equipment.equip_magic_data.selected_slot;
         if let Some(restore_raw) = action.restore_raw_slot
             && *selected != restore_raw
-            && loadout.spells.iter().any(|s| s.raw_slot_index as i32 == restore_raw)
+            && loadout
+                .spells
+                .iter()
+                .any(|s| s.raw_slot_index as i32 == restore_raw)
         {
             debug!(
                 prev_raw_slot = *selected,
@@ -640,7 +687,10 @@ impl GameTickState {
                 physical_button_held: pad.cast_held,
                 dt_ms: frame.dt_ms,
             },
-            loadout.spells.iter().map(|s| (s.raw_slot_index, s.name.as_str())),
+            loadout
+                .spells
+                .iter()
+                .map(|s| (s.raw_slot_index, s.name.as_str())),
             &mut equipment.equip_magic_data.selected_slot,
             "spell",
         );
@@ -658,7 +708,10 @@ impl GameTickState {
                 physical_button_held: pad.use_item_held,
                 dt_ms: frame.dt_ms,
             },
-            loadout.consumables.iter().map(|i| (i.raw_slot_index, i.name.as_str())),
+            loadout
+                .consumables
+                .iter()
+                .map(|i| (i.raw_slot_index, i.name.as_str())),
             &mut equipment.equip_item_data.selected_quick_slot,
             "Quick Item",
         );
@@ -697,8 +750,12 @@ impl GameTickState {
         }
         self.log_sprint_state(action.sprint_state);
         let shared = frame.shared;
-        shared.sprint_dash_active.store(action.set_on_foot_dash, Ordering::Release);
-        shared.sprint_suppress_sp_move.store(action.suppress_sp_move, Ordering::Release);
+        shared
+            .sprint_dash_active
+            .store(action.set_on_foot_dash, Ordering::Release);
+        shared
+            .sprint_suppress_sp_move
+            .store(action.suppress_sp_move, Ordering::Release);
         if action.inject_backstep_for_mount_or_ladder {
             let _ = game.inject(UserInputKey::Backstep);
         } else if action.suppress_face_backstep_hold {
@@ -746,7 +803,13 @@ fn apply_slot_lock<'a>(
     };
     let raw_slot = raw_slot as i32;
     if *selected != raw_slot {
-        debug!(name, prev_raw_slot = *selected, raw_slot, lock_slot1, "Updated active {kind} slot");
+        debug!(
+            name,
+            prev_raw_slot = *selected,
+            raw_slot,
+            lock_slot1,
+            "Updated active {kind} slot"
+        );
         *selected = raw_slot;
     }
 }
@@ -825,8 +888,17 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
     let mut loadout = read_loadout(&frame, &game, want_weapons);
     let pulse = |target| Some(ManualPulse::new(target, cfg.state.min_cast_pulse_frames));
     match manual_test {
-        Some(ManualTest::Hardswap { gaitem_handle, is_right_hand }) => {
-            local.manual_hardswap(&frame, &mut game, &mut loadout, gaitem_handle, is_right_hand);
+        Some(ManualTest::Hardswap {
+            gaitem_handle,
+            is_right_hand,
+        }) => {
+            local.manual_hardswap(
+                &frame,
+                &mut game,
+                &mut loadout,
+                gaitem_handle,
+                is_right_hand,
+            );
         }
         Some(ManualTest::Cast(idx)) => local.manual_pulse = pulse(PadActionTarget::Spell(idx)),
         Some(ManualTest::UseItem(idx)) => {
@@ -866,7 +938,10 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         dt_ms: frame.dt_ms,
     };
     let sm_intent = local.sm.step(step, |idx| {
-        loadout.spells.get(idx).is_some_and(|s| s.chargeable && s.has_enough_fp)
+        loadout
+            .spells
+            .get(idx)
+            .is_some_and(|s| s.chargeable && s.has_enough_fp)
     });
     // The state machine's action, else a running manual test pulse; the flag tells which.
     let action = sm_intent.map(|intent| (intent, true)).or_else(|| {
@@ -879,7 +954,14 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
     let pad_cast = acted.cast_injected;
     let r2_cast = local.step_heavy_slot2(&frame, &mut game, &loadout, &pad, heavy_button, pad_cast);
     let cast_active = pad_cast || r2_cast;
-    local.step_slot_locks(&frame, &mut game, &loadout, &pad, cast_active, acted.item_injected);
+    local.step_slot_locks(
+        &frame,
+        &mut game,
+        &loadout,
+        &pad,
+        cast_active,
+        acted.item_injected,
+    );
     if let Some((side, event)) = select_frame_haptic(FrameHapticInput {
         intent: sm_intent,
         cast_succeeded: acted.sm_succeeded,
@@ -1290,7 +1372,11 @@ fn read_pad(
     };
     let cfg = &frame.cfg;
     let held = |key| pad.poll_digital_input(key);
-    let vidx = |key| resolve_vidx.then(|| resolve_digital_vidx(pad, key)).flatten();
+    let vidx = |key| {
+        resolve_vidx
+            .then(|| resolve_digital_vidx(pad, key))
+            .flatten()
+    };
     let actions_enabled = pad.allow_polling && !frame.settings_open;
     PadReadout {
         allow_polling: pad.allow_polling,

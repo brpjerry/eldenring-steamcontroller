@@ -316,7 +316,12 @@ pub fn decode_png_rgba(png_bytes: &[u8], max_dim: u32) -> Result<DecodedIcon, St
         other => return Err(format!("unsupported PNG color type {other:?}")),
     };
 
-    Ok(downscale_rgba(rgba, out_info.width, out_info.height, max_dim))
+    Ok(downscale_rgba(
+        rgba,
+        out_info.width,
+        out_info.height,
+        max_dim,
+    ))
 }
 
 /// Downscales an RGBA8 image so its longer side is `max_dim` (smaller images are returned as
@@ -468,18 +473,19 @@ mod runtime {
                     self.cache.ingest_outcome(outcome);
                 }
             }
-            self.cache.upload_pending(MAX_GPU_UPLOADS_PER_FRAME, |icon_id, icon| {
-                render_context
-                    .load_texture(&icon.rgba, icon.width, icon.height)
-                    .map_err(|e| {
-                        warn!(
-                            icon_id,
-                            width = icon.width,
-                            height = icon.height,
-                            "DX12 load_texture failed: {e:?}"
-                        );
-                    })
-            });
+            self.cache
+                .upload_pending(MAX_GPU_UPLOADS_PER_FRAME, |icon_id, icon| {
+                    render_context
+                        .load_texture(&icon.rgba, icon.width, icon.height)
+                        .map_err(|e| {
+                            warn!(
+                                icon_id,
+                                width = icon.width,
+                                height = icon.height,
+                                "DX12 load_texture failed: {e:?}"
+                            );
+                        })
+                });
         }
 
         pub fn texture_for(&self, icon_id: Option<u16>) -> Option<TextureId> {
@@ -530,9 +536,10 @@ mod runtime {
             for tier in ["low", "hi"] {
                 let bhd_vpath = format!("/menu/{tier}/00_solo.tpfbhd");
                 let bdt_vpath = format!("/menu/{tier}/00_solo.tpfbdt");
-                let (Some(bhd_entry), Some(bdt_entry)) =
-                    (archive.find_entry(&bhd_vpath), archive.find_entry(&bdt_vpath))
-                else {
+                let (Some(bhd_entry), Some(bdt_entry)) = (
+                    archive.find_entry(&bhd_vpath),
+                    archive.find_entry(&bdt_vpath),
+                ) else {
                     failures.push(format!("{tier}: entries not found"));
                     continue;
                 };
@@ -596,17 +603,18 @@ mod runtime {
         }
     }
 
-    fn icon_worker_loop(
-        dll_dir: PathBuf,
-        req_rx: Receiver<u16>,
-        res_tx: Sender<IconLoadOutcome>,
-    ) {
+    fn icon_worker_loop(dll_dir: PathBuf, req_rx: Receiver<u16>, res_tx: Sender<IconLoadOutcome>) {
         let icons_dir = dll_dir.join("icons");
         let mut archive: Option<Option<SoloArchiveSource>> = None;
 
         while let Ok(icon_id) = req_rx.recv() {
             if let Some(icon) = try_load_loose_override(&icons_dir, icon_id) {
-                debug!(icon_id, w = icon.width, h = icon.height, "Loaded loose icon override");
+                debug!(
+                    icon_id,
+                    w = icon.width,
+                    h = icon.height,
+                    "Loaded loose icon override"
+                );
                 let _ = res_tx.send(IconLoadOutcome::Loaded(icon_id, icon));
                 continue;
             }
@@ -984,11 +992,8 @@ mod tests {
             enc.set_color(png::ColorType::Rgb);
             enc.set_depth(png::BitDepth::Eight);
             let mut w = enc.write_header().expect("png header");
-            w.write_image_data(&[
-                10, 20, 30, 10, 20, 30,
-                10, 20, 30, 10, 20, 30,
-            ])
-            .expect("png data");
+            w.write_image_data(&[10, 20, 30, 10, 20, 30, 10, 20, 30, 10, 20, 30])
+                .expect("png data");
         }
         let dec = decode_png_rgba(&rgb_png, 1).expect("RGB PNG should decode");
         assert_eq!((dec.width, dec.height), (1, 1));

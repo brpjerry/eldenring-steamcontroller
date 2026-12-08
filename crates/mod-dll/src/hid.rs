@@ -29,14 +29,14 @@ use std::thread::Thread;
 use std::time::{Duration, Instant};
 
 use er_sc_core::{
-    ParsedReport, VALVE_VENDOR_ID, frame_hid_output_report, is_supported_valve_pid,
-    is_triton_puck, parse_hidraw_uevent, parse_report, report_id,
+    ParsedReport, VALVE_VENDOR_ID, frame_hid_output_report, is_supported_valve_pid, is_triton_puck,
+    parse_hidraw_uevent, parse_report, report_id,
 };
 use tracing::{debug, info, warn};
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
     DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, SP_DEVICE_INTERFACE_DATA,
-    SP_DEVICE_INTERFACE_DETAIL_DATA_W, SetupDiDestroyDeviceInfoList,
-    SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW, SetupDiGetDeviceInterfaceDetailW,
+    SP_DEVICE_INTERFACE_DETAIL_DATA_W, SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInterfaces,
+    SetupDiGetClassDevsW, SetupDiGetDeviceInterfaceDetailW,
 };
 use windows::Win32::Devices::HumanInterfaceDevice::{
     HIDD_ATTRIBUTES, HIDP_CAPS, HIDP_STATUS_SUCCESS, HidD_FreePreparsedData, HidD_GetAttributes,
@@ -255,8 +255,7 @@ fn run_device_read_loop(
     slots: &ReaderSlots,
 ) -> Result<Infallible, String> {
     let path = &dev.target.path;
-    let mut file =
-        open_hid(path, FILE_GENERIC_READ.0).map_err(|e| format!("open failed: {e}"))?;
+    let mut file = open_hid(path, FILE_GENERIC_READ.0).map_err(|e| format!("open failed: {e}"))?;
 
     info!(
         %path,
@@ -273,7 +272,9 @@ fn run_device_read_loop(
     let mut logged_first_packet = false;
 
     loop {
-        let n = file.read(&mut buf).map_err(|e| format!("read failed: {e}"))?;
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("read failed: {e}"))?;
         if n == 0 {
             return Err("HID input stream ended".to_string());
         }
@@ -360,8 +361,7 @@ fn discover_win32_hid(known_paths: &mut HashSet<String>) -> Vec<DiscoveredHidDev
             .as_mut_ptr()
             .cast::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>();
         unsafe {
-            (*detail_ptr).cbSize =
-                std::mem::size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
+            (*detail_ptr).cbSize = std::mem::size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
         }
 
         if unsafe {
@@ -600,7 +600,9 @@ fn write_hid_output_report(
         target.output_report_len,
         target.backend == HidBackend::Win32Hid,
     );
-    let written = file.write(&framed).map_err(|e| format!("write failed: {e}"))?;
+    let written = file
+        .write(&framed)
+        .map_err(|e| format!("write failed: {e}"))?;
     if written < payload.len() {
         return Err(format!(
             "short HID write ({written} < {} bytes)",
