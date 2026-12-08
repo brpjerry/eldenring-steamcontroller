@@ -190,7 +190,8 @@ fn icon_radius(dir: [f32; 2], outer_r: f32, inner_r: f32, dz_margin: f32, peak_h
     }
     let r = inner_r + (outer_r - inner_r).max(0.0) * 0.58;
     let target_clear = inner_r + dz_margin;
-    let clears = |r: f32| min_dist_origin_to_square(dir[0] * r, dir[1] * r, peak_half) >= target_clear;
+    let clears =
+        |r: f32| min_dist_origin_to_square(dir[0] * r, dir[1] * r, peak_half) >= target_clear;
     if clears(r) {
         return r;
     }
@@ -389,7 +390,8 @@ pub fn compute_banner_placement(
         };
     }
 
-    let check_below_y = (content_max_y + gap + check_h * 0.5).min(disp_h - check_h * 0.5 - edge_pad);
+    let check_below_y =
+        (content_max_y + gap + check_h * 0.5).min(disp_h - check_h * 0.5 - edge_pad);
     let check_below_top = check_below_y - check_h * 0.5;
     if check_below_top >= content_max_y + 2.0 * scale {
         BannerPlacement {
@@ -443,16 +445,23 @@ mod tests {
         let active = |touched: bool, fade_alpha: f32| pad(touched, false, fade_alpha, 0);
         let empty = PadOverlayActivity::default();
 
-        let r_pri_l_ovf =
-            PerPad { left: PadAssignment::SpellOverflow, right: PadAssignment::Spells };
-        let l_pri_r_ovf =
-            PerPad { left: PadAssignment::Spells, right: PadAssignment::SpellOverflow };
+        let r_pri_l_ovf = PerPad {
+            left: PadAssignment::SpellOverflow,
+            right: PadAssignment::Spells,
+        };
+        let l_pri_r_ovf = PerPad {
+            left: PadAssignment::Spells,
+            right: PadAssignment::SpellOverflow,
+        };
 
         // Both held simultaneously under Right=Spells, Left=SpellOverflow -> Right takes precedence.
         assert_eq!(
             select_shared_overlay_pad(
                 r_pri_l_ovf,
-                PerPad { left: active(true, 0.9), right: active(true, 0.9) },
+                PerPad {
+                    left: active(true, 0.9),
+                    right: active(true, 0.9)
+                },
                 0.92
             ),
             Some((PadSide::Right, 0.92))
@@ -461,7 +470,10 @@ mod tests {
         assert_eq!(
             select_shared_overlay_pad(
                 l_pri_r_ovf,
-                PerPad { left: active(true, 0.9), right: active(true, 0.9) },
+                PerPad {
+                    left: active(true, 0.9),
+                    right: active(true, 0.9)
+                },
                 0.92
             ),
             Some((PadSide::Left, 0.92))
@@ -471,7 +483,10 @@ mod tests {
         assert_eq!(
             select_shared_overlay_pad(
                 r_pri_l_ovf,
-                PerPad { left: active(true, 0.92), right: active(false, 0.85) },
+                PerPad {
+                    left: active(true, 0.92),
+                    right: active(false, 0.85)
+                },
                 0.92
             ),
             Some((PadSide::Left, 0.92))
@@ -481,7 +496,10 @@ mod tests {
         assert_eq!(
             select_shared_overlay_pad(
                 r_pri_l_ovf,
-                PerPad { left: active(false, 0.75), right: active(false, 0.40) },
+                PerPad {
+                    left: active(false, 0.75),
+                    right: active(false, 0.40)
+                },
                 0.92
             ),
             Some((PadSide::Left, 0.75))
@@ -489,7 +507,10 @@ mod tests {
         assert_eq!(
             select_shared_overlay_pad(
                 r_pri_l_ovf,
-                PerPad { left: active(false, 0.60), right: active(false, 0.60) },
+                PerPad {
+                    left: active(false, 0.60),
+                    right: active(false, 0.60)
+                },
                 0.92
             ),
             Some((PadSide::Right, 0.60))
@@ -498,8 +519,14 @@ mod tests {
         // Disabled pad (Left) is never selected even if touched with fade_alpha.
         assert_eq!(
             select_shared_overlay_pad(
-                PerPad { left: PadAssignment::Disabled, right: PadAssignment::Spells },
-                PerPad { left: active(true, 0.92), right: active(false, 0.0) },
+                PerPad {
+                    left: PadAssignment::Disabled,
+                    right: PadAssignment::Spells
+                },
+                PerPad {
+                    left: active(true, 0.92),
+                    right: active(false, 0.0)
+                },
                 0.92
             ),
             None
@@ -508,7 +535,10 @@ mod tests {
         // Ineligible primary partner (Left=Consumables with no items) still lets Right=SpellOverflow show.
         assert_eq!(
             select_shared_overlay_pad(
-                PerPad { left: PadAssignment::Consumables, right: PadAssignment::SpellOverflow },
+                PerPad {
+                    left: PadAssignment::Consumables,
+                    right: PadAssignment::SpellOverflow
+                },
                 PerPad {
                     left: PadOverlayActivity {
                         has_items: false,
@@ -537,15 +567,28 @@ mod tests {
             None
         );
         assert_eq!(
-            select_shared_overlay_pad(r_pri_l_ovf, PerPad { left: empty, right: empty }, 0.92),
+            select_shared_overlay_pad(
+                r_pri_l_ovf,
+                PerPad {
+                    left: empty,
+                    right: empty
+                },
+                0.92
+            ),
             None
         );
 
         // Active casting/using pulse beats a merely touched partner pad even across categories.
         assert_eq!(
             select_shared_overlay_pad(
-                PerPad { left: PadAssignment::Consumables, right: PadAssignment::Spells },
-                PerPad { left: pad(false, true, 0.0, 1), right: pad(true, false, 0.92, 5) },
+                PerPad {
+                    left: PadAssignment::Consumables,
+                    right: PadAssignment::Spells
+                },
+                PerPad {
+                    left: pad(false, true, 0.0, 1),
+                    right: pad(true, false, 0.92, 5)
+                },
                 0.92
             ),
             Some((PadSide::Left, 0.92))
@@ -555,16 +598,28 @@ mod tests {
         // most-recently-touched pad wins; equal sequence favors Right.
         assert_eq!(
             select_shared_overlay_pad(
-                PerPad { left: PadAssignment::Consumables, right: PadAssignment::Spells },
-                PerPad { left: pad(true, false, 0.92, 4), right: pad(true, false, 0.92, 2) },
+                PerPad {
+                    left: PadAssignment::Consumables,
+                    right: PadAssignment::Spells
+                },
+                PerPad {
+                    left: pad(true, false, 0.92, 4),
+                    right: pad(true, false, 0.92, 2)
+                },
                 0.92
             ),
             Some((PadSide::Left, 0.92))
         );
         assert_eq!(
             select_shared_overlay_pad(
-                PerPad { left: PadAssignment::Consumables, right: PadAssignment::Spells },
-                PerPad { left: pad(true, false, 0.92, 3), right: pad(true, false, 0.92, 3) },
+                PerPad {
+                    left: PadAssignment::Consumables,
+                    right: PadAssignment::Spells
+                },
+                PerPad {
+                    left: pad(true, false, 0.92, 3),
+                    right: pad(true, false, 0.92, 3)
+                },
                 0.92
             ),
             Some((PadSide::Right, 0.92))
@@ -576,7 +631,10 @@ mod tests {
                     left: PadAssignment::ConsumableOverflow,
                     right: PadAssignment::Consumables,
                 },
-                PerPad { left: pad(true, false, 0.92, 10), right: pad(true, false, 0.92, 1) },
+                PerPad {
+                    left: pad(true, false, 0.92, 10),
+                    right: pad(true, false, 0.92, 1)
+                },
                 0.92
             ),
             Some((PadSide::Right, 0.92))
@@ -585,16 +643,28 @@ mod tests {
         // higher last_touch_seq still wins, and equal sequence ties favor the Primary (Left) pad.
         assert_eq!(
             select_shared_overlay_pad(
-                PerPad { left: PadAssignment::Consumables, right: PadAssignment::SpellOverflow },
-                PerPad { left: pad(true, false, 0.92, 2), right: pad(true, false, 0.92, 9) },
+                PerPad {
+                    left: PadAssignment::Consumables,
+                    right: PadAssignment::SpellOverflow
+                },
+                PerPad {
+                    left: pad(true, false, 0.92, 2),
+                    right: pad(true, false, 0.92, 9)
+                },
                 0.92
             ),
             Some((PadSide::Right, 0.92))
         );
         assert_eq!(
             select_shared_overlay_pad(
-                PerPad { left: PadAssignment::Consumables, right: PadAssignment::SpellOverflow },
-                PerPad { left: pad(true, false, 0.92, 4), right: pad(true, false, 0.92, 4) },
+                PerPad {
+                    left: PadAssignment::Consumables,
+                    right: PadAssignment::SpellOverflow
+                },
+                PerPad {
+                    left: pad(true, false, 0.92, 4),
+                    right: pad(true, false, 0.92, 4)
+                },
                 0.92
             ),
             Some((PadSide::Left, 0.92))
@@ -614,13 +684,8 @@ mod tests {
         let spell_anchor = [0.097 * disp_w, 0.791 * disp_h];
         for n in [2, 4, 6, 8] {
             let zones = dynamic_zones(n, false);
-            let layout = compute_icon_layout(
-                &zones,
-                half,
-                inner_r,
-                DEFAULT_TRACKPAD_CORNER_RATIO,
-                scale,
-            );
+            let layout =
+                compute_icon_layout(&zones, half, inner_r, DEFAULT_TRACKPAD_CORNER_RATIO, scale);
             let clamped =
                 clamp_wheel_center_to_viewport(spell_anchor, half, &layout, disp_w, disp_h, scale);
             assert!(
@@ -635,13 +700,8 @@ mod tests {
         let item_anchor = [0.097 * disp_w, 0.893 * disp_h];
         for n in [2, 4, 6] {
             let zones = dynamic_zones(n, false);
-            let layout = compute_icon_layout(
-                &zones,
-                half,
-                inner_r,
-                DEFAULT_TRACKPAD_CORNER_RATIO,
-                scale,
-            );
+            let layout =
+                compute_icon_layout(&zones, half, inner_r, DEFAULT_TRACKPAD_CORNER_RATIO, scale);
             let clamped =
                 clamp_wheel_center_to_viewport(item_anchor, half, &layout, disp_w, disp_h, scale);
             let icon_r = layout.base_side * 0.5;
@@ -727,7 +787,10 @@ mod tests {
             base_side: 30.0,
             max_boosted_side: 32.0,
         };
-        assert_eq!(inside.content_bounds([500.0, 300.0], 100.0), ([400.0, 200.0], [600.0, 400.0]));
+        assert_eq!(
+            inside.content_bounds([500.0, 300.0], 100.0),
+            ([400.0, 200.0], [600.0, 400.0])
+        );
 
         // A 60 px icon centered 80 px below and 90 px left of the center overhangs the bottom
         // edge by 10 px and the left edge by 20 px; the other two sides stay at the pad.
@@ -743,7 +806,10 @@ mod tests {
 
         // No icons (an empty wheel): the pad square alone.
         let empty = compute_icon_layout(&[], 100.0, 0.0, DEFAULT_TRACKPAD_CORNER_RATIO, 1.0);
-        assert_eq!(empty.content_bounds([0.0, 0.0], 100.0), ([-100.0, -100.0], [100.0, 100.0]));
+        assert_eq!(
+            empty.content_bounds([0.0, 0.0], 100.0),
+            ([-100.0, -100.0], [100.0, 100.0])
+        );
     }
 
     // Bugs caught: 0, False positives: 0
@@ -758,9 +824,7 @@ mod tests {
             520.0,  // banner_w
             96.0,   // banner_h
             96.0,   // flip_check_h
-            3840.0,
-            2160.0,
-            2.0,
+            3840.0, 2160.0, 2.0,
         );
         assert!(!spell.placed_above);
         assert!(
@@ -798,12 +862,10 @@ mod tests {
 
         // Flip decision is driven by `flip_check_h` (titled height), so toggling between titled
         // (banner_h=56) and untitled (banner_h=28) in the threshold band never jumps sides.
-        let titled = compute_banner_placement(
-            400.0, 750.0, 1020.0, 260.0, 56.0, 56.0, 1920.0, 1080.0, 1.0,
-        );
-        let untitled = compute_banner_placement(
-            400.0, 750.0, 1020.0, 260.0, 28.0, 56.0, 1920.0, 1080.0, 1.0,
-        );
+        let titled =
+            compute_banner_placement(400.0, 750.0, 1020.0, 260.0, 56.0, 56.0, 1920.0, 1080.0, 1.0);
+        let untitled =
+            compute_banner_placement(400.0, 750.0, 1020.0, 260.0, 28.0, 56.0, 1920.0, 1080.0, 1.0);
         assert!(titled.placed_above);
         assert_eq!(
             titled.placed_above, untitled.placed_above,
@@ -811,9 +873,8 @@ mod tests {
         );
 
         // Flipped banner near top edge clamps cleanly at `min_y = banner_h/2 + edge_pad`.
-        let top_clamped = compute_banner_placement(
-            400.0, 15.0, 1030.0, 260.0, 56.0, 56.0, 1920.0, 1080.0, 1.0,
-        );
+        let top_clamped =
+            compute_banner_placement(400.0, 15.0, 1030.0, 260.0, 56.0, 56.0, 1920.0, 1080.0, 1.0);
         assert!(top_clamped.placed_above);
         assert!(
             (top_clamped.center_y - (28.0 + 6.0)).abs() < 1e-3,
@@ -822,9 +883,8 @@ mod tests {
         );
 
         // Tiny viewport early return stays finite and unflipped.
-        let tiny_vp = compute_banner_placement(
-            200.0, 10.0, 40.0, 200.0, 56.0, 56.0, 320.0, 60.0, 1.0,
-        );
+        let tiny_vp =
+            compute_banner_placement(200.0, 10.0, 40.0, 200.0, 56.0, 56.0, 320.0, 60.0, 1.0);
         assert!(!tiny_vp.placed_above);
         assert!(tiny_vp.center_y.is_finite());
     }
@@ -876,8 +936,9 @@ mod tests {
                                     // can; eight never do.
                                     let may_intrude = rotate && (n == 4 || n == 12);
                                     if effective_inner_r > 0.0 && !may_intrude {
-                                        let clear =
-                                            min_dist_origin_to_square(offset[0], offset[1], peak_half);
+                                        let clear = min_dist_origin_to_square(
+                                            offset[0], offset[1], peak_half,
+                                        );
                                         assert!(
                                             clear > effective_inner_r,
                                             "peak icon intrudes deadzone for n={n} rot={rotate} r={wheel_r} dz={dz} cr={corner_ratio} scale={scale}: clear={clear} <= inner_r={effective_inner_r}"
@@ -927,13 +988,8 @@ mod tests {
         let inner_r = half * 0.40;
         for rotate in [false, true] {
             let zones = dynamic_zones(4, rotate);
-            let layout = compute_icon_layout(
-                &zones,
-                half,
-                inner_r,
-                DEFAULT_TRACKPAD_CORNER_RATIO,
-                scale,
-            );
+            let layout =
+                compute_icon_layout(&zones, half, inner_r, DEFAULT_TRACKPAD_CORNER_RATIO, scale);
             assert!(
                 layout.base_side >= 68.0,
                 "compact 4-zone icons should stay large & legible (got {}, rotate={rotate})",
@@ -965,7 +1021,11 @@ mod tests {
             DEFAULT_TRACKPAD_CORNER_RATIO,
             scale,
         );
-        assert!(zero_dz.base_side >= 62.0, "zero-dz 4-zone icon was {}", zero_dz.base_side);
+        assert!(
+            zero_dz.base_side >= 62.0,
+            "zero-dz 4-zone icon was {}",
+            zero_dz.base_side
+        );
     }
 
     // Bugs caught: 0, False positives: 0
@@ -973,7 +1033,11 @@ mod tests {
     fn half_step_rotated_icons_stay_within_the_unrotated_layouts_reach() {
         let scale = 1.0_f32;
         let farthest = |layout: &PadIconLayout| {
-            layout.offsets.iter().map(|o| o[0].hypot(o[1])).fold(0.0, f32::max)
+            layout
+                .offsets
+                .iter()
+                .map(|o| o[0].hypot(o[1]))
+                .fold(0.0, f32::max)
         };
         for &half in &[90.0_f32, 110.0, 160.0, 260.0] {
             for &dz in &[0.0_f32, 0.15, 0.40, 0.65, 0.75] {
@@ -1052,7 +1116,11 @@ mod tests {
         for size in [70.0_f32, 85.0, 110.0, 160.0] {
             for rotate in [false, true] {
                 for n in 1..=14 {
-                    let inner_r = if n >= 2 { size * DEFAULT_CENTER_DEADZONE } else { 0.0 };
+                    let inner_r = if n >= 2 {
+                        size * DEFAULT_CENTER_DEADZONE
+                    } else {
+                        0.0
+                    };
                     let layout = compute_icon_layout(
                         &dynamic_zones(n, rotate),
                         size,
@@ -1060,8 +1128,8 @@ mod tests {
                         DEFAULT_TRACKPAD_CORNER_RATIO,
                         1.0,
                     );
-                    let mean_r = layout.offsets.iter().map(|o| o[0].hypot(o[1])).sum::<f32>()
-                        / n as f32;
+                    let mean_r =
+                        layout.offsets.iter().map(|o| o[0].hypot(o[1])).sum::<f32>() / n as f32;
                     out.push_str(&format!(
                         "{size} {} {n:2}: {:.2} {:.2} {:.2}\n",
                         if rotate { "rot" } else { "std" },

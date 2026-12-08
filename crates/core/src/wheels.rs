@@ -285,7 +285,10 @@ mod tests {
             lock_slot1_default_spell: lock_slot1,
             ..roles_cfg(assignments)
         };
-        let counts = WheelCounts { spells: count, ..WheelCounts::default() };
+        let counts = WheelCounts {
+            spells: count,
+            ..WheelCounts::default()
+        };
         category_slots(pad, &cfg, PadCategory::Spells, counts, slot2_reserved)
     }
 
@@ -302,7 +305,10 @@ mod tests {
             lock_slot1_default_consumable: lock_slot1,
             ..roles_cfg(assignments)
         };
-        let counts = WheelCounts { consumables: count, ..WheelCounts::default() };
+        let counts = WheelCounts {
+            consumables: count,
+            ..WheelCounts::default()
+        };
         category_slots(pad, &cfg, PadCategory::Consumables, counts, false)
     }
 
@@ -319,7 +325,10 @@ mod tests {
             primary_pad_max_hardswaps,
             ..roles_cfg(assignments)
         };
-        let counts = WheelCounts { weapons: count, ..WheelCounts::default() };
+        let counts = WheelCounts {
+            weapons: count,
+            ..WheelCounts::default()
+        };
         category_slots(pad, &cfg, PadCategory::Hardswaps, counts, false)
     }
 
@@ -336,9 +345,17 @@ mod tests {
             rotate_consumable_zones_half_step: true,
             ..StateConfig::default()
         };
-        let counts = WheelCounts { spells: 4, consumables: 2, weapons: 9 };
+        let counts = WheelCounts {
+            spells: 4,
+            consumables: 2,
+            weapons: 9,
+        };
         let wheel = |category, slots: &[usize], rotate_half_step| {
-            Some(PadWheel { category, slots: slots.to_vec(), rotate_half_step })
+            Some(PadWheel {
+                category,
+                slots: slots.to_vec(),
+                rotate_half_step,
+            })
         };
 
         // Each pad draws from its own category's count, with that category's rotation flag.
@@ -365,14 +382,20 @@ mod tests {
         };
         assert_eq!(
             plan_wheels(&cfg, WheelCounts::default(), false),
-            PerPad { left: None, right: wheel(PadCategory::Hardswaps, &[], true) }
+            PerPad {
+                left: None,
+                right: wheel(PadCategory::Hardswaps, &[], true)
+            }
         );
     }
 
     // Bugs caught: 0, False positives: 0
     #[test]
     fn spell_and_consumable_wheels_exclude_reserved_slots_and_repartition() {
-        let defaults = PerPad { left: PadAssignment::SpellOverflow, right: PadAssignment::Spells };
+        let defaults = PerPad {
+            left: PadAssignment::SpellOverflow,
+            right: PadAssignment::Spells,
+        };
 
         // Without exclusion: matches contiguous 0..N slicing.
         assert_eq!(
@@ -416,7 +439,10 @@ mod tests {
         assert_eq!(
             spell_slots(
                 PadSide::Right,
-                PerPad { left: PadAssignment::Consumables, right: PadAssignment::Spells },
+                PerPad {
+                    left: PadAssignment::Consumables,
+                    right: PadAssignment::Spells
+                },
                 8,
                 4,
                 true,
@@ -427,7 +453,10 @@ mod tests {
         assert!(
             spell_slots(
                 PadSide::Left,
-                PerPad { left: PadAssignment::Consumables, right: PadAssignment::Spells },
+                PerPad {
+                    left: PadAssignment::Consumables,
+                    right: PadAssignment::Spells
+                },
                 8,
                 4,
                 true,
@@ -440,7 +469,10 @@ mod tests {
         assert_eq!(
             consumable_slots(
                 PadSide::Left,
-                PerPad { left: PadAssignment::Consumables, right: PadAssignment::Spells },
+                PerPad {
+                    left: PadAssignment::Consumables,
+                    right: PadAssignment::Spells
+                },
                 6,
                 4,
                 true
@@ -448,19 +480,27 @@ mod tests {
             vec![1, 2, 3, 4, 5]
         );
         // Consumables + ConsumableOverflow splits cleanly at primary_max.
-        let items_l_ovf_r =
-            PerPad { left: PadAssignment::Consumables, right: PadAssignment::ConsumableOverflow };
+        let items_l_ovf_r = PerPad {
+            left: PadAssignment::Consumables,
+            right: PadAssignment::ConsumableOverflow,
+        };
         assert_eq!(
             consumable_slots(PadSide::Left, items_l_ovf_r, 7, 4, true),
             vec![1, 2, 3, 4]
         );
-        assert_eq!(consumable_slots(PadSide::Right, items_l_ovf_r, 7, 4, true), vec![5, 6]);
+        assert_eq!(
+            consumable_slots(PadSide::Right, items_l_ovf_r, 7, 4, true),
+            vec![5, 6]
+        );
 
         // Left = Spells, Right = SpellOverflow assigns remaining spells to Left first.
         assert_eq!(
             spell_slots(
                 PadSide::Left,
-                PerPad { left: PadAssignment::Spells, right: PadAssignment::SpellOverflow },
+                PerPad {
+                    left: PadAssignment::Spells,
+                    right: PadAssignment::SpellOverflow
+                },
                 6,
                 4,
                 true,
@@ -471,7 +511,10 @@ mod tests {
         assert_eq!(
             spell_slots(
                 PadSide::Right,
-                PerPad { left: PadAssignment::Spells, right: PadAssignment::SpellOverflow },
+                PerPad {
+                    left: PadAssignment::Spells,
+                    right: PadAssignment::SpellOverflow
+                },
                 6,
                 4,
                 true,
@@ -482,14 +525,8 @@ mod tests {
 
         // Edge counts: 0..=2 attuned spells with both Slot 1 & Slot 2 reserved leave pads empty.
         for total in [0usize, 1, 2] {
-            assert!(
-                spell_slots(PadSide::Right, defaults, total, 8, true, true)
-                    .is_empty()
-            );
-            assert!(
-                spell_slots(PadSide::Left, defaults, total, 8, true, true)
-                    .is_empty()
-            );
+            assert!(spell_slots(PadSide::Right, defaults, total, 8, true, true).is_empty());
+            assert!(spell_slots(PadSide::Left, defaults, total, 8, true, true).is_empty());
         }
 
         // Sweep all 4 exclusion flags across 0..=10 spells to guarantee disjoint union & order.
@@ -499,14 +536,8 @@ mod tests {
                     let expected: Vec<usize> = (0..total)
                         .filter(|&i| !(exclude_s1 && i == 0) && !(exclude_s2 && i == 1))
                         .collect();
-                    let mut combined = spell_slots(
-                        PadSide::Right,
-                        defaults,
-                        total,
-                        4,
-                        exclude_s1,
-                        exclude_s2,
-                    );
+                    let mut combined =
+                        spell_slots(PadSide::Right, defaults, total, 4, exclude_s1, exclude_s2);
                     combined.extend(spell_slots(
                         PadSide::Left,
                         defaults,
@@ -572,7 +603,10 @@ mod tests {
         assert_eq!(
             hardswap_slots(
                 PadSide::Left,
-                PerPad { left: PadAssignment::Hardswaps, right: PadAssignment::Spells },
+                PerPad {
+                    left: PadAssignment::Hardswaps,
+                    right: PadAssignment::Spells
+                },
                 10,
                 6,
                 4,
@@ -583,7 +617,10 @@ mod tests {
         assert!(
             hardswap_slots(
                 PadSide::Right,
-                PerPad { left: PadAssignment::Hardswaps, right: PadAssignment::Spells },
+                PerPad {
+                    left: PadAssignment::Hardswaps,
+                    right: PadAssignment::Spells
+                },
                 10,
                 6,
                 4,
@@ -594,7 +631,10 @@ mod tests {
         assert_eq!(
             hardswap_slots(
                 PadSide::Right,
-                PerPad { left: PadAssignment::HardswapOverflow, right: PadAssignment::Hardswaps },
+                PerPad {
+                    left: PadAssignment::HardswapOverflow,
+                    right: PadAssignment::Hardswaps
+                },
                 10,
                 7,
                 4,
@@ -604,7 +644,10 @@ mod tests {
         assert_eq!(
             hardswap_slots(
                 PadSide::Left,
-                PerPad { left: PadAssignment::HardswapOverflow, right: PadAssignment::Hardswaps },
+                PerPad {
+                    left: PadAssignment::HardswapOverflow,
+                    right: PadAssignment::Hardswaps
+                },
                 10,
                 7,
                 4,
@@ -615,7 +658,10 @@ mod tests {
         assert!(
             hardswap_slots(
                 PadSide::Left,
-                PerPad { left: PadAssignment::HardswapOverflow, right: PadAssignment::Hardswaps },
+                PerPad {
+                    left: PadAssignment::HardswapOverflow,
+                    right: PadAssignment::Hardswaps
+                },
                 10,
                 4,
                 4,
@@ -625,7 +671,10 @@ mod tests {
         assert_eq!(
             hardswap_slots(
                 PadSide::Right,
-                PerPad { left: PadAssignment::Disabled, right: PadAssignment::Hardswaps },
+                PerPad {
+                    left: PadAssignment::Disabled,
+                    right: PadAssignment::Hardswaps
+                },
                 2,
                 6,
                 4,

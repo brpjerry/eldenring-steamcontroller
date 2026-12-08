@@ -133,8 +133,10 @@ mod tests {
 
         // C1 continuity across the corner tangent angle atan2(1, 1 - c).
         let tangent_deg = (1.0_f32).atan2(1.0 - c).to_degrees();
-        let d_before = ray_rounded_square_distance(tangent_deg - 0.01, DEFAULT_TRACKPAD_CORNER_RATIO);
-        let d_after = ray_rounded_square_distance(tangent_deg + 0.01, DEFAULT_TRACKPAD_CORNER_RATIO);
+        let d_before =
+            ray_rounded_square_distance(tangent_deg - 0.01, DEFAULT_TRACKPAD_CORNER_RATIO);
+        let d_after =
+            ray_rounded_square_distance(tangent_deg + 0.01, DEFAULT_TRACKPAD_CORNER_RATIO);
         assert!((d_before - d_after).abs() < 1e-3);
     }
 

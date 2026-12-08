@@ -10,7 +10,9 @@ macro_rules! shared_modules {
     )*};
 }
 
-shared_modules!(bhd, config, hardswap, icons, items, names, spells, state, weapons, wheel_view);
+shared_modules!(
+    bhd, config, hardswap, icons, items, names, spells, state, weapons, wheel_view
+);
 
 #[cfg(windows)]
 mod game;

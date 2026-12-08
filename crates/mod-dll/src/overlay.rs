@@ -356,13 +356,7 @@ impl WheelOverlay {
     /// Draws the wheels: with Always Show each pad's wheel at its own anchor, otherwise at
     /// most one wheel (`tap_to_show_pad`), anchored at its own category's stock bottom-left
     /// HUD slot (Top Spell slot vs Bottom Quick Item slot) so adjacent wheels never collide.
-    fn render_pad_wheels(
-        &self,
-        ui: &Ui,
-        cfg: &ModConfig,
-        snap: &HudSnapshot,
-        force_preview: bool,
-    ) {
+    fn render_pad_wheels(&self, ui: &Ui, cfg: &ModConfig, snap: &HudSnapshot, force_preview: bool) {
         let disp = ui.io().display_size;
         if disp[0] <= 1.0 || disp[1] <= 1.0 {
             return;
@@ -404,7 +398,9 @@ impl WheelOverlay {
             && let Some(wheel) = &snap.wheels[side]
         {
             let hardswap_right_hand = cfg.state.hardswap_hand.resolve_is_right_hand(side);
-            let anchor = cfg.overlay.category_anchor(wheel.category, hardswap_right_hand);
+            let anchor = cfg
+                .overlay
+                .category_anchor(wheel.category, hardswap_right_hand);
             draw_wheel(&ctx(alpha), side, wheel, on_screen(anchor), true);
         }
     }
@@ -445,8 +441,12 @@ impl WheelOverlay {
             if !force_preview {
                 return None;
             }
-            preview_pad(self.preview_category, self.preview_hardswap_right, &cfg.state)
-                .map(|pad| (pad, base_opacity))
+            preview_pad(
+                self.preview_category,
+                self.preview_hardswap_right,
+                &cfg.state,
+            )
+            .map(|pad| (pad, base_opacity))
         })
     }
 
@@ -484,7 +484,11 @@ impl WheelOverlay {
                 self.diagnostics_section(ui, snap);
             });
         let dirty = p.dirty;
-        SettingsOutcome { open, dirty, force_save }
+        SettingsOutcome {
+            open,
+            dirty,
+            force_save,
+        }
     }
 
     /// Pad roles, the notes about them, and the trigger settings both pads share.
@@ -493,8 +497,12 @@ impl WheelOverlay {
         for side in PadSide::BOTH {
             let assignment = cfg.state.assignment_mut(side);
             let label = format!("{} Pad", side.label());
-            if p.combo(&label, assignment, &PadAssignment::ALL, PadAssignment::label)
-                && let Some(category) = assignment.category()
+            if p.combo(
+                &label,
+                assignment,
+                &PadAssignment::ALL,
+                PadAssignment::label,
+            ) && let Some(category) = assignment.category()
             {
                 self.preview_category = Some(category);
             }
@@ -502,7 +510,10 @@ impl WheelOverlay {
 
         let roles = cfg.state.assignments();
         if roles.left.is_disabled() && roles.right.is_disabled() {
-            p.note(PANEL_NOTE, "Both pads are Disabled; trackpad wheels are inactive.");
+            p.note(
+                PANEL_NOTE,
+                "Both pads are Disabled; trackpad wheels are inactive.",
+            );
         } else {
             for section in &CATEGORY_SECTIONS {
                 // A category's preferred pad is its primary one whenever it has one.
@@ -513,9 +524,26 @@ impl WheelOverlay {
             }
         }
 
-        p.combo("Trigger Mode", &mut cfg.state.trigger_mode, &TriggerMode::ALL, TriggerMode::label);
-        p.slider("Center Deadzone", 0.0, 0.65, "%.2f", &mut cfg.state.center_deadzone);
-        p.slider("Angle Hysteresis (deg)", 0.0, 15.0, "%.1f", &mut cfg.state.hysteresis_deg);
+        p.combo(
+            "Trigger Mode",
+            &mut cfg.state.trigger_mode,
+            &TriggerMode::ALL,
+            TriggerMode::label,
+        );
+        p.slider(
+            "Center Deadzone",
+            0.0,
+            0.65,
+            "%.2f",
+            &mut cfg.state.center_deadzone,
+        );
+        p.slider(
+            "Angle Hysteresis (deg)",
+            0.0,
+            15.0,
+            "%.1f",
+            &mut cfg.state.hysteresis_deg,
+        );
     }
 
     /// The Spells, Consumables or Hardswaps section: the widgets only that category has, then
@@ -566,7 +594,10 @@ impl WheelOverlay {
         snap: &HudSnapshot,
     ) -> bool {
         if !snap.diag.hardswap_ready {
-            p.note(PANEL_ERROR, format!("Hardswaps unavailable: {}", snap.diag.hardswap_status));
+            p.note(
+                PANEL_ERROR,
+                format!("Hardswaps unavailable: {}", snap.diag.hardswap_status),
+            );
         }
         if cfg.state.trigger_mode == TriggerMode::HoverOnly {
             p.note(
@@ -615,7 +646,10 @@ impl WheelOverlay {
             );
         }
         if show_charge_tuning {
-            p.check("Press Harder to Charge Cast (Spells)", &mut state.hard_press_charge_enabled);
+            p.check(
+                "Press Harder to Charge Cast (Spells)",
+                &mut state.hard_press_charge_enabled,
+            );
             if state.hard_press_charge_enabled {
                 let min_stage2 = state.min_charge_pressure_threshold();
                 let mut stage2_display = state.effective_charge_pressure_threshold();
@@ -629,7 +663,10 @@ impl WheelOverlay {
                     state.charge_pressure_threshold = stage2_display;
                 }
                 let mut hold_ms = state.full_charge_hold_ms as i32;
-                let (lo, hi) = (MIN_FULL_CHARGE_HOLD_MS as i32, MAX_FULL_CHARGE_HOLD_MS as i32);
+                let (lo, hi) = (
+                    MIN_FULL_CHARGE_HOLD_MS as i32,
+                    MAX_FULL_CHARGE_HOLD_MS as i32,
+                );
                 let hold = ui.slider_config("Full-Charge Hold (ms)", lo, hi);
                 if p.edited(hold.display_format("%d ms").build(&mut hold_ms)) {
                     state.full_charge_hold_ms = u32::try_from(hold_ms).unwrap_or(0);
@@ -648,7 +685,9 @@ impl WheelOverlay {
         );
         ui.same_line();
         if ui.small_button("Reset Peak") {
-            self.shared.reset_peak_pressure.store(true, Ordering::Release);
+            self.shared
+                .reset_peak_pressure
+                .store(true, Ordering::Release);
         }
     }
 
@@ -660,11 +699,18 @@ impl WheelOverlay {
         ui.same_line();
         if cfg.haptics_enabled {
             p.check("Zone-Crossing Ticks", &mut cfg.haptic_hover_ticks);
-            p.slider("Haptic Strength", 0.0, 1.0, "%.2f", &mut cfg.haptic_strength);
+            p.slider(
+                "Haptic Strength",
+                0.0,
+                1.0,
+                "%.2f",
+                &mut cfg.haptic_strength,
+            );
             for side in [PadSide::Left, PadSide::Right] {
                 if ui.small_button(format!("Test {}", side.label())) {
                     let strength = cfg.haptic_strength;
-                    self.shared.send_haptic(side, HapticEvent::CastClick, strength, None);
+                    self.shared
+                        .send_haptic(side, HapticEvent::CastClick, strength, None);
                 }
                 ui.same_line();
             }
@@ -695,9 +741,21 @@ impl WheelOverlay {
             "%.0f",
             &mut overlay.wheel_radius_px,
         );
-        p.slider("Pad Corner Rounding", 0.0, 0.50, "%.2f", &mut overlay.pad_corner_ratio);
+        p.slider(
+            "Pad Corner Rounding",
+            0.0,
+            0.50,
+            "%.2f",
+            &mut overlay.pad_corner_ratio,
+        );
         p.slider("Opacity", 0.25, 1.0, "%.2f", &mut overlay.opacity);
-        p.slider("Center Opacity", 0.0, 1.0, "%.2f", &mut overlay.center_opacity);
+        p.slider(
+            "Center Opacity",
+            0.0,
+            1.0,
+            "%.2f",
+            &mut overlay.center_opacity,
+        );
         if overlay.always_show {
             for side in PadSide::BOTH {
                 if !roles[side].is_disabled() {
@@ -715,7 +773,9 @@ impl WheelOverlay {
     fn category_anchors(&mut self, p: &mut Panel<'_>, cfg: &mut ModConfig) {
         let ui = p.ui;
         let (state, overlay) = (&cfg.state, &mut cfg.overlay);
-        let on_a_pad = CATEGORY_SECTIONS.iter().filter(|s| state.has_category(s.category));
+        let on_a_pad = CATEGORY_SECTIONS
+            .iter()
+            .filter(|s| state.has_category(s.category));
         if on_a_pad.clone().count() >= 2 {
             ui.text("Preview Wheel:");
             for section in on_a_pad {
@@ -730,7 +790,11 @@ impl WheelOverlay {
         }
 
         if state.has_category(PadCategory::Spells)
-            && p.anchor("Spell", &mut overlay.spell_anchor_x, &mut overlay.spell_anchor_y)
+            && p.anchor(
+                "Spell",
+                &mut overlay.spell_anchor_x,
+                &mut overlay.spell_anchor_y,
+            )
         {
             self.preview_category = Some(PadCategory::Spells);
         }
@@ -846,9 +910,7 @@ impl WheelOverlay {
             snap.diag.left_catalyst.can_incantation as u8,
             snap.diag.left_catalyst.is_weapon_catalyst as u8,
         ));
-        let fmt_vidx = |v: Option<i32>| {
-            v.map_or_else(|| "-".to_string(), |idx| idx.to_string())
-        };
+        let fmt_vidx = |v: Option<i32>| v.map_or_else(|| "-".to_string(), |idx| idx.to_string());
         ui.text(format!(
             "Input Idx: R1={} R2={} L1={} L2={} Use={} Dodge={}",
             fmt_vidx(snap.diag.vidx.attack),
@@ -870,9 +932,7 @@ impl WheelOverlay {
         ui.text(format!("Last Action: {}", snap.diag.last_action_summary));
         ui.text(format!(
             "Hardswap: {} | FMG: Goods={} Weapons={}",
-            snap.diag.hardswap_status,
-            snap.diag.goods_names_loaded,
-            snap.diag.weapon_names_loaded,
+            snap.diag.hardswap_status, snap.diag.goods_names_loaded, snap.diag.weapon_names_loaded,
         ));
         let icon_stats = self.icons.stats();
         ui.text(format!(
@@ -967,7 +1027,12 @@ impl WheelOverlay {
                 ));
                 let index = item.compact_index;
                 let queue = &self.shared.manual_test;
-                test_button(ui, format!("Use##item_{index}"), queue, ManualTest::UseItem(index));
+                test_button(
+                    ui,
+                    format!("Use##item_{index}"),
+                    queue,
+                    ManualTest::UseItem(index),
+                );
             }
         }
 
@@ -998,7 +1063,10 @@ impl WheelOverlay {
                 if snap.diag.hardswap_ready {
                     let (index, gaitem_handle) = (wep.compact_index, wep.gaitem_handle);
                     let queue = &self.shared.manual_test;
-                    let to = |is_right_hand| ManualTest::Hardswap { gaitem_handle, is_right_hand };
+                    let to = |is_right_hand| ManualTest::Hardswap {
+                        gaitem_handle,
+                        is_right_hand,
+                    };
                     test_button(ui, format!("Equip RH##wep_r_{index}"), queue, to(true));
                     test_button(ui, format!("Equip LH##wep_l_{index}"), queue, to(false));
                 }
@@ -1077,7 +1145,12 @@ impl Panel<'_> {
         if let Some(_combo) = self.ui.begin_combo(label, name(*value)) {
             for &item in all {
                 let selected = *value == item;
-                if self.ui.selectable_config(name(item)).selected(selected).build() {
+                if self
+                    .ui
+                    .selectable_config(name(item))
+                    .selected(selected)
+                    .build()
+                {
                     *value = item;
                     picked = true;
                 }
@@ -1174,7 +1247,12 @@ fn settings_status_header(ui: &Ui, snap: &HudSnapshot) {
 /// The Spells section's own widgets; returns whether one that changes the wheel was edited.
 fn spell_widgets(p: &mut Panel<'_>, cfg: &mut ModConfig) -> bool {
     if cfg.state.trigger_mode.casts_from_touchpad() {
-        p.combo("Cast Hand", &mut cfg.cast_hand, &CastHand::ALL, CastHand::label);
+        p.combo(
+            "Cast Hand",
+            &mut cfg.cast_hand,
+            &CastHand::ALL,
+            CastHand::label,
+        );
     } else {
         let hint = if cfg.state.lock_slot1_default_spell {
             "Hover selects spell; lifting reverts to Slot 1. Cast with R1/L1/R2/L2."
@@ -1196,7 +1274,10 @@ fn spell_widgets(p: &mut Panel<'_>, cfg: &mut ModConfig) -> bool {
 
 fn movement_section(p: &mut Panel<'_>, cfg: &mut ModConfig) {
     p.heading("Movement (Split Sprint / Dodge)");
-    p.check("Split Sprint / Dodge (Instant Dodge on B/Circle)", &mut cfg.split_sprint_dodge);
+    p.check(
+        "Split Sprint / Dodge (Instant Dodge on B/Circle)",
+        &mut cfg.split_sprint_dodge,
+    );
     if cfg.split_sprint_dodge {
         p.combo(
             "Sprint Back Paddle",
@@ -1424,7 +1505,13 @@ impl Wheel<'_> {
 
     /// Screen position of the icon of zone `zone`.
     fn icon_anchor(&self, zone: usize) -> [f32; 2] {
-        let offset = self.geom.icons.offsets.get(zone).copied().unwrap_or([0.0, 0.0]);
+        let offset = self
+            .geom
+            .icons
+            .offsets
+            .get(zone)
+            .copied()
+            .unwrap_or([0.0, 0.0]);
         [self.center[0] + offset[0], self.center[1] + offset[1]]
     }
 }
@@ -1452,7 +1539,12 @@ fn draw_wheel(
     draw_backing(c, &w);
     if w.geom.zones.is_empty() {
         let empty_label = empty_wheel_label(side, &c.cfg.state);
-        c.centered_text(center, &empty_label, rgb_a(COL_GOLD_MUTED, 0.72 * c.alpha), c.alpha);
+        c.centered_text(
+            center,
+            &empty_label,
+            rgb_a(COL_GOLD_MUTED, 0.72 * c.alpha),
+            c.alpha,
+        );
     }
     draw_zone_fills(c, &w);
     draw_dividers(c, &w);
@@ -1501,11 +1593,21 @@ fn draw_backing(c: &WheelCtx<'_>, w: &Wheel<'_>) {
                 ((corner_px + reach * HALO_CORNER_GROWTH) / (2.0 * halo_half)).clamp(0.0, 0.5);
             ring.iter()
                 .map(|&(a, _)| {
-                    offset_point(center, rounded_square_boundary_point(a, halo_ratio), halo_half)
+                    offset_point(
+                        center,
+                        rounded_square_boundary_point(a, halo_ratio),
+                        halo_half,
+                    )
                 })
                 .collect()
         };
-        draw_annular_strip(draw, &inner_ring, &outer_ring, true, rgb_a(rgb, opacity * alpha));
+        draw_annular_strip(
+            draw,
+            &inner_ring,
+            &outer_ring,
+            true,
+            rgb_a(rgb, opacity * alpha),
+        );
     }
 }
 
@@ -1566,7 +1668,11 @@ fn draw_zone_fills(c: &WheelCtx<'_>, w: &Wheel<'_>) {
 
         // Subtle category/school rim glow around the outer perimeter of each zone.
         if let Some(rim_col) = theme.rim {
-            rim(rim_inset * scale, color_at(rim_col, alpha * rim_alpha), rim_thick * scale);
+            rim(
+                rim_inset * scale,
+                color_at(rim_col, alpha * rim_alpha),
+                rim_thick * scale,
+            );
         }
         if let Some((rim_col, thick)) = active_rim_style(z, pulse, scale, alpha) {
             rim(2.2 * scale, rim_col, thick);
@@ -1583,7 +1689,11 @@ fn draw_dividers(c: &WheelCtx<'_>, w: &Wheel<'_>) {
     let div_col = rgb_a(COL_GOLD_MUTED, 0.34 * alpha);
     let div_thick = (1.0 * scale).max(1.0);
     for z in &w.view.slots {
-        let first_sample = w.geom.zones.get(z.zone).and_then(|zone| zone.samples.first());
+        let first_sample = w
+            .geom
+            .zones
+            .get(z.zone)
+            .and_then(|zone| zone.samples.first());
         if let Some(&(a0, p0_norm)) = first_sample {
             let p0 = polar_point(w.center, w.geom.inner_r, a0);
             draw.add_line(p0, w.to_screen(p0_norm), div_col)
@@ -1655,10 +1765,14 @@ fn draw_medallion(c: &WheelCtx<'_>, w: &Wheel<'_>) {
         .num_segments(MEDALLION_SEGMENTS)
         .build();
     if inner_r > 6.0 * scale {
-        draw.add_circle(center, inner_r - 3.5 * scale, rgb_a(COL_GOLD_DIM, 0.42 * alpha))
-            .thickness((0.9 * scale).max(0.8))
-            .num_segments(MEDALLION_SEGMENTS)
-            .build();
+        draw.add_circle(
+            center,
+            inner_r - 3.5 * scale,
+            rgb_a(COL_GOLD_DIM, 0.42 * alpha),
+        )
+        .thickness((0.9 * scale).max(0.8))
+        .num_segments(MEDALLION_SEGMENTS)
+        .build();
     }
 
     if center_alpha > MIN_CENTER_ALPHA {
@@ -1688,7 +1802,15 @@ fn draw_charge_arc(c: &WheelCtx<'_>, w: &Wheel<'_>) {
     } else {
         let arc_r = 12.0 * scale;
         let backing = rgb_a(COL_OBSIDIAN, CHARGE_ARC_BACKING_ALPHA * c.alpha);
-        draw_arc(c.draw, w.center, arc_r, progress, backing, thickness + 3.0 * scale, 36);
+        draw_arc(
+            c.draw,
+            w.center,
+            arc_r,
+            progress,
+            backing,
+            thickness + 3.0 * scale,
+            36,
+        );
         arc_r
     };
     let gold = pulsing_gold(CHARGE_ARC_GOLD, c.pulse, c.alpha);
@@ -1747,7 +1869,13 @@ fn draw_banner(c: &WheelCtx<'_>, w: &Wheel<'_>, show_top_pad_badge: bool) {
         let ribbon_center = [center[0], ribbon_y];
         draw_elden_ring_ribbon(c, ribbon_center, ribbon_w, ribbon_h);
         let badge_col = rgb_a(COL_IVORY, 0.94 * alpha);
-        c.sized_text(ribbon_center, badge_size, &text.role_badge, badge_col, alpha);
+        c.sized_text(
+            ribbon_center,
+            badge_size,
+            &text.role_badge,
+            badge_col,
+            alpha,
+        );
     }
 
     let banner_center = [banner_pos.center_x, banner_pos.center_y];
@@ -1765,7 +1893,13 @@ fn draw_banner(c: &WheelCtx<'_>, w: &Wheel<'_>, show_top_pad_badge: bool) {
         let title_y = banner_center[1] - sub_h * 0.5 - 2.0 * scale;
         {
             let _font_tok = c.banner_font.map(|f| ui.push_font(f));
-            c.sized_text([banner_center[0], title_y], title_size, title, title_col, alpha);
+            c.sized_text(
+                [banner_center[0], title_y],
+                title_size,
+                title,
+                title_col,
+                alpha,
+            );
         }
         sub_pos[1] = banner_center[1] + title_h * 0.5 + 1.0 * scale;
     }
@@ -1784,7 +1918,11 @@ fn draw_thumb_cursor(c: &WheelCtx<'_>, w: &Wheel<'_>) {
     let (draw, scale, alpha, pulse) = (c.draw, c.scale, c.alpha, c.pulse);
     let cfg = &c.cfg.state;
     let is_spells = w.view.category == PadCategory::Spells;
-    let dot = w.to_screen(clamp_to_rounded_square(sample.x, sample.y, w.geom.corner_ratio));
+    let dot = w.to_screen(clamp_to_rounded_square(
+        sample.x,
+        sample.y,
+        w.geom.corner_ratio,
+    ));
     let active_press = pad.effective_clicked || w.view.pad_acting;
     let stage2_flare = is_spells && (w.view.charge_locked || pad.effective_charge_pressed);
 
@@ -1800,7 +1938,11 @@ fn draw_thumb_cursor(c: &WheelCtx<'_>, w: &Wheel<'_>) {
             } else {
                 (sample.pressure / stage2_thresh).clamp(0.0, 1.0)
             };
-            let gauge_r = (if stage2_flare { 15.5 + 2.0 * pulse } else { 14.0 }) * scale;
+            let gauge_r = (if stage2_flare {
+                15.5 + 2.0 * pulse
+            } else {
+                14.0
+            }) * scale;
             draw.add_circle(dot, gauge_r, rgb_a(COL_GOLD_DIM, 0.34 * alpha))
                 .thickness((1.2 * scale).max(1.0))
                 .num_segments(24)
@@ -1819,14 +1961,22 @@ fn draw_thumb_cursor(c: &WheelCtx<'_>, w: &Wheel<'_>) {
 
     if active_press {
         let glow_r = (11.5 + 3.5 * pulse) * scale;
-        draw.add_circle(dot, glow_r, rgb_a(COL_GOLD_BRIGHT, (0.28 + 0.24 * pulse) * alpha))
-            .filled(true)
-            .num_segments(20)
-            .build();
-        draw.add_circle(dot, glow_r, rgb_a(COL_GOLD_BRIGHT, (0.72 + 0.24 * pulse) * alpha))
-            .thickness((1.5 * scale).max(1.2))
-            .num_segments(20)
-            .build();
+        draw.add_circle(
+            dot,
+            glow_r,
+            rgb_a(COL_GOLD_BRIGHT, (0.28 + 0.24 * pulse) * alpha),
+        )
+        .filled(true)
+        .num_segments(20)
+        .build();
+        draw.add_circle(
+            dot,
+            glow_r,
+            rgb_a(COL_GOLD_BRIGHT, (0.72 + 0.24 * pulse) * alpha),
+        )
+        .thickness((1.5 * scale).max(1.2))
+        .num_segments(20)
+        .build();
     }
 
     let core_r = (if active_press { 6.5 } else { 4.8 }) * scale;
@@ -1866,7 +2016,9 @@ fn draw_slot_content(c: &WheelCtx<'_>, w: &Wheel<'_>, z: &SlotView<'_>) {
         1.0
     };
     let icons = &w.geom.icons;
-    let icon_side = (icons.base_side * hover_boost).min(icons.max_boosted_side).max(1.0);
+    let icon_side = (icons.base_side * hover_boost)
+        .min(icons.max_boosted_side)
+        .max(1.0);
     let half_icon = icon_side * 0.5;
     let img_min = [icon_center[0] - half_icon, icon_center[1] - half_icon];
     let img_max = [icon_center[0] + half_icon, icon_center[1] + half_icon];
@@ -1900,8 +2052,18 @@ fn draw_slot_content(c: &WheelCtx<'_>, w: &Wheel<'_>, z: &SlotView<'_>) {
     // Subtle golden diamond pip indicating Elden Ring's currently active D-pad slot.
     if z.is_selected_in_game {
         let pip_pos = [img_max[0] - 4.0 * scale, img_min[1] + 4.0 * scale];
-        draw_diamond(draw, pip_pos, 5.2 * scale, rgb_a(COL_OBSIDIAN, 0.90 * alpha));
-        draw_diamond(draw, pip_pos, 3.6 * scale, rgb_a(COL_GOLD_BRIGHT, 0.95 * alpha));
+        draw_diamond(
+            draw,
+            pip_pos,
+            5.2 * scale,
+            rgb_a(COL_OBSIDIAN, 0.90 * alpha),
+        );
+        draw_diamond(
+            draw,
+            pip_pos,
+            3.6 * scale,
+            rgb_a(COL_GOLD_BRIGHT, 0.95 * alpha),
+        );
     }
 
     // Align the compact slot/cost/quantity pill flush with the icon's bottom edge so
@@ -1920,7 +2082,12 @@ fn draw_slot_label(c: &WheelCtx<'_>, anchor: [f32; 2], slot: WheelSlot<'_>, is_h
         rgb_a(COL_IVORY, 0.88 * alpha)
     };
 
-    c.centered_text([anchor[0], anchor[1] - 7.0 * scale], &short_name, name_col, alpha);
+    c.centered_text(
+        [anchor[0], anchor[1] - 7.0 * scale],
+        &short_name,
+        name_col,
+        alpha,
+    );
 
     draw_slot_sub_caption(c, [anchor[0], anchor[1] + 10.0 * scale], false, slot);
 }
@@ -2046,7 +2213,12 @@ fn pulsing_gold(
     pulse: f32,
     alpha: f32,
 ) -> ImColor32 {
-    rgba(1.0, green + green_swing * pulse, blue + blue_swing * pulse, opacity * alpha)
+    rgba(
+        1.0,
+        green + green_swing * pulse,
+        blue + blue_swing * pulse,
+        opacity * alpha,
+    )
 }
 
 /// The rim that marks a slot as acting, hovered or selected in game, as `(color, thickness)`;
@@ -2058,7 +2230,10 @@ fn active_rim_style(
     alpha: f32,
 ) -> Option<(ImColor32, f32)> {
     if z.is_acting {
-        Some((pulsing_gold(ACTING_RIM_GOLD, pulse, alpha), (3.0 + 0.8 * pulse) * scale))
+        Some((
+            pulsing_gold(ACTING_RIM_GOLD, pulse, alpha),
+            (3.0 + 0.8 * pulse) * scale,
+        ))
     } else if z.is_hovered {
         Some((rgb_a(COL_GOLD_BRIGHT, 0.92 * alpha), 2.5 * scale))
     } else if z.is_selected_in_game {
@@ -2195,7 +2370,9 @@ fn draw_elden_ring_ribbon(c: &WheelCtx<'_>, center: [f32; 2], width: f32, height
         let clear = rgb_a(rgb, 0.0);
         draw.add_rect_filled_multicolor([x0, top], [x1, bottom], clear, solid, solid, clear);
         if x2 > x1 {
-            draw.add_rect([x1, top], [x2, bottom], solid).filled(true).build();
+            draw.add_rect([x1, top], [x2, bottom], solid)
+                .filled(true)
+                .build();
         }
         draw.add_rect_filled_multicolor([x2, top], [x3, bottom], solid, clear, clear, solid);
     };
@@ -2240,7 +2417,10 @@ fn draw_arc(
 
 fn polar_point(center: [f32; 2], radius: f32, angle_deg: f32) -> [f32; 2] {
     let rad = angle_deg * (PI / 180.0);
-    [center[0] + radius * rad.sin(), center[1] - radius * rad.cos()]
+    [
+        center[0] + radius * rad.sin(),
+        center[1] - radius * rad.cos(),
+    ]
 }
 
 /// `center + p * k`: a point given relative to `center` in units of `k` pixels.
@@ -2314,10 +2494,7 @@ fn load_elden_ring_fonts(ctx: &mut Context, ui_scale: f32) -> Option<usize> {
         }]);
         debug!(
             font = candidate,
-            base_px,
-            banner_px,
-            banner_idx,
-            "Loaded system serif font for HUD overlay"
+            base_px, banner_px, banner_idx, "Loaded system serif font for HUD overlay"
         );
         return Some(banner_idx);
     }
@@ -2329,7 +2506,10 @@ fn load_elden_ring_fonts(ctx: &mut Context, ui_scale: f32) -> Option<usize> {
             ..FontConfig::default()
         }),
     }]);
-    debug!(fallback_px, "No system serif TTF found; using scaled ImGui default font");
+    debug!(
+        fallback_px,
+        "No system serif TTF found; using scaled ImGui default font"
+    );
     None
 }
 
