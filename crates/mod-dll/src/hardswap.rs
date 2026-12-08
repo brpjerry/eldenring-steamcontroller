@@ -26,7 +26,10 @@ impl std::fmt::Display for EquipGearScanError {
             Self::NotFound => write!(f, "EquipGear AOB pattern not found"),
             Self::Ambiguous => write!(f, "EquipGear AOB pattern matched multiple locations"),
             Self::InvalidPrologue => {
-                write!(f, "EquipGear AOB match is not at a valid 16-byte-aligned prologue")
+                write!(
+                    f,
+                    "EquipGear AOB match is not at a valid 16-byte-aligned prologue"
+                )
             }
         }
     }
@@ -136,7 +139,8 @@ pub mod runtime {
     /// - `arg5`: `force_equip` (`1`)
     /// - `arg6`: `update_entries` (`1`)
     /// - `arg7`: `0`
-    pub type EquipGearFn = unsafe extern "C" fn(*mut EquipGameData, u32, *const u32, u32, u8, u8, u8);
+    pub type EquipGearFn =
+        unsafe extern "C" fn(*mut EquipGameData, u32, *const u32, u32, u8, u8, u8);
 
     /// Scans the executable sections of the running `eldenring.exe` image to resolve
     /// `EquipGameData::EquipGear`. Returns `Err(reason)` cleanly if the signature cannot be
@@ -156,13 +160,15 @@ pub mod runtime {
                 Ok(func_off) => {
                     if resolved.is_some() {
                         return Err(
-                            "EquipGear AOB matched across multiple executable sections".to_string(),
+                            "EquipGear AOB matched across multiple executable sections".to_string()
                         );
                     }
                     let rva = section.VirtualAddress as usize + func_off;
                     resolved = Some((code[func_off..].as_ptr(), rva));
                 }
-                Err(err @ (EquipGearScanError::Ambiguous | EquipGearScanError::InvalidPrologue)) => {
+                Err(
+                    err @ (EquipGearScanError::Ambiguous | EquipGearScanError::InvalidPrologue),
+                ) => {
                     return Err(err.to_string());
                 }
                 Err(EquipGearScanError::NotFound | EquipGearScanError::SectionTooSmall) => {}
@@ -247,7 +253,11 @@ pub mod runtime {
         }
 
         if let Some(reason) = hardswap_lockout_reason(player_ins) {
-            debug!(reason, slot = slot_idx, "Blocked hardswap during vanilla lockout");
+            debug!(
+                reason,
+                slot = slot_idx,
+                "Blocked hardswap during vanilla lockout"
+            );
             return HardswapOutcome::LockedOut(reason);
         }
 
@@ -275,9 +285,9 @@ pub mod runtime {
         }
 
         // Check if this exact weapon instance is already equipped in another armament slot (0..=5).
-        let existing_other_slot = ARMAMENT_SLOTS.into_iter().find(|&s| {
-            s != target_slot && equip_data.chr_asm.gaitem_handles[s] == target_handle
-        });
+        let existing_other_slot = ARMAMENT_SLOTS
+            .into_iter()
+            .find(|&s| s != target_slot && equip_data.chr_asm.gaitem_handles[s] == target_handle);
         let prev_target_handle = equip_data.chr_asm.gaitem_handles[target_slot];
         let prev_target_inv_slot = equip_data.equipment_item_idx_list[target_slot];
 
@@ -318,8 +328,14 @@ mod tests {
     #[test]
     fn hardswap_summary_gives_each_outcome_its_diagnostics_text() {
         let summary = |outcome: HardswapOutcome| outcome.summary("LH", "Claymore +3");
-        assert_eq!(summary(HardswapOutcome::Swapped), "Hardswap LH: Claymore +3");
-        assert_eq!(summary(HardswapOutcome::AlreadyEquipped), "Already in LH: Claymore +3");
+        assert_eq!(
+            summary(HardswapOutcome::Swapped),
+            "Hardswap LH: Claymore +3"
+        );
+        assert_eq!(
+            summary(HardswapOutcome::AlreadyEquipped),
+            "Already in LH: Claymore +3"
+        );
         assert_eq!(
             summary(HardswapOutcome::LockedOut("mid-dodge")),
             "Hardswap blocked (mid-dodge): Claymore +3"
@@ -328,8 +344,14 @@ mod tests {
             summary(HardswapOutcome::Unavailable),
             "Hardswap unavailable (EquipGear not resolved)"
         );
-        assert_eq!(summary(HardswapOutcome::InvalidSlot), "Hardswap stale slot: Claymore +3");
-        assert_eq!(HardswapOutcome::Swapped.summary("RH", "Staff"), "Hardswap RH: Staff");
+        assert_eq!(
+            summary(HardswapOutcome::InvalidSlot),
+            "Hardswap stale slot: Claymore +3"
+        );
+        assert_eq!(
+            HardswapOutcome::Swapped.summary("RH", "Staff"),
+            "Hardswap RH: Staff"
+        );
     }
 
     // Bugs caught: 0, False positives: 0

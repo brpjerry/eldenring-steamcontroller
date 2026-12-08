@@ -182,12 +182,24 @@ mod tests {
         );
 
         // Custom overrides take precedence over FMG (exact param_id omits duplicate suffix).
-        assert_eq!(lookup_weapon_name(33_090_010, &fmg, &custom), "My Exact Scepter");
-        assert_eq!(lookup_weapon_name(3_000_025, &fmg, &custom), "Custom Greatsword +25");
+        assert_eq!(
+            lookup_weapon_name(33_090_010, &fmg, &custom),
+            "My Exact Scepter"
+        );
+        assert_eq!(
+            lookup_weapon_name(3_000_025, &fmg, &custom),
+            "Custom Greatsword +25"
+        );
 
         // Unknown weapon ID falls back cleanly with upgrade suffix.
-        assert_eq!(lookup_weapon_name(99_990_007, &fmg, &custom), "Weapon #99990000 +7");
-        assert_eq!(lookup_weapon_name(99_990_000, &fmg, &custom), "Weapon #99990000");
+        assert_eq!(
+            lookup_weapon_name(99_990_007, &fmg, &custom),
+            "Weapon #99990000 +7"
+        );
+        assert_eq!(
+            lookup_weapon_name(99_990_000, &fmg, &custom),
+            "Weapon #99990000"
+        );
     }
 
     // Pins each (source, id candidate) branch of the weapon name lookup on the same infused,

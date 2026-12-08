@@ -60,9 +60,15 @@ mod tests {
         let none = BTreeMap::new();
 
         assert_eq!(lookup_spell_name(4000, &goods, &none), "Glintstone Pebble");
-        assert_eq!(lookup_spell_name(2004320, &goods, &custom), "Rellana's Twin Moons");
+        assert_eq!(
+            lookup_spell_name(2004320, &goods, &custom),
+            "Rellana's Twin Moons"
+        );
         assert_eq!(lookup_spell_name(4000, &goods, &custom), "Super Pebble");
-        assert_eq!(lookup_spell_name(99999, &goods, &custom), "Custom Overhaul Spell");
+        assert_eq!(
+            lookup_spell_name(99999, &goods, &custom),
+            "Custom Overhaul Spell"
+        );
         assert_eq!(lookup_spell_name(123456, &goods, &custom), "Spell #123456");
         // While the FMG loader is still running, names fall back to the id; overrides still apply.
         assert_eq!(lookup_spell_name(4000, &none, &none), "Spell #4000");

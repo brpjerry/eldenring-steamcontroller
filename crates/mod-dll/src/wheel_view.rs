@@ -158,7 +158,10 @@ impl<'a> WheelView<'a> {
     /// The slot the banner names: the hovered one, else the wheel slot selected in game.
     fn banner_slot(&self) -> Option<WheelSlot<'a>> {
         self.hovered_slot().or_else(|| {
-            self.slots.iter().find(|z| z.is_selected_in_game).map(|z| z.slot)
+            self.slots
+                .iter()
+                .find(|z| z.is_selected_in_game)
+                .map(|z| z.slot)
         })
     }
 }
@@ -247,24 +250,30 @@ fn spell_banner(
             snap.diag.left_catalyst,
         )
     };
-    let hand_hint: Cow<'_, str> = if snap.slot2_reserved
-        && spell.is_some_and(|s| s.compact_index == 1)
-    {
-        "R2".into()
-    } else if !cfg.state.trigger_mode.casts_from_touchpad() {
-        "HOVER SELECT".into()
-    } else if cfg.cast_hand == CastHand::Auto {
-        match spell.map(|s| cast_button(s.school)) {
-            Some(Some(button)) => format!("AUTO {}", button.label()).into(),
-            Some(None) => "NO CATALYST".into(),
-            None => "AUTO".into(),
-        }
+    let hand_hint: Cow<'_, str> =
+        if snap.slot2_reserved && spell.is_some_and(|s| s.compact_index == 1) {
+            "R2".into()
+        } else if !cfg.state.trigger_mode.casts_from_touchpad() {
+            "HOVER SELECT".into()
+        } else if cfg.cast_hand == CastHand::Auto {
+            match spell.map(|s| cast_button(s.school)) {
+                Some(Some(button)) => format!("AUTO {}", button.label()).into(),
+                Some(None) => "NO CATALYST".into(),
+                None => "AUTO".into(),
+            }
+        } else {
+            let school = spell.map_or(SpellSchool::Other, |s| s.school);
+            cast_button(school).map_or("--", CastButton::label).into()
+        };
+    let charging = if view.charge_locked {
+        "  |  CHARGING"
     } else {
-        let school = spell.map_or(SpellSchool::Other, |s| s.school);
-        cast_button(school).map_or("--", CastButton::label).into()
+        ""
     };
-    let charging = if view.charge_locked { "  |  CHARGING" } else { "" };
-    let hint = format!("{hand_hint}{charging}  |  FP {}/{}", snap.current_fp, snap.max_fp);
+    let hint = format!(
+        "{hand_hint}{charging}  |  FP {}/{}",
+        snap.current_fp, snap.max_fp
+    );
     let title = spell.map(|sp| {
         if sp.fp_cost > 0 {
             format!("{}   ({} FP)", sp.name, sp.fp_cost)
@@ -599,14 +608,28 @@ mod tests {
         let zones: Vec<_> = view
             .slots
             .iter()
-            .map(|z| (z.zone, z.slot.name(), z.is_hovered, z.is_acting, z.is_selected_in_game))
+            .map(|z| {
+                (
+                    z.zone,
+                    z.slot.name(),
+                    z.is_hovered,
+                    z.is_acting,
+                    z.is_selected_in_game,
+                )
+            })
             .collect();
         assert_eq!(
             zones,
-            [(0, "Carian Slicer", true, true, false), (2, "Urgent Heal", false, false, true)]
+            [
+                (0, "Carian Slicer", true, true, false),
+                (2, "Urgent Heal", false, false, true)
+            ]
         );
         assert!(view.pad_acting && view.charge_locked);
-        assert_eq!(view.hovered_slot().map(WheelSlot::name), Some("Carian Slicer"));
+        assert_eq!(
+            view.hovered_slot().map(WheelSlot::name),
+            Some("Carian Slicer")
+        );
 
         // The other pad's wheel is neither acting nor hovered.
         let left = WheelView::new(&cfg, &snap, PadSide::Left, &spells);
@@ -736,18 +759,27 @@ mod tests {
             item.raw_slot_index += 1;
         }
         // Quick Slot 1 is off the wheel by default, which leaves the Left wheel items 1 to 4.
-        assert_eq!(planned_wheel(&cfg, &snap, PadSide::Left).slots, [1, 2, 3, 4]);
+        assert_eq!(
+            planned_wheel(&cfg, &snap, PadSide::Left).slots,
+            [1, 2, 3, 4]
+        );
         let banner = |cfg: &ModConfig, snap: &mut HudSnapshot, hovered: Option<usize>| {
             planned_banner(cfg, snap, PadSide::Left, hovered)
         };
 
         let empty = banner(&cfg, &mut snap, Some(0));
-        assert_eq!(empty.title.as_deref(), Some("Flask of Cerulean Tears   (EMPTY)"));
+        assert_eq!(
+            empty.title.as_deref(),
+            Some("Flask of Cerulean Tears   (EMPTY)")
+        );
         assert_eq!(empty.subtitle, "L ITEMS  |  EMPTY");
         assert!(empty.title_is_hovered && empty.title_unusable);
 
         let stack = banner(&cfg, &mut snap, Some(1));
-        assert_eq!(stack.title.as_deref(), Some("Ancestral Infant's Head   (x2, 12 FP)"));
+        assert_eq!(
+            stack.title.as_deref(),
+            Some("Ancestral Infant's Head   (x2, 12 FP)")
+        );
         assert_eq!(stack.subtitle, "L ITEMS  |  USE ITEM (X)");
         assert!(!stack.title_unusable);
 
@@ -755,13 +787,19 @@ mod tests {
         assert_eq!(free_tool.title.as_deref(), Some("Spectral Steed Whistle"));
 
         let low_fp = banner(&cfg, &mut snap, Some(3));
-        assert_eq!(low_fp.title.as_deref(), Some("Black Knife Tiche   (100 FP)"));
+        assert_eq!(
+            low_fp.title.as_deref(),
+            Some("Black Knife Tiche   (100 FP)")
+        );
         assert_eq!(low_fp.subtitle, "L ITEMS  |  LOW FP");
         assert!(low_fp.title_unusable);
 
         // Without a hover: Quick Slot 1 is off the wheel and selected in game (raw slot 0).
         let slot1 = banner(&cfg, &mut snap, None);
-        assert_eq!(slot1.title.as_deref(), Some("Flask of Crimson Tears   (x3)"));
+        assert_eq!(
+            slot1.title.as_deref(),
+            Some("Flask of Crimson Tears   (x3)")
+        );
         assert!(!slot1.title_is_hovered);
         // A wheel item selected in game is found by its raw belt slot (3), not its index (2).
         snap.active_quick_raw_slot = 3;
@@ -772,21 +810,33 @@ mod tests {
         snap.active_quick_raw_slot = 0;
 
         cfg.state.trigger_mode = TriggerMode::HoverOnly;
-        assert_eq!(banner(&cfg, &mut snap, Some(1)).subtitle, "L ITEMS  |  HOVER SELECT");
+        assert_eq!(
+            banner(&cfg, &mut snap, Some(1)).subtitle,
+            "L ITEMS  |  HOVER SELECT"
+        );
 
         // Unlocked, Quick Slot 1 is on the wheel and named as its selected slot.
         cfg.state.lock_slot1_default_consumable = false;
         let unlocked = banner(&cfg, &mut snap, None);
-        assert_eq!(unlocked.title.as_deref(), Some("Flask of Crimson Tears   (x3)"));
+        assert_eq!(
+            unlocked.title.as_deref(),
+            Some("Flask of Crimson Tears   (x3)")
+        );
         assert_eq!(unlocked.subtitle, "L ITEMS  |  HOVER SELECT");
 
         // On the other pad's wheel instead, it is not named here.
         cfg.state.right_pad_assignment = PadAssignment::Consumables;
         cfg.state.left_pad_assignment = PadAssignment::ConsumableOverflow;
         cfg.state.primary_pad_max_consumables = 1;
-        assert_eq!(planned_wheel(&cfg, &snap, PadSide::Left).slots, [1, 2, 3, 4]);
+        assert_eq!(
+            planned_wheel(&cfg, &snap, PadSide::Left).slots,
+            [1, 2, 3, 4]
+        );
         let none = banner(&cfg, &mut snap, None);
-        assert_eq!((none.title, none.subtitle.as_str()), (None, "L ITEMS+  |  HOVER SELECT"));
+        assert_eq!(
+            (none.title, none.subtitle.as_str()),
+            (None, "L ITEMS+  |  HOVER SELECT")
+        );
     }
 
     // Bugs caught: 0, False positives: 0
@@ -825,7 +875,10 @@ mod tests {
         // The Left pad swaps the left hand, which holds none of the weapons: nothing is named
         // until its one zone, the Dagger (weapon 2), is hovered.
         let left = banner(&cfg, &mut snap, PadSide::Left, None);
-        assert_eq!((left.title, left.subtitle.as_str()), (None, "L SWAP+  |  SWAP LH"));
+        assert_eq!(
+            (left.title, left.subtitle.as_str()),
+            (None, "L SWAP+  |  SWAP LH")
+        );
         cfg.state.trigger_mode = TriggerMode::HoverOnly;
         let click = banner(&cfg, &mut snap, PadSide::Left, Some(0));
         assert_eq!(click.title.as_deref(), Some("Dagger"));
@@ -837,7 +890,10 @@ mod tests {
         assert!(locked.title_unusable);
         // The flag describes the named weapon: a banner that names none does not set it.
         let untitled = banner(&cfg, &mut snap, PadSide::Left, None);
-        assert_eq!((untitled.title, untitled.subtitle.as_str()), (None, "L SWAP+  |  LOCKED"));
+        assert_eq!(
+            (untitled.title, untitled.subtitle.as_str()),
+            (None, "L SWAP+  |  LOCKED")
+        );
         assert!(!untitled.title_unusable);
         snap.diag.hardswap_ready = false;
         let unavailable = banner(&cfg, &mut snap, PadSide::Right, Some(1));
@@ -864,20 +920,35 @@ mod tests {
         // The badge counts compact indices, whatever raw slot the spell sits in.
         let mut comet = spell(1, "Comet", SpellSchool::Sorcery, 24);
         comet.raw_slot_index = 5;
-        assert_eq!(captions(WheelSlot::Spell(&comet)), ["", "#2", "24 FP", "#2  24 FP"]);
+        assert_eq!(
+            captions(WheelSlot::Spell(&comet)),
+            ["", "#2", "24 FP", "#2  24 FP"]
+        );
         let free = spell(3, "Urgent Heal", SpellSchool::Incantation, 0);
         assert_eq!(captions(WheelSlot::Spell(&free)), ["", "#4", "", "#4"]);
 
         let stack = item(0, "Flask", 3, 0);
-        assert_eq!(captions(WheelSlot::Consumable(&stack)), ["", "#1", "x3", "#1  x3"]);
+        assert_eq!(
+            captions(WheelSlot::Consumable(&stack)),
+            ["", "#1", "x3", "#1  x3"]
+        );
         // An empty stack shows `0`; a stack's FP cost is only in the banner.
         let empty = item(2, "Head", 0, 12);
-        assert_eq!(captions(WheelSlot::Consumable(&empty)), ["", "#3", "0", "#3  0"]);
+        assert_eq!(
+            captions(WheelSlot::Consumable(&empty)),
+            ["", "#3", "0", "#3  0"]
+        );
         // A reusable tool shows its FP cost, or nothing when it is free.
         let ashes = tool(4, "Tiche", 100);
-        assert_eq!(captions(WheelSlot::Consumable(&ashes)), ["", "#5", "100 FP", "#5  100 FP"]);
+        assert_eq!(
+            captions(WheelSlot::Consumable(&ashes)),
+            ["", "#5", "100 FP", "#5  100 FP"]
+        );
         let whistle = tool(5, "Whistle", 0);
-        assert_eq!(captions(WheelSlot::Consumable(&whistle)), ["", "#6", "", "#6"]);
+        assert_eq!(
+            captions(WheelSlot::Consumable(&whistle)),
+            ["", "#6", "", "#6"]
+        );
     }
 
     // Bugs caught: 0, False positives: 0
@@ -896,12 +967,21 @@ mod tests {
         // In the left hand while the wheel swaps the right hand: `LH` under every toggle
         // combination. The same weapon on a left-hand wheel is in its target hand: no tag.
         claymore.equipped_left_active = true;
-        assert_eq!(captions(slot(&claymore, true)), ["LH", "#1 LH", "+25 LH", "#1 +25 LH"]);
-        assert_eq!(captions(slot(&claymore, false)), ["", "#1", "+25", "#1 +25"]);
+        assert_eq!(
+            captions(slot(&claymore, true)),
+            ["LH", "#1 LH", "+25 LH", "#1 +25 LH"]
+        );
+        assert_eq!(
+            captions(slot(&claymore, false)),
+            ["", "#1", "+25", "#1 +25"]
+        );
 
         let mut dagger = weapon(1, "Dagger", 0);
         dagger.equipped_right_active = true;
-        assert_eq!(captions(slot(&dagger, false)), ["RH", "#2 RH", "RH", "#2 RH"]);
+        assert_eq!(
+            captions(slot(&dagger, false)),
+            ["RH", "#2 RH", "RH", "#2 RH"]
+        );
         assert_eq!(captions(slot(&dagger, true)), ["", "#2", "", "#2"]);
     }
 
@@ -913,7 +993,10 @@ mod tests {
         assert_eq!(abbreviate_name("Glintstone Pebble"), "Glintstone Pe.");
         // Counted in characters, not bytes: 14 two-byte characters fit, 15 are cut to 13.
         assert_eq!(abbreviate_name(&"é".repeat(14)), "é".repeat(14));
-        assert_eq!(abbreviate_name(&"é".repeat(15)), format!("{}.", "é".repeat(13)));
+        assert_eq!(
+            abbreviate_name(&"é".repeat(15)),
+            format!("{}.", "é".repeat(13))
+        );
     }
 
     // Bugs caught: 0, False positives: 0
@@ -923,7 +1006,10 @@ mod tests {
         assert_eq!(role_badge(PadSide::Right, &cfg), "R SPELLS");
         assert_eq!(role_badge(PadSide::Left, &cfg), "L SPELLS+");
         assert_eq!(empty_wheel_label(PadSide::Right, &cfg), "R SPELLS (empty)");
-        assert_eq!(empty_wheel_label(PadSide::Left, &cfg), "L SPELLS+ (overflow)");
+        assert_eq!(
+            empty_wheel_label(PadSide::Left, &cfg),
+            "L SPELLS+ (overflow)"
+        );
     }
 
     // Bugs caught: 0, False positives: 0
@@ -934,10 +1020,19 @@ mod tests {
             left_pad_assignment: PadAssignment::Consumables,
             ..StateConfig::default()
         };
-        assert_eq!(preview_pad(Some(PadCategory::Consumables), None, &cfg), Some(PadSide::Left));
-        assert_eq!(preview_pad(Some(PadCategory::Spells), None, &cfg), Some(PadSide::Right));
+        assert_eq!(
+            preview_pad(Some(PadCategory::Consumables), None, &cfg),
+            Some(PadSide::Left)
+        );
+        assert_eq!(
+            preview_pad(Some(PadCategory::Spells), None, &cfg),
+            Some(PadSide::Right)
+        );
         // No pad has the category, or nothing is being edited: the primary Spells pad.
-        assert_eq!(preview_pad(Some(PadCategory::Hardswaps), None, &cfg), Some(PadSide::Right));
+        assert_eq!(
+            preview_pad(Some(PadCategory::Hardswaps), None, &cfg),
+            Some(PadSide::Right)
+        );
         assert_eq!(preview_pad(None, None, &cfg), Some(PadSide::Right));
 
         // No Spells pad either: the first enabled pad, Right before Left.
@@ -957,16 +1052,28 @@ mod tests {
             ..StateConfig::default()
         };
         let hardswaps = Some(PadCategory::Hardswaps);
-        assert_eq!(preview_pad(hardswaps, Some(false), &cfg), Some(PadSide::Left));
-        assert_eq!(preview_pad(hardswaps, Some(true), &cfg), Some(PadSide::Right));
+        assert_eq!(
+            preview_pad(hardswaps, Some(false), &cfg),
+            Some(PadSide::Left)
+        );
+        assert_eq!(
+            preview_pad(hardswaps, Some(true), &cfg),
+            Some(PadSide::Right)
+        );
         assert_eq!(preview_pad(hardswaps, None, &cfg), Some(PadSide::Right));
 
         // The dragged hand's pad is not a Hardswaps pad: the category's preferred pad.
         cfg.left_pad_assignment = PadAssignment::Spells;
-        assert_eq!(preview_pad(hardswaps, Some(false), &cfg), Some(PadSide::Right));
+        assert_eq!(
+            preview_pad(hardswaps, Some(false), &cfg),
+            Some(PadSide::Right)
+        );
         // Outside Match Pad the hand override is ignored.
         cfg.left_pad_assignment = PadAssignment::HardswapOverflow;
         cfg.hardswap_hand = HardswapHand::LeftActive;
-        assert_eq!(preview_pad(hardswaps, Some(false), &cfg), Some(PadSide::Right));
+        assert_eq!(
+            preview_pad(hardswaps, Some(false), &cfg),
+            Some(PadSide::Right)
+        );
     }
 }
