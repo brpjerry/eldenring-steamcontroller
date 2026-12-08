@@ -1,0 +1,110 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        type: string
+        default: ''
+      version:
+        type: string
+        default: ''
+      release-mode:
+        type: boolean
+        default: false
+      skip-ci:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_TARGET: x86_64-pc-windows-msvc
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  test:
+    name: Unit tests and clippy
+    if: ${{ !inputs.skip-ci }}
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy --target $env:RUST_TARGET
+          rustup default stable
+          rustc --version
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: test
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Run unit tests
+        run: cargo test --workspace --locked
+
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  package:
+    name: Windows zip
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --target $env:RUST_TARGET
+          rustup default stable
+          rustc --version
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: package
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Build DLL
+        run: cargo build --release --locked --target $env:RUST_TARGET -p er-steamcontroller-mod
+
+      - name: Package zip
+        id: zip
+        env:
+          VERSION: ${{ inputs.version }}
+          RELEASE_MODE: ${{ inputs.release-mode == true }}
+        run: |
+          $snapshot = $env:RELEASE_MODE -ne 'true'
+          ./scripts/package.ps1 -Version $env:VERSION -OutDir dist -Target $env:RUST_TARGET -Snapshot:$snapshot
+
+      # release-publish.yml downloads every `release-*` artifact from the run.
+      - name: Upload zip
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.release-mode && 'release-windows-zip' || steps.zip.outputs.name }}
+          path: ${{ steps.zip.outputs.zip }}
+          if-no-files-found: error

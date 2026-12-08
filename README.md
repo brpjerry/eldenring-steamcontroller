@@ -55,13 +55,32 @@ Build and run unit tests:
 Output:
 - `target/x86_64-pc-windows-msvc/release/er_steamcontroller.dll`
 
+On Windows, build natively and package the release zip (into `dist/`):
+```powershell
+cargo test --workspace --locked
+cargo build --release --locked --target x86_64-pc-windows-msvc -p er-steamcontroller-mod
+./scripts/package.ps1 -Snapshot
+```
+
+## CI and Releases
+
+`.github/workflows/ci.yml` runs unit tests and clippy on Windows for every push to `main` and every pull request, and builds the packaged zip as a workflow artifact.
+
+`.github/workflows/release.yml` publishes a GitHub Release with `er-steamcontroller-<version>-windows-x64.zip` and `SHA256SUMS`, using the shared preflight/publish workflows in [`brpjerry/workflows`](https://github.com/brpjerry/workflows). To release, bump `version` in the root `Cargo.toml`, merge, then tag the merged commit:
+
+```sh
+git tag -a vX.Y.Z -m "vX.Y.Z" && git push origin vX.Y.Z
+```
+
+Preflight checks that the tag matches the Cargo workspace version. Minor and patch tags skip re-running tests when CI already passed on that commit (or its merged PR); major tags and prereleases (`vX.Y.Z-rc.N`) always run them, and dispatching `release.yml` with `run-ci=true` forces them. Optional notes go in `release-notes/vX.Y.Z.md`; otherwise GitHub generates them.
+
 ## Steam Input Configuration
 
 In Steam's Controller Layout for **ELDEN RING**, set both **Left Trackpad** and **Right Trackpad** behaviors to **None** (and disable Steam Input's trackpad click haptics if enabled) so Steam Input does not send conflicting inputs or double-click haptics while the mod's aligned Triton haptics drive the trackpads. All sticks, triggers, face buttons, gyro, and rear paddles continue working through Steam Input normally. If you enable **Split Sprint / Dodge**, leave your chosen sprint rear paddle (default `R5`) **Unbound** in Steam Input so Steam does not duplicate the press; the mod reads the rear paddle directly over HID.
 
 ## Mod Engine 3 (`me3`) Setup
 
-Add the built DLL to your `me3` profile (e.g., `~/.config/me3/profiles/eldenring-default.me3`):
+Either download `er-steamcontroller-<version>-windows-x64.zip` from [Releases](https://github.com/brpjerry/eldenring-steamcontroller/releases) and extract its `er-steamcontroller` folder next to your profile (e.g. into `eldenring-mods/`), or build it yourself. Then add the DLL to your `me3` profile (e.g., `~/.config/me3/profiles/eldenring-default.me3`, or `%LOCALAPPDATA%\garyttierney\me3\config\profiles\eldenring-default.me3` on Windows; relative paths resolve from the profile's folder):
 
 ```toml
 [[natives]]

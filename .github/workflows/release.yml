@@ -1,0 +1,58 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.1.0 or v0.2.0-rc.1)'
+        required: true
+        type: string
+      run-ci:
+        description: 'Force unit tests and clippy even on minor or patch tags'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    uses: brpjerry/workflows/.github/workflows/release-preflight.yml@6988ee9056ebf0b152e20ad6b1327476c2768080
+    with:
+      dispatch-tag: ${{ inputs.tag }}
+      manifest-path: Cargo.toml
+      manifest-format: cargo-workspace
+      reject-arch-only: true
+      force-ci: ${{ inputs.run-ci == true }}
+
+  ci:
+    needs: [preflight]
+    uses: ./.github/workflows/ci.yml
+    with:
+      ref: ${{ needs.preflight.outputs.commit }}
+      version: ${{ needs.preflight.outputs.version }}
+      release-mode: true
+      skip-ci: ${{ needs.preflight.outputs.skip-ci == 'true' }}
+
+  publish:
+    needs: [preflight, ci]
+    permissions:
+      contents: write
+    uses: brpjerry/workflows/.github/workflows/release-publish.yml@6988ee9056ebf0b152e20ad6b1327476c2768080
+    with:
+      tag: ${{ needs.preflight.outputs.tag }}
+      commit: ${{ needs.preflight.outputs.commit }}
+      title: er-steamcontroller ${{ needs.preflight.outputs.tag }}
+      notes-file: ${{ needs.preflight.outputs.notes-file }}
+      prerelease: ${{ needs.preflight.outputs.prerelease == 'true' }}
