@@ -111,8 +111,11 @@ jobs:
           ./scripts/package.ps1 -Version $env:VERSION -OutDir dist -Target $env:RUST_TARGET -Snapshot:$snapshot
 
       # Same packager under Windows PowerShell 5.1 (the default local shell),
-      # twice so the second run replaces an existing zip. The result must match
-      # the pwsh zip byte for byte. Only the pwsh zip is uploaded.
+      # twice so the second run replaces an existing zip. .NET Framework and
+      # modern .NET compress differently, so the zips aren't byte-identical
+      # across shells; instead the two 5.1 runs must match each other, and
+      # every entry (name, timestamp, content) must match the pwsh zip. Only
+      # the pwsh zip is uploaded.
       - name: Repack with Windows PowerShell 5.1
         shell: powershell
         env:
@@ -122,15 +125,37 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           Remove-Item Env:GITHUB_OUTPUT
-          $snapshot = $env:RELEASE_MODE -ne 'true'
-          foreach ($run in 1..2) {
-              ./scripts/package.ps1 -Version $env:VERSION -OutDir dist-ps51 -Target $env:RUST_TARGET -Snapshot:$snapshot
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          function Get-ZipManifest([string]$Path) {
+              $zip = [IO.Compression.ZipFile]::OpenRead($Path)
+              try {
+                  foreach ($entry in $zip.Entries) {
+                      $stream = $entry.Open()
+                      try {
+                          $sha = [Security.Cryptography.SHA256]::Create()
+                          $hash = [BitConverter]::ToString($sha.ComputeHash($stream))
+                      } finally {
+                          $stream.Dispose()
+                      }
+                      '{0} {1:o} {2}' -f $entry.FullName, $entry.LastWriteTime, $hash
+                  }
+              } finally {
+                  $zip.Dispose()
+              }
           }
-          $ps51Zip = Join-Path (Resolve-Path dist-ps51) (Split-Path -Leaf $env:PWSH_ZIP)
-          $expected = (Get-FileHash -LiteralPath $env:PWSH_ZIP).Hash
-          $actual = (Get-FileHash -LiteralPath $ps51Zip).Hash
-          if ($expected -ne $actual) { throw "PowerShell 5.1 zip ($actual) differs from pwsh zip ($expected)" }
-          Write-Host "PowerShell 5.1 zip matches pwsh zip: $actual"
+          $snapshot = $env:RELEASE_MODE -ne 'true'
+          $ps51Zip = Join-Path $PWD (Join-Path dist-ps51 (Split-Path -Leaf $env:PWSH_ZIP))
+          $hashes = foreach ($run in 1..2) {
+              ./scripts/package.ps1 -Version $env:VERSION -OutDir dist-ps51 -Target $env:RUST_TARGET -Snapshot:$snapshot | Out-Null
+              (Get-FileHash -LiteralPath $ps51Zip).Hash
+          }
+          if ($hashes[0] -ne $hashes[1]) { throw "PowerShell 5.1 repack is not repeatable: $($hashes -join ' vs ')" }
+          $expected = @(Get-ZipManifest $env:PWSH_ZIP)
+          $actual = @(Get-ZipManifest $ps51Zip)
+          $diff = Compare-Object $expected $actual -CaseSensitive
+          if ($diff) { throw "PowerShell 5.1 zip contents differ from pwsh zip:`n$($diff | Out-String)" }
+          Write-Host "PowerShell 5.1 repack is repeatable and matches the pwsh zip entry for entry:"
+          $actual | ForEach-Object { Write-Host "  $_" }
 
       # release-publish.yml downloads every `release-*` artifact from the run.
       - name: Upload zip
