@@ -19,3 +19,27 @@ accepted = [
 targets = ["x86_64-pc-windows-msvc"]
 ignore-build-dependencies = false
 ignore-dev-dependencies = true
+
+# Skip this workspace's own (publish = false) crates; their GPL-3.0-or-later
+# license and exception ship in the zip as LICENSE and LICENSE-EXCEPTION.
+private = { ignore = true }
+
+# Crate-specific sections must come after every global option.
+
+# hudhook has no `license` field, only license files: its own MIT LICENSE,
+# plus vendor/minhook/LICENSE.txt holding the BSD-2-Clause notices for the
+# vendored MinHook and Hacker Disassembler Engine. The checksums pin those
+# files, so a hudhook update that changes them makes `--fail` stop until
+# this is re-checked.
+[hudhook.clarify]
+license = "MIT AND BSD-2-Clause"
+
+[[hudhook.clarify.files]]
+path = "LICENSE"
+license = "MIT"
+checksum = "81cb4d19bdd5b177933334ef5c42b92df6857136bd94892d8c443c347140ee6f"
+
+[[hudhook.clarify.files]]
+path = "vendor/minhook/LICENSE.txt"
+license = "BSD-2-Clause"
+checksum = "d5c2224982b0b95a16b098a561335fa93f3eaf4d0aa964b7843edb986df78dc8"
