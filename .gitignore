@@ -1,6 +1,7 @@
 /target
 /artifacts
 /dist
+/dist-ps51
 *.log
 *.dll
 *.pdb

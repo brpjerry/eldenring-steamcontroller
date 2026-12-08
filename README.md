@@ -58,8 +58,10 @@ Output:
 From a Git checkout on Windows, build the DLL and create a snapshot zip in `dist/` (packaging needs [`cargo-about`](https://github.com/EmbarkStudios/cargo-about) for the bundled `THIRD_PARTY_LICENSES.txt`: `cargo install --locked cargo-about`):
 ```powershell
 cargo test --workspace --locked
-cargo build --release --locked --target x86_64-pc-windows-msvc -p er-steamcontroller-mod
-./scripts/package.ps1 -Snapshot
+if ($LASTEXITCODE -eq 0) {
+    cargo build --release --locked --target x86_64-pc-windows-msvc -p er-steamcontroller-mod
+    if ($LASTEXITCODE -eq 0) { ./scripts/package.ps1 -Snapshot }
+}
 ```
 
 ## CI and Releases

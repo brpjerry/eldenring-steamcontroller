@@ -4,9 +4,10 @@
     Packages the built er_steamcontroller.dll into a release zip.
 
 .DESCRIPTION
-    Expects `cargo build --release --target <Target> -p er-steamcontroller-mod`
-    to have run already, and `cargo-about` (0.9 or later) on PATH for the
-    third-party license bundle. Checks that the DLL is a 64-bit PE DLL, then
+    Expects `cargo build --release --locked --target x86_64-pc-windows-msvc
+    -p er-steamcontroller-mod` to have run already, and `cargo-about` (0.9 or
+    later) on PATH for the third-party license bundle (about.toml covers only
+    the MSVC target, so that is the only -Target accepted). Checks that the DLL is a 64-bit PE DLL, then
     writes <OutDir>/er-steamcontroller-<version>[-g<sha7>]-windows-x64.zip
     with one top-level `er-steamcontroller/` folder, ready to extract into an
     ME3 profile's mods directory. Entry timestamps come from the commit time,
@@ -25,6 +26,7 @@
 param(
     [string]$Version = '',
     [string]$OutDir = 'dist',
+    [ValidateSet('x86_64-pc-windows-msvc')]
     [string]$Target = 'x86_64-pc-windows-msvc',
     [switch]$Snapshot
 )
@@ -48,13 +50,19 @@ $requiredEntries = @(
 function Invoke-Native {
     param([string]$Exe, [string[]]$Arguments)
     # Decode native output as UTF-8 so non-ASCII paths survive Windows
-    # PowerShell 5.1's console code page.
-    $previousEncoding = [Console]::OutputEncoding
+    # PowerShell 5.1's console code page. Hosts without a console (e.g. the
+    # ISE) throw on setting it; fall back to the host's default there.
+    $previousEncoding = $null
     try {
+        $previousEncoding = [Console]::OutputEncoding
         [Console]::OutputEncoding = New-Object Text.UTF8Encoding($false)
+    } catch {
+        $previousEncoding = $null
+    }
+    try {
         $output = & $Exe @Arguments
     } finally {
-        [Console]::OutputEncoding = $previousEncoding
+        if ($previousEncoding) { [Console]::OutputEncoding = $previousEncoding }
     }
     if ($LASTEXITCODE -ne 0) { throw "$Exe $($Arguments -join ' ') failed with exit code $LASTEXITCODE" }
     return $output
@@ -70,7 +78,7 @@ try {
     if (-not $manifestVersion) { throw 'er-steamcontroller-mod not found in cargo metadata' }
     if (-not $Version) {
         $Version = $manifestVersion
-    } elseif ($Version -cne $manifestVersion) {
+    } elseif (-not [string]::Equals($Version, $manifestVersion, [StringComparison]::Ordinal)) {
         throw "Requested version '$Version' does not match Cargo workspace version '$manifestVersion'"
     }
 
@@ -97,8 +105,9 @@ try {
     if ($machine -ne 0x8664) { throw ('{0} targets machine 0x{1:X4}, expected AMD64 (0x8664)' -f $dll, $machine) }
     if (($characteristics -band 0x2000) -eq 0) { throw "$dll is not a DLL" }
 
-    $outPath = if ([IO.Path]::IsPathRooted($OutDir)) { $OutDir } else { Join-Path $root $OutDir }
-    New-Item -ItemType Directory -Force -Path $outPath | Out-Null
+    # Full path from New-Item, resolved against the checkout (current location),
+    # so .NET and cargo see the same directory even for '\dist'-style paths.
+    $outPath = (New-Item -ItemType Directory -Force -Path $OutDir).FullName
     $zip = Join-Path $outPath "$name.zip"
 
     # Crate license bundle for the locked Windows dependency graph (about.toml).
@@ -108,7 +117,11 @@ try {
     $tempLicenses = Join-Path $outPath ([IO.Path]::GetRandomFileName())
     Invoke-Native cargo @('about', 'generate', '--locked', '--fail', '-o', $tempLicenses, 'about.hbs') | Out-Null
     $licenses = [IO.File]::ReadAllBytes($tempLicenses)
-    if ($licenses.Length -eq 0) { throw 'cargo about generated an empty license bundle' }
+    # Make sure the template's per-license loop rendered, not just its header.
+    $licenseText = [Text.Encoding]::UTF8.GetString($licenses)
+    foreach ($marker in @('Used by:', '  - hudhook ', 'Tsuda Kageyu')) {
+        if (-not $licenseText.Contains($marker)) { throw "License bundle is missing '$marker'" }
+    }
 
     # Entry name -> content bytes, in archive order. Read every input before
     # touching the output so a failure leaves any previous zip in place.
@@ -159,7 +172,13 @@ try {
     $expected = @($requiredEntries | ForEach-Object { "er-steamcontroller/$_" })
     if (Compare-Object $expected $actual -CaseSensitive) { throw "Unexpected zip contents: $($actual -join ', ')" }
 
-    Move-Item -LiteralPath $tempZip -Destination $zip -Force
+    # File APIs, not Move-Item: they refuse a directory at $zip, and Replace
+    # swaps an existing zip without a window where neither file exists.
+    if ([IO.File]::Exists($zip)) {
+        [IO.File]::Replace($tempZip, $zip, [NullString]::Value)
+    } else {
+        [IO.File]::Move($tempZip, $zip)
+    }
     $tempZip = $null
 
     Write-Host "Packaged $zip"
