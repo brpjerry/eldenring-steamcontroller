@@ -24,6 +24,8 @@ concurrency:
 
 jobs:
   preflight:
+    # A deleted v* tag also fires a push event; there is nothing to release.
+    if: ${{ github.event_name != 'push' || !github.event.deleted }}
     permissions:
       contents: read
       actions: read

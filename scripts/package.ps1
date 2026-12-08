@@ -7,13 +7,24 @@
     Expects `cargo build --release --locked --target x86_64-pc-windows-msvc
     -p er-steamcontroller-mod` to have run already, and `cargo-about` (0.9 or
     later) on PATH for the third-party license bundle (about.toml covers only
-    the MSVC target, so that is the only -Target accepted). Checks that the DLL is a 64-bit PE DLL, then
-    writes <OutDir>/er-steamcontroller-<version>[-g<sha7>]-windows-x64.zip
+    the MSVC target, so that is the only -Target accepted). Checks that the
+    DLL is a 64-bit PE DLL, then writes
+    <OutDir>/er-steamcontroller-<version>[-g<sha7>[-dirty]]-windows-x64.zip
     with one top-level `er-steamcontroller/` folder, ready to extract into an
-    ME3 profile's mods directory. Entry timestamps come from the commit time,
-    so repacking the same DLL and inputs gives the same bytes.
+    ME3 profile's mods directory.
 
-    Works on Windows PowerShell 5.1 and PowerShell 7.
+    The zip name and its `source-revision` entry record HEAD. A snapshot made
+    from a checkout with uncommitted changes is marked `-dirty`; a release zip
+    (no -Snapshot) requires a clean checkout.
+
+    Entry timestamps come from the commit time. Repacking the same inputs with
+    the same .NET runtime gives identical bytes; Windows PowerShell 5.1 (.NET
+    Framework) and PowerShell 7 encode the same entries differently.
+
+    Works on Windows PowerShell 5.1 and PowerShell 7. In a host without a
+    console (e.g. the PowerShell ISE), native output is decoded with the
+    system code page, so a checkout or target path with non-ASCII characters
+    can be misread there; run it from a terminal instead.
 
 .PARAMETER Version
     Release version (from release preflight). Must equal the Cargo workspace
@@ -85,8 +96,19 @@ try {
     $commit = ((Invoke-Native git @('rev-parse', 'HEAD')) | Select-Object -First 1).Trim()
     $commitTime = [DateTimeOffset]::Parse(((Invoke-Native git @('show', '--no-show-signature', '-s', '--format=%cI', 'HEAD')) | Select-Object -First 1).Trim())
 
+    # Uncommitted changes (including untracked, non-ignored files) mean HEAD
+    # may not describe what was built.
+    $dirty = [bool]((Invoke-Native git @('status', '--porcelain')) | Where-Object { $_ })
+    if ($dirty -and -not $Snapshot) {
+        throw 'Release zips must be packaged from a clean checkout; commit or stash changes, or pass -Snapshot'
+    }
+    $revision = if ($dirty) { "$commit-dirty" } else { $commit }
+
     $name = "er-steamcontroller-$Version"
-    if ($Snapshot) { $name += "-g$($commit.Substring(0, 7))" }
+    if ($Snapshot) {
+        $name += "-g$($commit.Substring(0, 7))"
+        if ($dirty) { $name += '-dirty' }
+    }
     $name += '-windows-x64'
 
     # Honour CARGO_TARGET_DIR / build.target-dir.
@@ -132,7 +154,7 @@ try {
         'LICENSE-EXCEPTION'        = [IO.File]::ReadAllBytes((Join-Path $root 'LICENSE-EXCEPTION'))
         'THIRD_PARTY_NOTICES.md'   = [IO.File]::ReadAllBytes((Join-Path $root 'THIRD_PARTY_NOTICES.md'))
         'THIRD_PARTY_LICENSES.txt' = $licenses
-        'source-revision'          = [Text.Encoding]::ASCII.GetBytes("$commit`n")
+        'source-revision'          = [Text.Encoding]::ASCII.GetBytes("$revision`n")
     }
 
     # ZipArchive directly (not Compress-Archive) so entry names always use '/'

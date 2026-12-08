@@ -64,6 +64,8 @@ if ($LASTEXITCODE -eq 0) {
 }
 ```
 
+The snapshot filename and its `source-revision` entry record the checkout's `HEAD`; packaging with uncommitted changes adds `-dirty` to both. Build and package from a clean commit when sharing a snapshot so the revision identifies its source.
+
 ## CI and Releases
 
 `.github/workflows/ci.yml` runs rustfmt, unit tests, and clippy on Windows for every push to `main` and every pull request, and builds the packaged zip as a workflow artifact. `cargo fmt` doesn't see modules declared through `shared_modules!`, so CI also runs `rustfmt --edition 2024 --check` on every file under `crates/`; run the same locally before pushing.

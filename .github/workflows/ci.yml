@@ -132,8 +132,7 @@ jobs:
                   foreach ($entry in $zip.Entries) {
                       $stream = $entry.Open()
                       try {
-                          $sha = [Security.Cryptography.SHA256]::Create()
-                          $hash = [BitConverter]::ToString($sha.ComputeHash($stream))
+                          $hash = (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash
                       } finally {
                           $stream.Dispose()
                       }
@@ -148,6 +147,12 @@ jobs:
           $hashes = foreach ($run in 1..2) {
               ./scripts/package.ps1 -Version $env:VERSION -OutDir dist-ps51 -Target $env:RUST_TARGET -Snapshot:$snapshot | Out-Null
               (Get-FileHash -LiteralPath $ps51Zip).Hash
+              if ($run -eq 1) {
+                  # Make the existing zip valid but different, so run 2 only
+                  # reproduces run 1's hash if it really replaces the file.
+                  $oldZip = [IO.Compression.ZipFile]::Open($ps51Zip, 'Update')
+                  try { [void]$oldZip.CreateEntry('stale-entry') } finally { $oldZip.Dispose() }
+              }
           }
           if ($hashes[0] -ne $hashes[1]) { throw "PowerShell 5.1 repack is not repeatable: $($hashes -join ' vs ')" }
           $expected = @(Get-ZipManifest $env:PWSH_ZIP)
