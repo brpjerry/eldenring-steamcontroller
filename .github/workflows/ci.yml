@@ -30,6 +30,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_TARGET: x86_64-pc-windows-msvc
+  RUSTUP_TOOLCHAIN: stable
 
 defaults:
   run:
@@ -48,14 +49,17 @@ jobs:
           ref: ${{ inputs.ref }}
           persist-credentials: false
 
+      # One native command per step so a failing exit code fails the step.
       - name: Install Rust toolchain
-        run: |
-          rustup toolchain install stable --profile minimal --component clippy,rustfmt --target $env:RUST_TARGET
-          rustup default stable
-          rustc --version
+        run: rustup toolchain install stable --profile minimal --component clippy,rustfmt --target $env:RUST_TARGET
 
       - name: Check formatting
         run: cargo fmt --all --check
+
+      # cargo fmt can't see modules declared inside macros (shared_modules! in
+      # crates/mod-dll/src/lib.rs), so also check every source file directly.
+      - name: Check formatting of every source file
+        run: rustfmt --edition 2024 --check (Get-ChildItem crates -Recurse -File -Filter '*.rs').FullName
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -81,10 +85,12 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust toolchain
-        run: |
-          rustup toolchain install stable --profile minimal --target $env:RUST_TARGET
-          rustup default stable
-          rustc --version
+        run: rustup toolchain install stable --profile minimal --target $env:RUST_TARGET
+
+      - name: Install cargo-about
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        with:
+          tool: cargo-about@0.9.3
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
