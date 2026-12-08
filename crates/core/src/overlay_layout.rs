@@ -724,8 +724,9 @@ mod tests {
 
         // Default Right Armament slot (0.146, 0.841) stays unshifted at default size, while the
         // Left Armament slot (0.047, 0.841) is clamped right just enough to keep the West icon
-        // inside the viewport without shifting Y. README quotes these numbers, and the one below
-        // for the smallest Overlay Size: x ~= 110 px (0.057) at size 90, still right of the slot.
+        // inside the viewport without shifting Y. ARCHITECTURE.md quotes these numbers, and the one
+        // below for the smallest Overlay Size: x ~= 110 px (0.057) at size 90, still right of the
+        // slot.
         let layout4 = compute_icon_layout(
             &dynamic_zones(4, false),
             half,
