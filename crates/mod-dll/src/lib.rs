@@ -103,6 +103,10 @@ mod entrypoint {
         spawn_hid_reader(shared.clone());
         register_game_task(cs_task, shared.clone());
 
+        // Install lightweight DXGI swapchain HDR observers before hudhook attaches so the
+        // first rendered frame already knows the active SDR/HDR output mode.
+        crate::hdr::install_hdr_hooks();
+
         // Attach DX12 ImGui overlay via hudhook.
         let overlay = WheelOverlay::new(shared, dll_dir);
         if let Err(e) = Hudhook::builder()
@@ -113,7 +117,6 @@ mod entrypoint {
         {
             error!("Failed to attach DX12 overlay hook (casting still active): {e:?}");
         } else {
-            crate::hdr::install_hdr_hooks();
             info!(
                 settings_toggle_vk,
                 "DX12 wheel overlay attached cleanly (default settings hotkey: 33 = Page Up)"

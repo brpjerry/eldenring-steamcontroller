@@ -16,6 +16,8 @@
 //!   brightness through vertex tinting so dragging the brightness slider never re-uploads GPU
 //!   textures.
 
+use std::time::Duration;
+
 /// Default SDR paper-white luminance (in nits) used when encoding the UI for HDR output.
 pub const DEFAULT_HDR_PAPER_WHITE_NITS: f32 = 200.0;
 /// Minimum configurable HDR UI paper-white luminance (in nits).
@@ -24,6 +26,9 @@ pub const MIN_HDR_PAPER_WHITE_NITS: f32 = 80.0;
 /// luminance for uploaded PQ icon textures so any slider value in `[MIN, MAX]` scales cleanly via
 /// vertex tinting without re-uploading textures.
 pub const MAX_HDR_PAPER_WHITE_NITS: f32 = 600.0;
+/// Maximum time [`format_probed`] delays icon uploads while waiting for the first visible
+/// swapchain probe before failing open to the current (default SDR) mode.
+pub const PROBE_FAIL_OPEN_TIMEOUT: Duration = Duration::from_secs(2);
 
 // DXGI_FORMAT values (numeric so swapchain classification is unit-testable off Windows).
 pub const DXGI_FORMAT_R16G16B16A16_FLOAT_RAW: u32 = 10;
@@ -153,20 +158,28 @@ impl ColorOutput {
 
 /// Classifies the swapchain's [`HdrOutputMode`] from its raw `DXGI_FORMAT` and (if observed via
 /// `IDXGISwapChain3::SetColorSpace1`) raw `DXGI_COLOR_SPACE_TYPE`.
+///
+/// Format is checked first: an 8-bit (or unknown) back buffer cannot carry HDR10 PQ or linear
+/// scRGB, so any stale HDR color space left over after disabling HDR is ignored.
 pub fn classify_swap_chain(dxgi_format: u32, color_space: Option<u32>) -> HdrOutputMode {
-    if let Some(cs) = color_space {
-        match cs {
-            DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020_RAW => return HdrOutputMode::Hdr10Pq,
-            DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709_RAW => return HdrOutputMode::ScRgb,
-            DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709_RAW => return HdrOutputMode::Sdr,
-            _ => {}
-        }
-    }
-    match dxgi_format {
+    let format_mode = match dxgi_format {
         DXGI_FORMAT_R10G10B10A2_UNORM_RAW => HdrOutputMode::Hdr10Pq,
         DXGI_FORMAT_R16G16B16A16_FLOAT_RAW => HdrOutputMode::ScRgb,
-        _ => HdrOutputMode::Sdr,
+        _ => return HdrOutputMode::Sdr,
+    };
+    match color_space {
+        Some(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020_RAW) => HdrOutputMode::Hdr10Pq,
+        Some(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709_RAW) => HdrOutputMode::ScRgb,
+        Some(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709_RAW) => HdrOutputMode::Sdr,
+        _ => format_mode,
     }
+}
+
+/// Returns whether icon uploads may proceed: immediately when hooks are not installed or a probe
+/// has already succeeded, or after [`PROBE_FAIL_OPEN_TIMEOUT`] so an unprobed swapchain never
+/// suppresses icons indefinitely.
+pub fn probe_gate_open(hooks_installed: bool, probed: bool, elapsed: Option<Duration>) -> bool {
+    !hooks_installed || probed || elapsed.is_some_and(|d| d >= PROBE_FAIL_OPEN_TIMEOUT)
 }
 
 /// IEC 61966-2-1 sRGB EOTF: converts one sRGB channel in `[0, 1]` to linear light `[0, 1]`.
@@ -284,6 +297,7 @@ mod runtime {
     use std::mem;
     use std::sync::OnceLock;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::time::Instant;
 
     use hudhook::mh::{MH_ApplyQueued, MH_Initialize, MH_STATUS, MhHook};
     use hudhook::windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -312,11 +326,15 @@ mod runtime {
     use windows::Win32::Foundation::HWND as WinHwnd;
     use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, IsWindowVisible};
 
-    use super::{HdrOutputMode, classify_swap_chain};
+    use super::{
+        DXGI_FORMAT_R10G10B10A2_UNORM_RAW, DXGI_FORMAT_R16G16B16A16_FLOAT_RAW, HdrOutputMode,
+        classify_swap_chain, probe_gate_open,
+    };
 
     const NO_COLOR_SPACE: u32 = u32::MAX;
 
     static HOOKS_INSTALLED: AtomicBool = AtomicBool::new(false);
+    static HOOKS_INSTALLED_AT: OnceLock<Instant> = OnceLock::new();
     static FORMAT_PROBED: AtomicBool = AtomicBool::new(false);
     static NEED_FORMAT_PROBE: AtomicBool = AtomicBool::new(true);
     static OBSERVED_FORMAT: AtomicU32 = AtomicU32::new(0);
@@ -339,9 +357,14 @@ mod runtime {
     }
 
     /// Returns true once at least one visible game swapchain format or color space has been
-    /// observed (or when hooks were not installed so SDR fallback is immediate).
+    /// observed, hooks were not installed, or [`super::PROBE_FAIL_OPEN_TIMEOUT`] has elapsed since
+    /// hook installation.
     pub fn format_probed() -> bool {
-        !hooks_installed() || FORMAT_PROBED.load(Ordering::Acquire)
+        probe_gate_open(
+            hooks_installed(),
+            FORMAT_PROBED.load(Ordering::Acquire),
+            HOOKS_INSTALLED_AT.get().map(Instant::elapsed),
+        )
     }
 
     /// Schedules a swapchain format re-probe on the next `GetCurrentBackBufferIndex` call (for
@@ -378,6 +401,12 @@ mod runtime {
         {
             let fmt = desc.BufferDesc.Format.0 as u32;
             let prev = OBSERVED_FORMAT.swap(fmt, Ordering::AcqRel);
+            if !matches!(
+                fmt,
+                DXGI_FORMAT_R10G10B10A2_UNORM_RAW | DXGI_FORMAT_R16G16B16A16_FLOAT_RAW
+            ) {
+                OBSERVED_COLOR_SPACE.store(NO_COLOR_SPACE, Ordering::Release);
+            }
             FORMAT_PROBED.store(true, Ordering::Release);
             NEED_FORMAT_PROBE.store(false, Ordering::Release);
             if prev != fmt {
@@ -428,8 +457,8 @@ mod runtime {
     }
 
     /// Installs lightweight MinHook observers on `IDXGISwapChain3::GetCurrentBackBufferIndex` and
-    /// `IDXGISwapChain3::SetColorSpace1` to detect HDR10/scRGB swapchains at runtime. Call after
-    /// `Hudhook::apply()`.
+    /// `IDXGISwapChain3::SetColorSpace1` to detect HDR10/scRGB swapchains at runtime. Call before
+    /// `Hudhook::apply()` so the probe is active from the first rendered frame.
     pub fn install_hdr_hooks() {
         if let Err(err) = install_hdr_hooks_inner() {
             warn!("HDR swapchain detection hooks unavailable (falling back to SDR): {err}");
@@ -601,6 +630,7 @@ mod runtime {
         if apply_status != MH_STATUS::MH_OK {
             return Err(format!("MH_ApplyQueued failed: {apply_status:?}"));
         }
+        let _ = HOOKS_INSTALLED_AT.set(Instant::now());
         HOOKS_INSTALLED.store(true, Ordering::Release);
         debug!("Installed DXGI HDR swapchain observer hooks");
         Ok(())
@@ -620,19 +650,42 @@ mod tests {
 
     // Bugs caught: 0, False positives: 0
     #[test]
-    fn classify_swap_chain_prefers_explicit_color_space_and_falls_back_to_format() {
-        assert_eq!(
-            classify_swap_chain(28, Some(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020_RAW)),
-            HdrOutputMode::Hdr10Pq
-        );
-        assert_eq!(
-            classify_swap_chain(28, Some(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709_RAW)),
-            HdrOutputMode::ScRgb
-        );
-        // Explicit SDR color space overrides a 10-bit format.
+    fn classify_swap_chain_checks_format_first_and_refines_with_color_space() {
+        // Explicit HDR color space on matching HDR format.
         assert_eq!(
             classify_swap_chain(
                 DXGI_FORMAT_R10G10B10A2_UNORM_RAW,
+                Some(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020_RAW)
+            ),
+            HdrOutputMode::Hdr10Pq
+        );
+        assert_eq!(
+            classify_swap_chain(
+                DXGI_FORMAT_R16G16B16A16_FLOAT_RAW,
+                Some(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709_RAW)
+            ),
+            HdrOutputMode::ScRgb
+        );
+        // Stale HDR color space on an 8-bit SDR back buffer must resolve to SDR.
+        assert_eq!(
+            classify_swap_chain(28, Some(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020_RAW)),
+            HdrOutputMode::Sdr
+        );
+        assert_eq!(
+            classify_swap_chain(28, Some(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709_RAW)),
+            HdrOutputMode::Sdr
+        );
+        // Explicit SDR color space overrides a 10-bit or FP16 format.
+        assert_eq!(
+            classify_swap_chain(
+                DXGI_FORMAT_R10G10B10A2_UNORM_RAW,
+                Some(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709_RAW)
+            ),
+            HdrOutputMode::Sdr
+        );
+        assert_eq!(
+            classify_swap_chain(
+                DXGI_FORMAT_R16G16B16A16_FLOAT_RAW,
                 Some(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709_RAW)
             ),
             HdrOutputMode::Sdr
@@ -648,6 +701,24 @@ mod tests {
         );
         assert_eq!(classify_swap_chain(28, None), HdrOutputMode::Sdr);
         assert_eq!(classify_swap_chain(0, None), HdrOutputMode::Sdr);
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn probe_gate_fails_open_when_hooks_absent_probed_or_timed_out() {
+        assert!(probe_gate_open(false, false, None));
+        assert!(probe_gate_open(true, true, Some(Duration::ZERO)));
+        assert!(!probe_gate_open(
+            true,
+            false,
+            Some(Duration::from_millis(500))
+        ));
+        assert!(probe_gate_open(true, false, Some(PROBE_FAIL_OPEN_TIMEOUT)));
+        assert!(probe_gate_open(
+            true,
+            false,
+            Some(PROBE_FAIL_OPEN_TIMEOUT + Duration::from_secs(1))
+        ));
     }
 
     // Bugs caught: 0, False positives: 1
@@ -715,5 +786,34 @@ mod tests {
         assert!(full200[0] > dim200[0] && full200[0] < full600[0]);
         assert!(dim200[0] > 0.0 && dim200[0] < 0.7);
         assert_close(dim200[3], 0.46, 1e-6);
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn scrgb_encoding_converts_srgb_to_linear_clamped_at_80_nits_and_preserves_alpha() {
+        let scrgb200 = ColorOutput::new(HdrOutputMode::ScRgb, 200.0);
+        let scrgb80 = ColorOutput::new(HdrOutputMode::ScRgb, MIN_HDR_PAPER_WHITE_NITS);
+
+        // UNORM vertex colors clamp scRGB linear channels at 1.0 (80 nits) across all slider values.
+        let mid = [0.5, 0.25, 1.0, 0.7];
+        let enc200 = scrgb200.encode_rgba(mid);
+        let enc80 = scrgb80.encode_rgba(mid);
+        assert_eq!(enc200, enc80);
+        assert_close(enc200[0], srgb_to_linear(0.5), 1e-6);
+        assert_close(enc200[1], srgb_to_linear(0.25), 1e-6);
+        assert_close(enc200[2], 1.0, 1e-6);
+        assert_close(enc200[3], 0.7, 1e-6);
+
+        let tint = scrgb200.icon_tint([0.5, 1.0, 0.0, 0.4]);
+        assert_close(tint[0], srgb_to_linear(0.5), 1e-6);
+        assert_close(tint[1], 1.0, 1e-6);
+        assert_close(tint[2], 0.0, 1e-6);
+        assert_close(tint[3], 0.4, 1e-6);
+
+        let srgb_pixels = [128, 255, 0, 180];
+        let mut encoded = Vec::new();
+        encode_icon_rgba8(&srgb_pixels, HdrOutputMode::ScRgb, &mut encoded);
+        let expected_mid = (srgb_to_linear(128.0 / 255.0) * 255.0).round() as u8;
+        assert_eq!(encoded, [expected_mid, 255, 0, 180]);
     }
 }

@@ -249,7 +249,9 @@ impl ImguiRenderLoop for WheelOverlay {
         {
             let io = ctx.io_mut();
             let [disp_w, disp_h] = io.display_size;
-            io.mouse_draw_cursor = settings_open;
+            // In HDR, draw an HDR-encoded arrow cursor on the foreground draw list instead of
+            // ImGui's built-in software cursor (which hard-codes raw white -> 10,000 nits in PQ).
+            io.mouse_draw_cursor = settings_open && self.color_output.mode == HdrOutputMode::Sdr;
             if settings_open {
                 if !self.prev_settings_open {
                     self.first_mousemove_packed
@@ -358,6 +360,8 @@ impl ImguiRenderLoop for WheelOverlay {
             }
             if !settings_open {
                 self.shared.settings_open.store(false, Ordering::Release);
+            } else if self.color_output.mode != HdrOutputMode::Sdr {
+                render_hdr_mouse_cursor(ui, self.color_output);
             }
         }
 
@@ -789,15 +793,24 @@ impl WheelOverlay {
             "%.0f nits",
             &mut overlay.hdr_paper_white_nits,
         );
-        if self.color_output.mode != HdrOutputMode::Sdr {
-            p.note(
-                PANEL_HINT,
-                format!(
-                    "Detected {} output; encoding UI to {:.0} nits paper white.",
-                    self.color_output.mode.label(),
-                    overlay.hdr_paper_white_nits
-                ),
-            );
+        match self.color_output.mode {
+            HdrOutputMode::Sdr => {}
+            HdrOutputMode::Hdr10Pq => {
+                p.note(
+                    PANEL_HINT,
+                    format!(
+                        "Detected {} output; encoding UI to {:.0} nits paper white.",
+                        self.color_output.mode.label(),
+                        overlay.hdr_paper_white_nits
+                    ),
+                );
+            }
+            HdrOutputMode::ScRgb => {
+                p.note(
+                    PANEL_HINT,
+                    "Detected HDR (scRGB) output; encoding linear UI at 80 nits (UNORM limit; brightness slider applies to HDR10 PQ).",
+                );
+            }
         }
         if overlay.always_show {
             for side in PadSide::BOTH {
@@ -2570,30 +2583,67 @@ fn load_elden_ring_fonts(ctx: &mut Context, ui_scale: f32) -> Option<usize> {
     None
 }
 
+/// Draws an HDR-encoded arrow pointer on ImGui's foreground draw list in place of Dear ImGui's
+/// built-in software cursor (whose hard-coded white fill renders at peak PQ luminance in HDR10).
+fn render_hdr_mouse_cursor(ui: &Ui, color: ColorOutput) {
+    let [mx, my] = ui.io().mouse_pos;
+    if !mx.is_finite() || !my.is_finite() {
+        return;
+    }
+    let scale = overlay_ui_scale(ui.io().display_size[1]);
+    let pt = |dx: f32, dy: f32| [mx + dx * scale, my + dy * scale];
+    let tip = pt(0.0, 0.0);
+    let left_bottom = pt(0.0, 17.0);
+    let notch = pt(4.5, 13.5);
+    let right_wing = pt(12.5, 12.5);
+
+    let fill = color.encode_rgba([1.0, 1.0, 1.0, 1.0]);
+    let outline = color.encode_rgba([0.0, 0.0, 0.0, 0.95]);
+    let fg = ui.get_foreground_draw_list();
+    fg.add_triangle(tip, left_bottom, notch, fill)
+        .filled(true)
+        .build();
+    fg.add_triangle(tip, notch, right_wing, fill)
+        .filled(true)
+        .build();
+    fg.add_polyline(vec![tip, left_bottom, notch, right_wing, tip], outline)
+        .thickness((1.5 * scale).max(1.0))
+        .build();
+}
+
 fn apply_elden_ring_theme_colors(ctx: &mut Context, color: ColorOutput) {
-    let enc = |rgba: [f32; 4]| color.encode_rgba(rgba);
-    let c = &mut ctx.style_mut().colors;
-    c[StyleColor::Text as usize] = enc(with_alpha(COL_IVORY, 0.96));
-    c[StyleColor::TextDisabled as usize] = enc([0.56, 0.52, 0.44, 0.85]);
-    c[StyleColor::WindowBg as usize] = enc([0.06, 0.055, 0.048, 0.94]);
-    c[StyleColor::ChildBg as usize] = enc([0.05, 0.046, 0.040, 0.88]);
-    c[StyleColor::PopupBg as usize] = enc([0.07, 0.064, 0.055, 0.96]);
-    c[StyleColor::Border as usize] = enc(with_alpha(COL_GOLD_MUTED, 0.58));
-    c[StyleColor::FrameBg as usize] = enc([0.12, 0.11, 0.095, 0.88]);
-    c[StyleColor::FrameBgHovered as usize] = enc([0.20, 0.175, 0.13, 0.92]);
-    c[StyleColor::FrameBgActive as usize] = enc([0.28, 0.23, 0.14, 0.96]);
-    c[StyleColor::TitleBg as usize] = enc([0.08, 0.072, 0.06, 0.96]);
-    c[StyleColor::TitleBgActive as usize] = enc([0.14, 0.12, 0.085, 0.98]);
-    c[StyleColor::CheckMark as usize] = enc(with_alpha(COL_GOLD_BRIGHT, 1.0));
-    c[StyleColor::SliderGrab as usize] = enc(with_alpha(COL_GOLD_MUTED, 0.92));
-    c[StyleColor::SliderGrabActive as usize] = enc(with_alpha(COL_GOLD_BRIGHT, 1.0));
-    c[StyleColor::Button as usize] = enc([0.16, 0.14, 0.105, 0.90]);
-    c[StyleColor::ButtonHovered as usize] = enc([0.28, 0.23, 0.14, 0.96]);
-    c[StyleColor::ButtonActive as usize] = enc([0.36, 0.29, 0.16, 1.0]);
-    c[StyleColor::Header as usize] = enc([0.18, 0.155, 0.11, 0.86]);
-    c[StyleColor::HeaderHovered as usize] = enc([0.28, 0.23, 0.14, 0.94]);
-    c[StyleColor::HeaderActive as usize] = enc([0.35, 0.28, 0.16, 0.98]);
-    c[StyleColor::Separator as usize] = enc(with_alpha(COL_GOLD_DIM, 0.55));
+    let style = ctx.style_mut();
+    // Reset to ImGui's stock dark palette first so re-applying is idempotent across paper-white
+    // and SDR/HDR transitions and every unoverridden StyleColor (resize grip, scrollbars,
+    // selection, nav highlight) is also encoded once for HDR output.
+    style.use_dark_colors();
+    let c = &mut style.colors;
+    c[StyleColor::Text as usize] = with_alpha(COL_IVORY, 0.96);
+    c[StyleColor::TextDisabled as usize] = [0.56, 0.52, 0.44, 0.85];
+    c[StyleColor::WindowBg as usize] = [0.06, 0.055, 0.048, 0.94];
+    c[StyleColor::ChildBg as usize] = [0.05, 0.046, 0.040, 0.88];
+    c[StyleColor::PopupBg as usize] = [0.07, 0.064, 0.055, 0.96];
+    c[StyleColor::Border as usize] = with_alpha(COL_GOLD_MUTED, 0.58);
+    c[StyleColor::FrameBg as usize] = [0.12, 0.11, 0.095, 0.88];
+    c[StyleColor::FrameBgHovered as usize] = [0.20, 0.175, 0.13, 0.92];
+    c[StyleColor::FrameBgActive as usize] = [0.28, 0.23, 0.14, 0.96];
+    c[StyleColor::TitleBg as usize] = [0.08, 0.072, 0.06, 0.96];
+    c[StyleColor::TitleBgActive as usize] = [0.14, 0.12, 0.085, 0.98];
+    c[StyleColor::CheckMark as usize] = with_alpha(COL_GOLD_BRIGHT, 1.0);
+    c[StyleColor::SliderGrab as usize] = with_alpha(COL_GOLD_MUTED, 0.92);
+    c[StyleColor::SliderGrabActive as usize] = with_alpha(COL_GOLD_BRIGHT, 1.0);
+    c[StyleColor::Button as usize] = [0.16, 0.14, 0.105, 0.90];
+    c[StyleColor::ButtonHovered as usize] = [0.28, 0.23, 0.14, 0.96];
+    c[StyleColor::ButtonActive as usize] = [0.36, 0.29, 0.16, 1.0];
+    c[StyleColor::Header as usize] = [0.18, 0.155, 0.11, 0.86];
+    c[StyleColor::HeaderHovered as usize] = [0.28, 0.23, 0.14, 0.94];
+    c[StyleColor::HeaderActive as usize] = [0.35, 0.28, 0.16, 0.98];
+    c[StyleColor::Separator as usize] = with_alpha(COL_GOLD_DIM, 0.55);
+    if color.mode != HdrOutputMode::Sdr {
+        for slot in c.iter_mut() {
+            *slot = color.encode_rgba(*slot);
+        }
+    }
 }
 
 fn style_elden_ring_theme(ctx: &mut Context, ui_scale: f32, color: ColorOutput) {
