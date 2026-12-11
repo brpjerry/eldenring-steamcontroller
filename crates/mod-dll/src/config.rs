@@ -168,7 +168,31 @@ fn migrate_legacy_keys(table: &mut toml::Table) {
     table.insert("left_pad_assignment".to_string(), left.into());
 }
 
+const CONFIG_HEADER_COMMENT: &str = "\
+# Elden Ring Steam Controller Mod configuration
+# Edit this file only while the game is closed; the in-game settings panel
+# auto-saves changes here.
+#
+# Common Windows virtual-key codes for `settings_toggle_vk`:
+#   Navigation keys (above the arrow keys):
+#     Insert = 45 (0x2D)      Home = 36 (0x24)      Page Up   = 33 (0x21, default)
+#     Delete = 46 (0x2E)      End  = 35 (0x23)      Page Down = 34 (0x22)
+#   Function keys:
+#     F1  = 112 (0x70)   F2  = 113 (0x71)   F3  = 114 (0x72)   F4  = 115 (0x73)
+#     F5  = 116 (0x74)   F6  = 117 (0x75)   F7  = 118 (0x76)   F8  = 119 (0x77)
+#     F9  = 120 (0x78)   F10 = 121 (0x79)   F11 = 122 (0x7A)   F12 = 123 (0x7B)
+#   Lock / system keys:
+#     Scroll Lock = 145 (0x91)   Pause = 19 (0x13)
+
+";
+
 impl ModConfig {
+    /// Serializes this config to TOML with the hotkey virtual-key reference header.
+    pub fn to_toml_string(&self) -> Result<String, String> {
+        let body = toml::to_string_pretty(self).map_err(|e| format!("serialize failed: {e}"))?;
+        Ok(format!("{CONFIG_HEADER_COMMENT}{body}"))
+    }
+
     /// Parses a TOML config string, migrating legacy keys (see [`migrate_legacy_keys`]) when the
     /// newer keys are not present and clamping the bounded settings into range.
     pub fn from_toml_str(contents: &str) -> Result<Self, String> {
@@ -203,7 +227,7 @@ impl ModConfig {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("create dir failed: {e}"))?;
         }
-        let encoded = toml::to_string_pretty(self).map_err(|e| format!("serialize failed: {e}"))?;
+        let encoded = self.to_toml_string()?;
         // Write a sibling `<path>.tmp` and rename it over the target, so a kill or full disk
         // mid-write never leaves a truncated config (`fs::rename` replaces on Windows too).
         let mut tmp = path.as_os_str().to_owned();
@@ -935,6 +959,11 @@ mod tests {
         cfg.save(&path)
             .expect("save over an existing file should succeed");
 
+        let on_disk = fs::read_to_string(&path).expect("saved config should be readable");
+        assert!(
+            on_disk.starts_with(CONFIG_HEADER_COMMENT),
+            "save() must write CONFIG_HEADER_COMMENT to disk"
+        );
         let reloaded = ModConfig::load_or_create(&path).expect("saved config should load");
         assert_eq!(reloaded.cast_hand, CastHand::Auto);
         assert_eq!(reloaded.state.primary_pad_max_spells, 7);
@@ -1232,5 +1261,65 @@ mod tests {
         assert!(reparsed.split_sprint_dodge);
         assert_eq!(reparsed.sprint_back_paddle, BackPaddle::L4);
         assert!(reparsed.toggle_sprint);
+    }
+
+    // Bugs caught: 0, False positives: 1
+    #[test]
+    fn bundled_stock_toml_matches_default_config_and_keybind_header() {
+        let stock = include_str!("../../../er-steamcontroller.toml").replace("\r\n", "\n");
+        assert!(
+            stock.starts_with(CONFIG_HEADER_COMMENT),
+            "bundled er-steamcontroller.toml must start with CONFIG_HEADER_COMMENT"
+        );
+
+        let parsed = ModConfig::from_toml_str(&stock).expect("stock TOML should parse");
+        let default = ModConfig::default();
+        assert_eq!(parsed, default);
+
+        // Every top-level and [overlay] key emitted by ModConfig::default() must appear in the
+        // stock file so newly added settings do not silently drift out of the bundled config.
+        let stock_table: toml::Table = toml::from_str(&stock).expect("stock TOML table");
+        let default_table = saved_table(&default);
+        let stock_keys: std::collections::BTreeSet<&str> =
+            stock_table.keys().map(String::as_str).collect();
+        let default_keys: std::collections::BTreeSet<&str> =
+            default_table.keys().map(String::as_str).collect();
+        assert_eq!(stock_keys, default_keys);
+
+        let stock_overlay = stock_table["overlay"].as_table().expect("stock [overlay]");
+        let default_overlay = default_table["overlay"]
+            .as_table()
+            .expect("default [overlay]");
+        let stock_overlay_keys: std::collections::BTreeSet<&str> =
+            stock_overlay.keys().map(String::as_str).collect();
+        let default_overlay_keys: std::collections::BTreeSet<&str> =
+            default_overlay.keys().map(String::as_str).collect();
+        assert_eq!(stock_overlay_keys, default_overlay_keys);
+
+        // Saved files keep the header comment listing F1-F12, Scroll Lock, Pause, and the
+        // 6 navigation keys above the arrow keys, and round-trip cleanly.
+        let saved = default.to_toml_string().expect("serialize with header");
+        assert!(saved.starts_with(CONFIG_HEADER_COMMENT));
+        for expected in [
+            "Insert = 45",
+            "Home = 36",
+            "Page Up   = 33",
+            "Delete = 46",
+            "End  = 35",
+            "Page Down = 34",
+            "F1  = 112",
+            "F12 = 123",
+            "Scroll Lock = 145",
+            "Pause = 19",
+        ] {
+            assert!(
+                saved.contains(expected),
+                "saved config header should document '{expected}'"
+            );
+        }
+        assert_eq!(
+            ModConfig::from_toml_str(&saved).expect("reparse saved TOML"),
+            default
+        );
     }
 }

@@ -23,7 +23,7 @@ All sticks, triggers, face buttons, gyro, and other rear paddles continue workin
 ### 2. Mod Engine 3 (`me3`) Installation
 
 1. Download `er-steamcontroller-<version>-windows-x64.zip` from [Releases](https://github.com/brpjerry/eldenring-steamcontroller/releases).
-2. Extract it into an `eldenring-mods/` folder beside your `me3` profile (`~/.config/me3/profiles/` on Linux, `%LOCALAPPDATA%\garyttierney\me3\config\profiles\` on Windows) so the DLL is at `eldenring-mods/er-steamcontroller/er_steamcontroller.dll`.
+2. Extract it into an `eldenring-mods/` folder beside your `me3` profile (`~/.config/me3/profiles/` on Linux, `%LOCALAPPDATA%\garyttierney\me3\config\profiles\` on Windows) so the DLL is at `eldenring-mods/er-steamcontroller/er_steamcontroller.dll`. **Updating an existing install?** Skip or back up `er-steamcontroller.toml` before extracting so you do not overwrite your saved settings, hotkey, or custom name overrides.
 3. Add it to your `me3` profile (e.g. `eldenring-default.me3`):
 
 ```toml
@@ -37,7 +37,7 @@ path = "eldenring-mods/er-steamcontroller/er_steamcontroller.dll"
 
 - **Touchpad Wheels:** Touch an assigned trackpad to show its wheel and press a slice to cast, use an item, or hardswap. Each pad can independently be set to `Spells`, `Consumables`, `Hardswaps`, an `*Overflow` role, or `Disabled`.
 - **In-Game Settings (`Page Up`):** Press `Page Up` anytime to open the live settings and diagnostics panel. You can configure pad roles, cast hand (`Auto` by default), trigger mode (`Click`, `TouchRelease`, `TouchImmediate`, or `HoverOnly`), dual-stage force thresholds, reserved slots, Split Sprint / Toggle Sprint, haptics, and overlay layout. Changes auto-save to `er-steamcontroller.toml` next to the DLL. *(Configs created by earlier versions keep `F9` until changed or reset.)*
-- **Config & Logs:** Only edit `er-steamcontroller.toml` by hand while the game is closed. Logs are written to `er-steamcontroller.log` next to the DLL (set `ER_STEAMCONTROLLER_LOG=er_steamcontroller=debug` for verbose logging).
+- **Config & Logs:** A stock `er-steamcontroller.toml` is bundled in the release zip with a virtual-key reference table at the top so you can customize `settings_toggle_vk` (e.g., `F1`–`F12`, `Scroll Lock`, `Pause`, or `Insert`/`Home`/`Page Up`/`Delete`/`End`/`Page Down`) before launching the game. Only edit `er-steamcontroller.toml` while the game is closed, and keep your existing file when extracting an update over an older install. Logs are written to `er-steamcontroller.log` next to the DLL (set `ER_STEAMCONTROLLER_LOG=er_steamcontroller=debug` for verbose logging).
 
 ## Known Limitations
 
