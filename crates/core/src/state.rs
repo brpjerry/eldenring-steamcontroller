@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::roles::{
-    HardswapHand, PadAssignment, PadCategory, PadSide, PerPad, TriggerMode,
+    HardswapHand, PadAssignment, PadCategory, PadFallback, PadSide, PerPad, TriggerMode,
     preferred_pad_for_category, priority_pad,
 };
 use crate::triton::{BackPaddles, HapticEvent};
@@ -130,6 +130,10 @@ pub struct StateConfig {
     pub left_pad_assignment: PadAssignment,
     /// Functional role assigned to the Right Steam Controller trackpad (default: Spells).
     pub right_pad_assignment: PadAssignment,
+    /// Fallback gamepad emulation for the Left trackpad when its assigned wheel is unavailable.
+    pub left_pad_fallback: PadFallback,
+    /// Fallback gamepad emulation for the Right trackpad when its assigned wheel is unavailable.
+    pub right_pad_fallback: PadFallback,
     /// Maximum number of spells assigned to the primary Spells pad when a `SpellOverflow` pad
     /// is also assigned (`1..=12`); uncapped when no `SpellOverflow` pad is assigned. Default: 4.
     pub primary_pad_max_spells: usize,
@@ -226,6 +230,22 @@ impl StateConfig {
         }
     }
 
+    /// The two pad fallbacks, indexed by side.
+    pub fn fallbacks(&self) -> PerPad<PadFallback> {
+        PerPad {
+            left: self.left_pad_fallback,
+            right: self.right_pad_fallback,
+        }
+    }
+
+    /// `side`'s fallback binding, for the settings panel to edit in place.
+    pub fn fallback_mut(&mut self, side: PadSide) -> &mut PadFallback {
+        match side {
+            PadSide::Left => &mut self.left_pad_fallback,
+            PadSide::Right => &mut self.right_pad_fallback,
+        }
+    }
+
     pub fn has_category(&self, category: PadCategory) -> bool {
         self.left_pad_assignment.category() == Some(category)
             || self.right_pad_assignment.category() == Some(category)
@@ -271,6 +291,8 @@ impl Default for StateConfig {
         Self {
             left_pad_assignment: PadAssignment::SpellOverflow,
             right_pad_assignment: PadAssignment::Spells,
+            left_pad_fallback: PadFallback::None,
+            right_pad_fallback: PadFallback::None,
             primary_pad_max_spells: DEFAULT_PRIMARY_PAD_MAX_SPELLS,
             primary_pad_max_consumables: DEFAULT_PRIMARY_PAD_MAX_CONSUMABLES,
             hardswap_hand: HardswapHand::RightActive,
@@ -350,6 +372,10 @@ pub struct PadRuntimeState {
     /// cleared on lift or zone change so same-zone pressure wobble cannot re-trigger while a
     /// deliberate hard press on another zone without lifting still works.
     touch_release_stage2_zone_consumed: bool,
+    /// True after a pad transitions from no wheel (`None`, e.g. Disabled or fallback active)
+    /// while still touched; cleared only on lift (`!sample.touched`) so availability handoff
+    /// back to a wheel never triggers an accidental cast or hover.
+    suppressed_until_lift: bool,
 }
 
 /// Inputs to [`select_frame_haptic`] for a single game tick.
@@ -1137,16 +1163,17 @@ impl CastStateMachine {
     }
 
     /// The hovered compacted index of `category`: from its preferred pad while that pad is
-    /// touched (even in its deadzone), else from the other pad. A pad of another category (or
-    /// Disabled) never yields a target for `category`, and a preferred pad without slots never
-    /// shadows the other pad: with a sanitized cap (`>= 1`) that pad has none either.
+    /// touched and actively participating in a wheel (not `None`/fallback-owned or suppressed
+    /// until lift), else from the other pad. A pad of another category (or Disabled) never yields
+    /// a target for `category`.
     fn category_hover_candidate(&self, cfg: &StateConfig, category: PadCategory) -> Option<usize> {
         let preferred = preferred_pad_for_category(cfg.assignments(), category)?;
-        let side = if self.pads[preferred].sample.touched {
-            preferred
-        } else {
-            preferred.other()
-        };
+        let side =
+            if self.pads[preferred].sample.touched && !self.pads[preferred].suppressed_until_lift {
+                preferred
+            } else {
+                preferred.other()
+            };
         self.pads[side]
             .hovered_target
             .filter(|target| target.category() == category)
@@ -1167,14 +1194,26 @@ impl CastStateMachine {
         let prev_clicked = state.effective_clicked;
         let prev_charge_pressed = state.effective_charge_pressed;
 
-        // A Disabled pad has no wheel.
+        // A Disabled or fallback-owned pad has no wheel.
         let Some(wheel) = wheel else {
             *state = PadRuntimeState {
                 sample,
+                suppressed_until_lift: sample.touched,
                 ..PadRuntimeState::default()
             };
             return PadUpdate::default();
         };
+        if state.suppressed_until_lift {
+            if sample.touched {
+                *state = PadRuntimeState {
+                    sample,
+                    suppressed_until_lift: true,
+                    ..PadRuntimeState::default()
+                };
+                return PadUpdate::default();
+            }
+            state.suppressed_until_lift = false;
+        }
         let category = wheel.category;
 
         // Hardswaps have no dedicated Elden Ring shoulder button to "execute hovered menu weapon",
@@ -1580,6 +1619,258 @@ impl SprintDodgeController {
             suppress_sp_move,
             sprint_state,
         }
+    }
+}
+
+/// Radial deadzone for stick fallback emulation (`0..1`).
+const FALLBACK_STICK_DEADZONE: f32 = 0.12;
+/// Radial deadzone for D-pad fallback emulation (`0..1`).
+const FALLBACK_DPAD_DEADZONE: f32 = 0.25;
+
+/// Per-frame inputs for [`PadFallbackController::step`].
+#[derive(Debug, Clone, Copy)]
+pub struct PadFallbackInput<'a> {
+    /// Ordered HID touchpad samples observed since the previous game frame. An empty slice is
+    /// treated as disconnected.
+    pub samples: &'a [TouchpadState],
+    pub cfg: &'a StateConfig,
+    /// Per-pad flag: `true` when that pad's assigned wheel is currently unavailable AND should
+    /// use its configured [`PadFallback`] binding.
+    pub fallback_active: PerPad<bool>,
+    /// True while gameplay pad polling is active and the settings panel is closed.
+    pub actions_enabled: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DPadDirection {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+/// Virtual stick and D-pad outputs to inject for the current frame from fallback touchpads.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct PadFallbackAction {
+    /// Emulated Left Stick `(x, y)` in `-1.0..=1.0` (`+x` = Right, `+y` = Forward/Up).
+    pub left_stick: [f32; 2],
+    /// Emulated Right Stick `(x, y)` in `-1.0..=1.0` (`+x` = Right, `+y` = Up).
+    pub right_stick: [f32; 2],
+    pub dpad_up: bool,
+    pub dpad_down: bool,
+    pub dpad_left: bool,
+    pub dpad_right: bool,
+}
+
+impl PadFallbackAction {
+    /// Returns true when the emulated Left Stick has a non-zero movement deflection.
+    pub fn left_stick_moving(self) -> bool {
+        self.left_stick[0] != 0.0 || self.left_stick[1] != 0.0
+    }
+}
+
+/// Pure controller translating unavailable trackpads into Left Stick, Right Stick, or D-pad
+/// emulation, with mid-touch handoff suppression so availability transitions never cause
+/// unintended camera/movement jerks or stray D-pad presses.
+#[derive(Debug, Default)]
+pub struct PadFallbackController {
+    suppressed_until_lift: PerPad<bool>,
+    dpad_clicked: PerPad<bool>,
+    dpad_pulse: PerPad<Option<(DPadDirection, u8)>>,
+}
+
+impl PadFallbackController {
+    pub fn step(&mut self, input: PadFallbackInput<'_>) -> PadFallbackAction {
+        if input.samples.is_empty() {
+            self.suppressed_until_lift = PerPad {
+                left: true,
+                right: true,
+            };
+            self.dpad_clicked = PerPad::default();
+            self.dpad_pulse = PerPad::default();
+            return PadFallbackAction::default();
+        }
+
+        let fallbacks = input.cfg.fallbacks();
+        let assignments = input.cfg.assignments();
+        let stage1_threshold = input.cfg.pressure_click_threshold;
+        let stage1_exit =
+            (stage1_threshold - PRESSURE_HYSTERESIS.min(stage1_threshold * 0.25)).max(0.0);
+        let min_pulse_frames = input.cfg.min_cast_pulse_frames.max(1);
+
+        let mut latest_stick_sample: PerPad<Option<PadSample>> = PerPad::default();
+        let mut frame_dpad: PerPad<Option<DPadDirection>> = PerPad::default();
+        let mut dpad_rising: PerPad<bool> = PerPad::default();
+
+        for &touchpad in input.samples {
+            if !touchpad.connected {
+                self.suppressed_until_lift = PerPad {
+                    left: true,
+                    right: true,
+                };
+                self.dpad_clicked = PerPad::default();
+                self.dpad_pulse = PerPad::default();
+                latest_stick_sample = PerPad::default();
+                frame_dpad = PerPad::default();
+                dpad_rising = PerPad::default();
+                continue;
+            }
+
+            for side in PadSide::BOTH {
+                let sample = touchpad.pads[side];
+                let mode = fallbacks[side];
+                let active_mode = (input.actions_enabled
+                    && input.fallback_active[side]
+                    && !assignments[side].is_disabled())
+                .then_some(mode)
+                .filter(|&m| m != PadFallback::None);
+
+                let Some(mode) = active_mode else {
+                    self.suppressed_until_lift[side] = sample.touched;
+                    self.dpad_clicked[side] = false;
+                    self.dpad_pulse[side] = None;
+                    latest_stick_sample[side] = None;
+                    continue;
+                };
+
+                if self.suppressed_until_lift[side] {
+                    if !sample.touched {
+                        self.suppressed_until_lift[side] = false;
+                    }
+                    self.dpad_clicked[side] = false;
+                    self.dpad_pulse[side] = None;
+                    latest_stick_sample[side] = None;
+                    continue;
+                }
+
+                match mode {
+                    PadFallback::None => unreachable!("filtered out above"),
+                    PadFallback::LeftStick | PadFallback::RightStick => {
+                        latest_stick_sample[side] = Some(sample);
+                        self.dpad_clicked[side] = false;
+                        self.dpad_pulse[side] = None;
+                    }
+                    PadFallback::DPad => {
+                        latest_stick_sample[side] = None;
+                        let prev_clicked = self.dpad_clicked[side];
+                        let clicked = sample.touched
+                            && (sample.clicked
+                                || (stage1_threshold > 0.0
+                                    && sample.pressure
+                                        >= if prev_clicked {
+                                            stage1_exit
+                                        } else {
+                                            stage1_threshold
+                                        }));
+                        self.dpad_clicked[side] = clicked;
+                        if clicked && let Some(dir) = dpad_direction(sample) {
+                            let prev_dir =
+                                frame_dpad[side].or_else(|| self.dpad_pulse[side].map(|(d, _)| d));
+                            if !prev_clicked || prev_dir != Some(dir) {
+                                dpad_rising[side] = true;
+                            }
+                            frame_dpad[side] = Some(dir);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut action = PadFallbackAction::default();
+        for side in PadSide::BOTH {
+            match fallbacks[side] {
+                PadFallback::LeftStick => {
+                    if let Some(sample) = latest_stick_sample[side] {
+                        add_stick_sample(&mut action.left_stick, sample);
+                    }
+                }
+                PadFallback::RightStick => {
+                    if let Some(sample) = latest_stick_sample[side] {
+                        add_stick_sample(&mut action.right_stick, sample);
+                    }
+                }
+                PadFallback::DPad => {
+                    let emit = if let Some(dir) = frame_dpad[side] {
+                        if dpad_rising[side] {
+                            self.dpad_pulse[side] = Some((dir, min_pulse_frames.saturating_sub(1)));
+                        } else if let Some((pulse_dir, rem)) = self.dpad_pulse[side].as_mut() {
+                            if *pulse_dir == dir {
+                                *rem = rem.saturating_sub(1);
+                            } else {
+                                *pulse_dir = dir;
+                                *rem = min_pulse_frames.saturating_sub(1);
+                            }
+                        }
+                        Some(dir)
+                    } else if let Some((dir, rem)) = self.dpad_pulse[side] {
+                        if rem > 0 {
+                            self.dpad_pulse[side] = Some((dir, rem - 1));
+                            Some(dir)
+                        } else {
+                            self.dpad_pulse[side] = None;
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    match emit {
+                        Some(DPadDirection::Up) => action.dpad_up = true,
+                        Some(DPadDirection::Down) => action.dpad_down = true,
+                        Some(DPadDirection::Left) => action.dpad_left = true,
+                        Some(DPadDirection::Right) => action.dpad_right = true,
+                        None => {}
+                    }
+                }
+                PadFallback::None => {}
+            }
+        }
+
+        action
+    }
+}
+
+fn dpad_direction(sample: PadSample) -> Option<DPadDirection> {
+    let dx = sample.x;
+    let dy = -sample.y;
+    if dx.hypot(dy) < FALLBACK_DPAD_DEADZONE {
+        return None;
+    }
+    if dy.abs() >= dx.abs() {
+        Some(if dy >= 0.0 {
+            DPadDirection::Up
+        } else {
+            DPadDirection::Down
+        })
+    } else {
+        Some(if dx >= 0.0 {
+            DPadDirection::Right
+        } else {
+            DPadDirection::Left
+        })
+    }
+}
+
+fn add_stick_sample(stick: &mut [f32; 2], sample: PadSample) {
+    if !sample.touched {
+        return;
+    }
+    let dx = sample.x;
+    let dy = -sample.y;
+    let mag = dx.hypot(dy);
+    if mag <= FALLBACK_STICK_DEADZONE {
+        return;
+    }
+    let scaled =
+        ((mag - FALLBACK_STICK_DEADZONE) / (1.0 - FALLBACK_STICK_DEADZONE)).clamp(0.0, 1.0);
+    let nx = stick[0] + (dx / mag) * scaled;
+    let ny = stick[1] + (dy / mag) * scaled;
+    let combined = nx.hypot(ny);
+    if combined > 1.0 {
+        stick[0] = nx / combined;
+        stick[1] = ny / combined;
+    } else {
+        stick[0] = nx;
+        stick[1] = ny;
     }
 }
 
@@ -5087,5 +5378,419 @@ mod tests {
         );
         assert_eq!(rig.sm.hover_select_spell(), None);
         assert_eq!(rig.sm.active_hover_spell(), None);
+    }
+
+    // Bugs caught: 1, False positives: 0
+    #[test]
+    fn fallback_stick_maps_screen_y_down_to_stick_y_up_with_deadzone() {
+        let mut cfg = test_base_cfg();
+        cfg.left_pad_fallback = PadFallback::LeftStick;
+        cfg.right_pad_fallback = PadFallback::RightStick;
+        let active = PerPad {
+            left: true,
+            right: true,
+        };
+        let mut ctrl = PadFallbackController::default();
+
+        // Inside deadzone produces zero deflection.
+        let tiny = pads(touch((0.05, -0.05)), touch((-0.05, 0.05)));
+        assert_eq!(
+            ctrl.step(PadFallbackInput {
+                samples: &[tiny],
+                cfg: &cfg,
+                fallback_active: active,
+                actions_enabled: true,
+            }),
+            PadFallbackAction::default()
+        );
+
+        // Full North on left pad -> Left Stick +Y (forward); East on right pad -> Right Stick +X.
+        let deflected = pads(touch((0.0, -1.0)), touch((1.0, 0.0)));
+        let out = ctrl.step(PadFallbackInput {
+            samples: &[deflected],
+            cfg: &cfg,
+            fallback_active: active,
+            actions_enabled: true,
+        });
+        assert!(out.left_stick_moving());
+        assert!((out.left_stick[0]).abs() < 1e-5);
+        assert!((out.left_stick[1] - 1.0).abs() < 1e-5);
+        assert!((out.right_stick[0] - 1.0).abs() < 1e-5);
+        assert!((out.right_stick[1]).abs() < 1e-5);
+    }
+
+    // Bugs caught: 1, False positives: 0
+    #[test]
+    fn fallback_dpad_fires_cardinal_directions_on_click_soft_press_and_fast_tap() {
+        let mut cfg = test_base_cfg();
+        cfg.left_pad_fallback = PadFallback::DPad;
+        cfg.pressure_click_threshold = 0.25;
+        let active = PerPad {
+            left: true,
+            right: false,
+        };
+        let mut ctrl = PadFallbackController::default();
+
+        // Light touch below threshold does not press D-pad.
+        let light = left(touch(NORTH).p(0.10));
+        assert_eq!(
+            ctrl.step(PadFallbackInput {
+                samples: &[light],
+                cfg: &cfg,
+                fallback_active: active,
+                actions_enabled: true,
+            }),
+            PadFallbackAction::default()
+        );
+
+        // Soft-press above threshold presses each cardinal direction.
+        for (pos, expected) in [
+            (NORTH, (true, false, false, false)),
+            (SOUTH, (false, true, false, false)),
+            (WEST, (false, false, true, false)),
+            (EAST, (false, false, false, true)),
+        ] {
+            let pressed = left(touch(pos).p(0.30));
+            let out = ctrl.step(PadFallbackInput {
+                samples: &[pressed],
+                cfg: &cfg,
+                fallback_active: active,
+                actions_enabled: true,
+            });
+            assert_eq!(
+                (out.dpad_up, out.dpad_down, out.dpad_left, out.dpad_right),
+                expected,
+                "expected direction for {pos:?}"
+            );
+        }
+
+        // A fast click-and-release between two game frames fires D-pad and holds for
+        // `min_cast_pulse_frames` total frames before releasing.
+        cfg.min_cast_pulse_frames = 3;
+        for _ in 0..4 {
+            let _ = ctrl.step(PadFallbackInput {
+                samples: &[lifted()],
+                cfg: &cfg,
+                fallback_active: active,
+                actions_enabled: true,
+            });
+        }
+        let fast = ctrl.step(PadFallbackInput {
+            samples: &[left(click(NORTH)), lifted()],
+            cfg: &cfg,
+            fallback_active: active,
+            actions_enabled: true,
+        });
+        assert!(fast.dpad_up && !fast.dpad_down && !fast.dpad_left && !fast.dpad_right);
+        for _ in 0..2 {
+            let hold = ctrl.step(PadFallbackInput {
+                samples: &[lifted()],
+                cfg: &cfg,
+                fallback_active: active,
+                actions_enabled: true,
+            });
+            assert!(hold.dpad_up, "fast D-pad tap should hold for min pulse");
+        }
+        assert_eq!(
+            ctrl.step(PadFallbackInput {
+                samples: &[lifted()],
+                cfg: &cfg,
+                fallback_active: active,
+                actions_enabled: true,
+            }),
+            PadFallbackAction::default()
+        );
+
+        // Holding a D-pad click across `min_cast_pulse_frames` frames releases immediately on
+        // the first frame after lift (no extra tail frames).
+        for _ in 0..4 {
+            let held = ctrl.step(PadFallbackInput {
+                samples: &[left(click(NORTH))],
+                cfg: &cfg,
+                fallback_active: active,
+                actions_enabled: true,
+            });
+            assert!(held.dpad_up && !held.dpad_right);
+        }
+        assert_eq!(
+            ctrl.step(PadFallbackInput {
+                samples: &[lifted()],
+                cfg: &cfg,
+                fallback_active: active,
+                actions_enabled: true,
+            }),
+            PadFallbackAction::default()
+        );
+
+        // Changing D-pad direction while still clicked switches immediately on the same frame
+        // and starts a fresh minimum pulse for the new direction.
+        let up = ctrl.step(PadFallbackInput {
+            samples: &[left(click(NORTH))],
+            cfg: &cfg,
+            fallback_active: active,
+            actions_enabled: true,
+        });
+        assert!(up.dpad_up && !up.dpad_right);
+        let right_dir = ctrl.step(PadFallbackInput {
+            samples: &[left(click(EAST))],
+            cfg: &cfg,
+            fallback_active: active,
+            actions_enabled: true,
+        });
+        assert!(right_dir.dpad_right && !right_dir.dpad_up);
+        for _ in 0..2 {
+            let hold = ctrl.step(PadFallbackInput {
+                samples: &[lifted()],
+                cfg: &cfg,
+                fallback_active: active,
+                actions_enabled: true,
+            });
+            assert!(hold.dpad_right && !hold.dpad_up);
+        }
+        assert_eq!(
+            ctrl.step(PadFallbackInput {
+                samples: &[lifted()],
+                cfg: &cfg,
+                fallback_active: active,
+                actions_enabled: true,
+            }),
+            PadFallbackAction::default()
+        );
+
+        // Center click inside D-pad deadzone does not press any direction.
+        let center = left(click(CENTER));
+        assert_eq!(
+            ctrl.step(PadFallbackInput {
+                samples: &[center],
+                cfg: &cfg,
+                fallback_active: active,
+                actions_enabled: true,
+            }),
+            PadFallbackAction::default()
+        );
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn fallback_suppresses_mid_touch_handoff_until_thumb_lifts_and_respects_disabled_pad() {
+        let mut cfg = test_base_cfg();
+        cfg.right_pad_fallback = PadFallback::RightStick;
+        cfg.left_pad_assignment = PadAssignment::Disabled;
+        cfg.left_pad_fallback = PadFallback::LeftStick;
+        let mut ctrl = PadFallbackController::default();
+
+        // Thumb already down while wheel is available (fallback_active = false).
+        let held = pads(touch(NORTH), touch(EAST));
+        assert_eq!(
+            ctrl.step(PadFallbackInput {
+                samples: &[held],
+                cfg: &cfg,
+                fallback_active: PerPad::default(),
+                actions_enabled: true,
+            }),
+            PadFallbackAction::default()
+        );
+
+        // Availability flips while thumb stays down -> suppressed until lift, and Disabled left
+        // pad stays completely inert.
+        let active = PerPad {
+            left: true,
+            right: true,
+        };
+        assert_eq!(
+            ctrl.step(PadFallbackInput {
+                samples: &[held],
+                cfg: &cfg,
+                fallback_active: active,
+                actions_enabled: true,
+            }),
+            PadFallbackAction::default()
+        );
+
+        // Lift clears suppression; next touch emits Right Stick (and Left stays Disabled).
+        let _ = ctrl.step(PadFallbackInput {
+            samples: &[lifted()],
+            cfg: &cfg,
+            fallback_active: active,
+            actions_enabled: true,
+        });
+        let out = ctrl.step(PadFallbackInput {
+            samples: &[held],
+            cfg: &cfg,
+            fallback_active: active,
+            actions_enabled: true,
+        });
+        assert_eq!(out.left_stick, [0.0, 0.0]);
+        assert!(out.right_stick[0] > 0.7);
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn wheel_reentry_from_none_suppresses_held_touch_until_lift() {
+        let mut cfg = test_base_cfg();
+        cfg.trigger_mode = TriggerMode::Click;
+        let wheels_some = plan_wheels(
+            &cfg,
+            WheelCounts {
+                spells: 4,
+                ..Default::default()
+            },
+            false,
+        );
+        let wheels_none: PerPad<Option<PadWheel>> = PerPad::default();
+        let mut sm = CastStateMachine::default();
+
+        // Thumb clicks on the pad while its wheel is absent (e.g. fallback active).
+        let pressed = right(click(NORTH));
+        assert_eq!(
+            sm.step(
+                StepInput {
+                    samples: &[pressed],
+                    cfg: &cfg,
+                    wheels: &wheels_none,
+                    actions_enabled: true,
+                    dt_ms: 16.0,
+                },
+                |_| false
+            ),
+            None
+        );
+
+        // Wheel returns while the thumb is still held -> suppressed (no stray cast or hover).
+        assert_eq!(
+            sm.step(
+                StepInput {
+                    samples: &[pressed],
+                    cfg: &cfg,
+                    wheels: &wheels_some,
+                    actions_enabled: true,
+                    dt_ms: 16.0,
+                },
+                |_| false
+            ),
+            None
+        );
+        assert_eq!(sm.pads.right.hovered_zone, None);
+
+        // Lifting clears suppression; a fresh click casts normally.
+        assert_eq!(
+            sm.step(
+                StepInput {
+                    samples: &[lifted()],
+                    cfg: &cfg,
+                    wheels: &wheels_some,
+                    actions_enabled: true,
+                    dt_ms: 16.0,
+                },
+                |_| false
+            ),
+            None
+        );
+        let cast = sm
+            .step(
+                StepInput {
+                    samples: &[pressed],
+                    cfg: &cfg,
+                    wheels: &wheels_some,
+                    actions_enabled: true,
+                    dt_ms: 16.0,
+                },
+                |_| false,
+            )
+            .expect("fresh click after lift should cast");
+        assert!(cast.is_new_press);
+        assert_eq!(cast.target, Spell(0));
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn fallback_suppresses_held_touch_across_disconnect_and_actions_disabled() {
+        let mut cfg = test_base_cfg();
+        cfg.right_pad_fallback = PadFallback::RightStick;
+        let active = PerPad {
+            left: false,
+            right: true,
+        };
+        let mut ctrl = PadFallbackController::default();
+
+        // Held touch across a disconnect sample stays suppressed after reconnect until lift.
+        let held = right(touch(EAST));
+        let out = ctrl.step(PadFallbackInput {
+            samples: &[held, TouchpadState::default(), held],
+            cfg: &cfg,
+            fallback_active: active,
+            actions_enabled: true,
+        });
+        assert_eq!(out, PadFallbackAction::default());
+
+        // Lift clears disconnect suppression.
+        let _ = ctrl.step(PadFallbackInput {
+            samples: &[lifted()],
+            cfg: &cfg,
+            fallback_active: active,
+            actions_enabled: true,
+        });
+        let resumed = ctrl.step(PadFallbackInput {
+            samples: &[held],
+            cfg: &cfg,
+            fallback_active: active,
+            actions_enabled: true,
+        });
+        assert!(resumed.right_stick[0] > 0.7);
+
+        // Actions disabled (e.g. settings panel open) with thumb held suppresses until lift.
+        assert_eq!(
+            ctrl.step(PadFallbackInput {
+                samples: &[held],
+                cfg: &cfg,
+                fallback_active: active,
+                actions_enabled: false,
+            }),
+            PadFallbackAction::default()
+        );
+        assert_eq!(
+            ctrl.step(PadFallbackInput {
+                samples: &[held],
+                cfg: &cfg,
+                fallback_active: active,
+                actions_enabled: true,
+            }),
+            PadFallbackAction::default()
+        );
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn hover_only_overflow_pad_is_not_shadowed_when_primary_pad_is_held_by_fallback() {
+        let mut cfg = test_base_cfg();
+        cfg.trigger_mode = TriggerMode::HoverOnly;
+        cfg.primary_pad_max_spells = 2;
+        let mut wheels = plan_wheels(
+            &cfg,
+            WheelCounts {
+                spells: 4,
+                ..Default::default()
+            },
+            false,
+        );
+        // Primary (right) pad is owned by fallback so the state machine sees `None` there while
+        // the overflow (left) pad still holds slots [2, 3].
+        wheels.right = None;
+        let mut sm = CastStateMachine::default();
+
+        // Thumb resting on the fallback-owned right pad while hovering North (slot 2) on the left
+        // overflow pad must still hover-select slot 2.
+        let _ = sm.step(
+            StepInput {
+                samples: &[pads(touch(NORTH), touch(EAST))],
+                cfg: &cfg,
+                wheels: &wheels,
+                actions_enabled: true,
+                dt_ms: 16.0,
+            },
+            |_| false,
+        );
+        assert_eq!(sm.active_hover_spell(), Some(2));
+        assert_eq!(sm.hover_select_spell(), Some(2));
     }
 }

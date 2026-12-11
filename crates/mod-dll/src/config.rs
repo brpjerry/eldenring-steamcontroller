@@ -452,7 +452,7 @@ mod tests {
     use er_sc_core::{
         DEFAULT_HARDSWAP_MAX_WEAPONS, DEFAULT_PRIMARY_PAD_MAX_HARDSWAPS, HardswapHand,
         MAX_FULL_CHARGE_HOLD_MS, MAX_HARDSWAP_WEAPONS, MAX_PRIMARY_PAD_CONSUMABLES,
-        MAX_PRIMARY_PAD_SPELLS, MIN_FULL_CHARGE_HOLD_MS, PadAssignment, TriggerMode,
+        MAX_PRIMARY_PAD_SPELLS, MIN_FULL_CHARGE_HOLD_MS, PadAssignment, PadFallback, TriggerMode,
     };
 
     use super::*;
@@ -801,6 +801,8 @@ mod tests {
             state: StateConfig {
                 left_pad_assignment: PadAssignment::Consumables,
                 right_pad_assignment: PadAssignment::Hardswaps,
+                left_pad_fallback: PadFallback::None,
+                right_pad_fallback: PadFallback::None,
                 primary_pad_max_spells: 7,
                 primary_pad_max_consumables: 3,
                 hardswap_hand: HardswapHand::MatchPad,
@@ -868,6 +870,8 @@ mod tests {
             // Same flat key names, same tables, same values: only the key order may differ,
             // plus keys added after 8ed02ff taking their defaults.
             let mut expected = parse_table(released);
+            expected.insert("left_pad_fallback".to_string(), "None".into());
+            expected.insert("right_pad_fallback".to_string(), "None".into());
             expected["overlay"]
                 .as_table_mut()
                 .expect("overlay table")
@@ -884,6 +888,8 @@ mod tests {
     fn each_missing_key_takes_its_default_without_disturbing_other_keys() {
         let defaults = saved_table(&ModConfig::default());
         let mut custom = parse_table(RELEASED_CUSTOM_TOML);
+        custom.insert("left_pad_fallback".to_string(), "DPad".into());
+        custom.insert("right_pad_fallback".to_string(), "RightStick".into());
         custom["overlay"]
             .as_table_mut()
             .expect("overlay table")
@@ -926,6 +932,8 @@ mod tests {
     #[test]
     fn unknown_and_removed_keys_are_ignored() {
         let mut custom = parse_table(RELEASED_CUSTOM_TOML);
+        custom.insert("left_pad_fallback".to_string(), "None".into());
+        custom.insert("right_pad_fallback".to_string(), "None".into());
         custom["overlay"]
             .as_table_mut()
             .expect("overlay table")
@@ -1314,6 +1322,28 @@ mod tests {
         assert!(reparsed.split_sprint_dodge);
         assert_eq!(reparsed.sprint_back_paddle, BackPaddle::L4);
         assert!(reparsed.toggle_sprint);
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn pad_fallback_config_defaults_and_toml_round_trip() {
+        let def = ModConfig::default();
+        assert_eq!(def.state.left_pad_fallback, PadFallback::None);
+        assert_eq!(def.state.right_pad_fallback, PadFallback::None);
+
+        let parsed = ModConfig::from_toml_str(
+            "left_pad_fallback = \"DPad\"\nright_pad_fallback = \"RightStick\"\n",
+        )
+        .expect("pad fallback TOML should parse cleanly");
+        assert_eq!(parsed.state.left_pad_fallback, PadFallback::DPad);
+        assert_eq!(parsed.state.right_pad_fallback, PadFallback::RightStick);
+
+        let serialized = toml::to_string_pretty(&parsed).expect("serialize ModConfig");
+        assert!(serialized.contains("left_pad_fallback = \"DPad\""));
+        assert!(serialized.contains("right_pad_fallback = \"RightStick\""));
+        let reparsed = ModConfig::from_toml_str(&serialized).expect("reparse serialized TOML");
+        assert_eq!(reparsed.state.left_pad_fallback, PadFallback::DPad);
+        assert_eq!(reparsed.state.right_pad_fallback, PadFallback::RightStick);
     }
 
     // Bugs caught: 0, False positives: 1

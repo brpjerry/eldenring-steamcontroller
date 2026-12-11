@@ -296,6 +296,40 @@ impl PadAssignment {
     }
 }
 
+/// Fallback gamepad emulation for a trackpad when its assigned wheel role is currently
+/// unavailable (for example, an empty overflow wheel, no active catalyst for any spell on the
+/// wheel, or no available items/weapons).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PadFallback {
+    /// Leave the pad inert when its assigned wheel is unavailable (default).
+    #[default]
+    None,
+    /// Emulate the Left analog stick (movement).
+    LeftStick,
+    /// Emulate the Right analog stick (camera).
+    RightStick,
+    /// Emulate the D-pad (Up / Down / Left / Right) on click / soft-press.
+    DPad,
+}
+
+impl PadFallback {
+    pub const ALL: [PadFallback; 4] = [
+        PadFallback::None,
+        PadFallback::LeftStick,
+        PadFallback::RightStick,
+        PadFallback::DPad,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            PadFallback::None => "None",
+            PadFallback::LeftStick => "Left Stick",
+            PadFallback::RightStick => "Right Stick",
+            PadFallback::DPad => "D-pad",
+        }
+    }
+}
+
 /// Pad that wins ties between the two pads: Left only when it is primary and Right is not.
 pub fn priority_pad(assignments: PerPad<PadAssignment>) -> PadSide {
     if assignments.left.is_primary() && !assignments.right.is_primary() {

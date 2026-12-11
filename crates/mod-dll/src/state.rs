@@ -180,6 +180,8 @@ pub struct PadHud {
     pub peak_pressure: f32,
     /// When the pad was last touched in game; times the tap-to-show fade-out.
     pub last_touch: Option<Instant>,
+    /// True while this pad's assigned wheel is unavailable and its configured fallback owns it.
+    pub fallback_active: bool,
 }
 
 /// Read-only snapshot published each game tick for the DX12 ImGui overlay thread.
@@ -264,6 +266,7 @@ pub struct PlayerHud {
     /// `CastStateMachine::charge_locked_pad`.
     pub charge_locked_pad: Option<PadSide>,
     pub last_touch: PerPad<Option<Instant>>,
+    pub fallback_active: PerPad<bool>,
     pub slot2_reserved: bool,
     pub active: Option<(PadSide, PadActionTarget)>,
     pub hardswap_lockout: Option<&'static str>,
@@ -298,6 +301,7 @@ impl HudSnapshot {
                 charge_locked: p.charge_locked_pad == Some(side),
                 peak_pressure: tick.peak_pressure[side],
                 last_touch: p.last_touch[side],
+                fallback_active: p.fallback_active[side],
             }
         });
         Self {

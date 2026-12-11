@@ -17,11 +17,13 @@ use eldenring::cs::{
 use eldenring::fd4::{FD4PadManager, FD4TaskData};
 use er_sc_core::{
     CastButton, CastIntent, CastStateMachine, CatalystCapabilities, FrameHapticInput,
-    HeavySlot2Controller, HeavySlot2Input, PadActionTarget, PadCategory, PadSide, PadWheel, PerPad,
+    HeavySlot2Controller, HeavySlot2Input, PadActionTarget, PadCategory, PadFallback,
+    PadFallbackAction, PadFallbackController, PadFallbackInput, PadSide, PadWheel, PerPad,
     Slot1LockController, Slot1LockInput, SprintDodgeAction, SprintDodgeController,
     SprintDodgeInput, SprintState, StepInput, TouchpadState, WeaponInventoryCandidate,
-    WeaponStance, WheelCounts, active_cast_buttons, plan_wheels, resolve_cast_button,
-    resolve_heavy_slot2_cast_button, select_frame_haptic, select_hardswap_weapons,
+    WeaponStance, WheelCounts, active_cast_buttons, is_pad_wheel_available, plan_wheels,
+    resolve_cast_button, resolve_heavy_slot2_cast_button, select_frame_haptic,
+    select_hardswap_weapons,
 };
 use fromsoftware_shared::{FromStatic, SharedTaskImpExt};
 use tracing::{debug, info, warn};
@@ -33,7 +35,7 @@ use crate::hardswap::runtime::{
 };
 use crate::items::{EquippedConsumableInfo, classify_goods_state, has_enough_fp, lookup_item_name};
 use crate::pad::{
-    SettingsCursor, clear_digital_key, inject_digital_key, poll_raw_digital_key,
+    SettingsCursor, clear_digital_key, inject_analog_key, inject_digital_key, poll_raw_digital_key,
     resolve_digital_vidx,
 };
 use crate::spells::{AttunedSpellInfo, SpellSchool, lookup_spell_name};
@@ -65,6 +67,7 @@ struct GameTickState {
     quick_slot1_lock: Slot1LockController,
     heavy_slot2: HeavySlot2Controller,
     sprint_dodge: SprintDodgeController,
+    fallback: PadFallbackController,
     /// The sprint state last logged (`log_sprint_state`).
     sprint_state: SprintState,
     /// `LiveHidState::owner_generation` as of the previous frame (`LiveHidState::drain_frame_inputs`).
@@ -147,6 +150,12 @@ impl Game {
     fn inject(&mut self, key: UserInputKey) -> bool {
         self.pad_mut()
             .is_some_and(|pad| inject_digital_key(pad, key))
+    }
+
+    /// Deflects `key`'s analog stick binding on the in-game pad for this frame.
+    fn inject_analog(&mut self, key: UserInputKey, value: f32) -> bool {
+        self.pad_mut()
+            .is_some_and(|pad| inject_analog_key(pad, key, value))
     }
 
     /// Releases `key` on the in-game pad (`clear_digital_key`).
@@ -284,6 +293,12 @@ impl GameTickState {
         self.slot1_lock.reset();
         self.quick_slot1_lock.reset();
         self.heavy_slot2.reset();
+        let _ = self.fallback.step(PadFallbackInput {
+            samples: &self.hid_samples,
+            cfg: &frame.cfg.state,
+            fallback_active: PerPad::default(),
+            actions_enabled: false,
+        });
         // Stepped as inactive instead of reset, so that a paddle held across a load is not a
         // new tap on the first frame with a player.
         let _ = self.sprint_dodge.step(SprintDodgeInput {
@@ -728,7 +743,13 @@ impl GameTickState {
     /// Split Sprint / Dodge: steps the sprint controller, hands its dash and roll-suppression
     /// flags to the `ChrIns_PreBehaviorSafe` task, and presses or releases Backstep on the pad.
     /// Returns the sprint state for Diagnostics.
-    fn step_sprint(&mut self, frame: &Frame<'_>, game: &mut Game, pad: &PadReadout) -> SprintState {
+    fn step_sprint(
+        &mut self,
+        frame: &Frame<'_>,
+        game: &mut Game,
+        pad: &PadReadout,
+        fallback_moving: bool,
+    ) -> SprintState {
         let (cfg, input) = (&frame.cfg, &frame.input);
         let action = if cfg.split_sprint_dodge {
             let modules = &*game.player.chr_ins.modules;
@@ -743,7 +764,9 @@ impl GameTickState {
                 crouch_pressed: pad.crouch_pressed,
                 sprint_paddle_held: input.connected
                     && cfg.sprint_back_paddle.is_pressed(input.back_paddles),
-                is_moving: pad.moving || modules.action_request.movement_request_flags.raw_input(),
+                is_moving: pad.moving
+                    || fallback_moving
+                    || modules.action_request.movement_request_flags.raw_input(),
                 is_mounted: modules.ride.is_mounted
                     || modules.ride.ride_node.ride_state == RIDE_STATE_RIDING,
                 on_ladder: modules.ladder.state != LadderState::None,
@@ -938,10 +961,34 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         weapons: arms.weapons.len(),
     };
     let wheels = plan_wheels(&cfg.state, counts, slot2_reserved);
+    let fallback_active = PerPad::from_fn(|side| {
+        !cfg.state.assignments()[side].is_disabled()
+            && cfg.state.fallbacks()[side] != PadFallback::None
+            && !is_pad_wheel_available(
+                wheels[side].as_ref(),
+                loadout.stance,
+                loadout.arms.right_catalyst,
+                loadout.arms.left_catalyst,
+                local.equip_gear_fn.is_some(),
+                |idx| loadout.spells.get(idx).map(|s| s.school),
+            )
+    });
+    for side in PadSide::BOTH {
+        if fallback_active[side] {
+            local.last_touch[side] = None;
+        }
+    }
+    let sm_wheels = PerPad::from_fn(|side| {
+        if fallback_active[side] {
+            None
+        } else {
+            wheels[side].clone()
+        }
+    });
     let step = StepInput {
         samples: &local.hid_samples,
         cfg: &cfg.state,
-        wheels: &wheels,
+        wheels: &sm_wheels,
         actions_enabled: pad.actions_enabled,
         dt_ms: frame.dt_ms,
     };
@@ -950,6 +997,12 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
             .spells
             .get(idx)
             .is_some_and(|s| s.chargeable && s.has_enough_fp)
+    });
+    let fallback_action = local.fallback.step(PadFallbackInput {
+        samples: &local.hid_samples,
+        cfg: &cfg.state,
+        fallback_active,
+        actions_enabled: pad.actions_enabled,
     });
     // The state machine's action, else a running manual test pulse; the flag tells which.
     let action = sm_intent.map(|intent| (intent, true)).or_else(|| {
@@ -981,7 +1034,9 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
     }) {
         shared.send_haptic(side, event, cfg.haptic_strength, Some(local.hid_generation));
     }
-    let sprint_state = local.step_sprint(&frame, &mut game, &pad);
+    inject_fallback(&mut game, fallback_action);
+    let sprint_state =
+        local.step_sprint(&frame, &mut game, &pad, fallback_action.left_stick_moving());
 
     // The HUD: the slots as the writes above left them.
     let equipment = &game.data.equipment;
@@ -997,6 +1052,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         pad_states: local.sm.pads,
         charge_locked_pad: local.sm.charge_locked_pad(),
         last_touch: local.last_touch,
+        fallback_active,
         slot2_reserved,
         active: acted.active,
         hardswap_lockout: hardswaps_assigned
@@ -1336,6 +1392,47 @@ fn cast_button_to_user_input_key(button: CastButton) -> UserInputKey {
         CastButton::RightHeavy => UserInputKey::StrongAttack,
         CastButton::LeftLight => UserInputKey::Guard,
         CastButton::LeftSkill => UserInputKey::Skill,
+    }
+}
+
+/// Injects fallback Left Stick, Right Stick, and D-pad outputs onto the in-game pad for this
+/// frame.
+fn inject_fallback(game: &mut Game, action: PadFallbackAction) {
+    let [lx, ly] = action.left_stick;
+    if ly > 0.0 {
+        let _ = game.inject_analog(UserInputKey::MoveForwards, ly);
+    } else if ly < 0.0 {
+        let _ = game.inject_analog(UserInputKey::MoveBackwards, -ly);
+    }
+    if lx > 0.0 {
+        let _ = game.inject_analog(UserInputKey::MoveRight, lx);
+    } else if lx < 0.0 {
+        let _ = game.inject_analog(UserInputKey::MoveLeft, -lx);
+    }
+
+    let [rx, ry] = action.right_stick;
+    if ry > 0.0 {
+        let _ = game.inject_analog(UserInputKey::MoveCameraUp, ry);
+    } else if ry < 0.0 {
+        let _ = game.inject_analog(UserInputKey::MoveCameraDown, -ry);
+    }
+    if rx > 0.0 {
+        let _ = game.inject_analog(UserInputKey::MoveCameraRight, rx);
+    } else if rx < 0.0 {
+        let _ = game.inject_analog(UserInputKey::MoveCameraLeft, -rx);
+    }
+
+    if action.dpad_up {
+        let _ = game.inject(UserInputKey::SwitchSpell);
+    }
+    if action.dpad_down {
+        let _ = game.inject(UserInputKey::SwitchItem);
+    }
+    if action.dpad_left {
+        let _ = game.inject(UserInputKey::SwitchleftHandArmament);
+    }
+    if action.dpad_right {
+        let _ = game.inject(UserInputKey::SwitchRightHandArmament);
     }
 }
 
