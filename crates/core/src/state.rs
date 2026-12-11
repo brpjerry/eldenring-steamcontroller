@@ -1764,7 +1764,9 @@ impl PadFallbackController {
                                         }));
                         self.dpad_clicked[side] = clicked;
                         if clicked && let Some(dir) = dpad_direction(sample) {
-                            if !prev_clicked || frame_dpad[side] != Some(dir) {
+                            let prev_dir =
+                                frame_dpad[side].or_else(|| self.dpad_pulse[side].map(|(d, _)| d));
+                            if !prev_clicked || prev_dir != Some(dir) {
                                 dpad_rising[side] = true;
                             }
                             frame_dpad[side] = Some(dir);
@@ -5488,6 +5490,62 @@ mod tests {
                 actions_enabled: true,
             });
             assert!(hold.dpad_up, "fast D-pad tap should hold for min pulse");
+        }
+        assert_eq!(
+            ctrl.step(PadFallbackInput {
+                samples: &[lifted()],
+                cfg: &cfg,
+                fallback_active: active,
+                actions_enabled: true,
+            }),
+            PadFallbackAction::default()
+        );
+
+        // Holding a D-pad click across `min_cast_pulse_frames` frames releases immediately on
+        // the first frame after lift (no extra tail frames).
+        for _ in 0..4 {
+            let held = ctrl.step(PadFallbackInput {
+                samples: &[left(click(NORTH))],
+                cfg: &cfg,
+                fallback_active: active,
+                actions_enabled: true,
+            });
+            assert!(held.dpad_up && !held.dpad_right);
+        }
+        assert_eq!(
+            ctrl.step(PadFallbackInput {
+                samples: &[lifted()],
+                cfg: &cfg,
+                fallback_active: active,
+                actions_enabled: true,
+            }),
+            PadFallbackAction::default()
+        );
+
+        // Changing D-pad direction while still clicked switches immediately on the same frame
+        // and starts a fresh minimum pulse for the new direction.
+        let up = ctrl.step(PadFallbackInput {
+            samples: &[left(click(NORTH))],
+            cfg: &cfg,
+            fallback_active: active,
+            actions_enabled: true,
+        });
+        assert!(up.dpad_up && !up.dpad_right);
+        let right_dir = ctrl.step(PadFallbackInput {
+            samples: &[left(click(EAST))],
+            cfg: &cfg,
+            fallback_active: active,
+            actions_enabled: true,
+        });
+        assert!(right_dir.dpad_right && !right_dir.dpad_up);
+        for _ in 0..2 {
+            let hold = ctrl.step(PadFallbackInput {
+                samples: &[lifted()],
+                cfg: &cfg,
+                fallback_active: active,
+                actions_enabled: true,
+            });
+            assert!(hold.dpad_right && !hold.dpad_up);
         }
         assert_eq!(
             ctrl.step(PadFallbackInput {
