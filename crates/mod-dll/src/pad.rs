@@ -99,6 +99,30 @@ pub fn inject_digital_key(pad: &mut CSPad, key: UserInputKey) -> bool {
     true
 }
 
+/// Writes a non-negative analog deflection (`0.0..=1.0`) to `key`'s active stick binding on `pad`
+/// for this frame, keeping whichever of the existing physical stick value and `value` is larger.
+/// Returns false when `value` is not positive or `key` has no usable stick binding.
+pub fn inject_analog_key(pad: &mut CSPad, key: UserInputKey, value: f32) -> bool {
+    if !value.is_finite() || value <= 0.0 {
+        return false;
+    }
+    let analog_cap = {
+        let multi_device = unsafe { pad.pad_device.as_ref().virtual_multi_device.as_ref() };
+        multi_device.virtual_input_data.analog_key_info.vector.len()
+    };
+    let Some(vidx) = active_bindings(pad, key)
+        .find(|&(vidx, ty)| ty == InputType::IsStickMoving && (vidx as usize) < analog_cap)
+        .map(|(vidx, _)| vidx as usize)
+    else {
+        return false;
+    };
+    let clamped = value.clamp(0.0, 1.0);
+    let multi_device = unsafe { pad.pad_device.as_mut().virtual_multi_device.as_mut() };
+    let current = multi_device.get_virtual_analog_state(vidx);
+    multi_device.set_virtual_analog_state(vidx, current.max(clamped));
+    true
+}
+
 /// Releases every active key-down and stick binding of `key` on `pad`, including the mouse
 /// button state behind a key-down binding.
 pub fn clear_digital_key(pad: &mut CSPad, key: UserInputKey) {

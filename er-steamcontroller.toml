@@ -15,6 +15,8 @@
 
 right_pad_assignment = "Spells"
 left_pad_assignment = "SpellOverflow"
+right_pad_fallback = "None"
+left_pad_fallback = "None"
 cast_hand = "Auto"
 primary_pad_max_spells = 4
 primary_pad_max_consumables = 4

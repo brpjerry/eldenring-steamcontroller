@@ -12,8 +12,8 @@ use std::time::Instant;
 use er_sc_core::{
     BackPaddle, CastHand, HapticEvent, HardswapHand, MAX_FULL_CHARGE_HOLD_MS, MAX_HARDSWAP_WEAPONS,
     MAX_PRESSURE, MAX_PRIMARY_PAD_CONSUMABLES, MAX_PRIMARY_PAD_SPELLS, MIN_FULL_CHARGE_HOLD_MS,
-    PadAssignment, PadCategory, PadIconLayout, PadOverlayActivity, PadSide, PadWheel, PerPad,
-    StateConfig, TriggerMode, ZoneGeometry, acting_icon_boost, clamp_to_rounded_square,
+    PadAssignment, PadCategory, PadFallback, PadIconLayout, PadOverlayActivity, PadSide, PadWheel,
+    PerPad, StateConfig, TriggerMode, ZoneGeometry, acting_icon_boost, clamp_to_rounded_square,
     clamp_wheel_center_to_viewport, compute_banner_placement, compute_icon_layout, dynamic_zones,
     ease_out_fade_alpha, preferred_pad_for_category, rounded_square_boundary_point,
     rounded_square_sector_samples, select_shared_overlay_pad,
@@ -413,7 +413,8 @@ impl WheelOverlay {
             for side in PadSide::BOTH {
                 if alpha > MIN_WHEEL_ALPHA
                     && let Some(wheel) = &snap.wheels[side]
-                    && (!wheel.slots.is_empty() || force_preview)
+                    && (force_preview
+                        || (!wheel.slots.is_empty() && !snap.pads[side].fallback_active))
                 {
                     let anchor = cfg.overlay.pad_anchors()[side];
                     draw_wheel(&ctx, side, wheel, on_screen(anchor), false);
@@ -451,7 +452,7 @@ impl WheelOverlay {
             let wheel = snap.wheels[side].as_ref();
             let touched = pad.state.sample.touched;
             PadOverlayActivity {
-                has_items: wheel.is_some_and(|w| !w.slots.is_empty()),
+                has_items: wheel.is_some_and(|w| !w.slots.is_empty()) && !pad.fallback_active,
                 touched,
                 acting: wheel.is_some_and(|w| snap.acting_slot(side, w.category).is_some()),
                 fade_alpha: if force_preview {
@@ -535,6 +536,15 @@ impl WheelOverlay {
             ) && let Some(category) = assignment.category()
             {
                 self.preview_category = Some(category);
+            }
+            if !cfg.state.assignments()[side].is_disabled() {
+                let fb_label = format!("{} Fallback", side.label());
+                p.combo(
+                    &fb_label,
+                    cfg.state.fallback_mut(side),
+                    &PadFallback::ALL,
+                    PadFallback::label,
+                );
             }
         }
 
@@ -945,12 +955,13 @@ impl WheelOverlay {
         for side in PadSide::BOTH {
             let pad = &snap.pads[side];
             ui.text(format!(
-                "{} Pad: t={} c={} s2={} lk={} ({:+.2},{:+.2}) p={:.2} pk={:.2} z={:?}",
+                "{} Pad: t={} c={} s2={} lk={} fb={} ({:+.2},{:+.2}) p={:.2} pk={:.2} z={:?}",
                 side.letter(),
                 pad.state.sample.touched as u8,
                 pad.state.sample.clicked as u8,
                 pad.state.effective_charge_pressed as u8,
                 pad.charge_locked as u8,
+                pad.fallback_active as u8,
                 pad.state.sample.x,
                 pad.state.sample.y,
                 pad.state.sample.pressure,
