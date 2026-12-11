@@ -411,6 +411,7 @@ mod runtime {
 
     use crate::bhd::{MAX_ENTRY_BYTES, SoloEntry, extract_tpf_dds, parse_bhf4_knowledge_index};
     use crate::game_files::GameFiles;
+    use crate::hdr::{HdrOutputMode, encode_icon_rgba8};
     use crate::state::lock;
 
     use super::{
@@ -423,6 +424,8 @@ mod runtime {
         cache: IconCache<TextureId>,
         req_tx: Mutex<Sender<u16>>,
         res_rx: Mutex<Receiver<IconLoadOutcome>>,
+        uploaded_mode: HdrOutputMode,
+        encode_buf: Vec<u8>,
     }
 
     impl IconTextureManager {
@@ -441,6 +444,8 @@ mod runtime {
                 cache: IconCache::new(),
                 req_tx: Mutex::new(req_tx),
                 res_rx: Mutex::new(res_rx),
+                uploaded_mode: HdrOutputMode::Sdr,
+                encode_buf: Vec::new(),
             }
         }
 
@@ -452,8 +457,17 @@ mod runtime {
 
         /// Sets the icons the wheels can currently draw, drains decoded buffers from the
         /// background thread, and uploads up to [`MAX_GPU_UPLOADS_PER_FRAME`] textures via
-        /// `load_texture`.
-        pub fn sync(&mut self, icon_ids: &[u16], render_context: &mut dyn RenderContext) {
+        /// `load_texture`, encoding pixels for `hdr_mode` when HDR output is active.
+        pub fn sync(
+            &mut self,
+            icon_ids: &[u16],
+            hdr_mode: HdrOutputMode,
+            render_context: &mut dyn RenderContext,
+        ) {
+            if hdr_mode != self.uploaded_mode {
+                self.uploaded_mode = hdr_mode;
+                self.cache.on_renderer_reset();
+            }
             let new_ids = self.cache.queue_needed(icon_ids);
             if self.cache.take_cap_block_report() {
                 warn!(
@@ -473,10 +487,17 @@ mod runtime {
                     self.cache.ingest_outcome(outcome);
                 }
             }
+            let encode_buf = &mut self.encode_buf;
             self.cache
                 .upload_pending(MAX_GPU_UPLOADS_PER_FRAME, |icon_id, icon| {
+                    let pixels: &[u8] = if hdr_mode == HdrOutputMode::Sdr {
+                        &icon.rgba
+                    } else {
+                        encode_icon_rgba8(&icon.rgba, hdr_mode, encode_buf);
+                        encode_buf.as_slice()
+                    };
                     render_context
-                        .load_texture(&icon.rgba, icon.width, icon.height)
+                        .load_texture(pixels, icon.width, icon.height)
                         .map_err(|e| {
                             warn!(
                                 icon_id,

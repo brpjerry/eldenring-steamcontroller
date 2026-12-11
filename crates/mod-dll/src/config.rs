@@ -8,6 +8,10 @@ use er_sc_core::{
     BackPaddle, CastHand, DEFAULT_HAPTIC_STRENGTH, DEFAULT_TRACKPAD_CORNER_RATIO, PadCategory,
     PadSide, PerPad, StateConfig,
 };
+
+use crate::hdr::{
+    DEFAULT_HDR_PAPER_WHITE_NITS, MAX_HDR_PAPER_WHITE_NITS, MIN_HDR_PAPER_WHITE_NITS,
+};
 use serde::{Deserialize, Serialize};
 
 pub const AUTO_SAVE_DEBOUNCE: Duration = Duration::from_millis(350);
@@ -288,6 +292,9 @@ pub struct OverlayConfig {
     pub show_fp_cost: bool,
     /// Show each slot's number (`#1`, `#2`, ...) in its caption.
     pub show_slot_badges: bool,
+    /// Paper-white brightness (nits, `80..=600`, default `200`) used to encode the overlay and
+    /// settings UI when Elden Ring outputs to an HDR swapchain. Ignored in SDR.
+    pub hdr_paper_white_nits: f32,
 }
 
 impl OverlayConfig {
@@ -337,6 +344,12 @@ impl OverlayConfig {
             WHEEL_RADIUS_PX_MIN,
             WHEEL_RADIUS_PX_MAX,
             default.wheel_radius_px,
+        );
+        clamp(
+            &mut self.hdr_paper_white_nits,
+            MIN_HDR_PAPER_WHITE_NITS,
+            MAX_HDR_PAPER_WHITE_NITS,
+            default.hdr_paper_white_nits,
         );
         for (anchor, nan) in [
             (&mut self.spell_anchor_x, default.spell_anchor_x),
@@ -395,6 +408,7 @@ impl Default for OverlayConfig {
             left_anchor_y: 0.62,
             show_fp_cost: true,
             show_slot_badges: true,
+            hdr_paper_white_nits: DEFAULT_HDR_PAPER_WHITE_NITS,
         }
     }
 }
@@ -589,21 +603,36 @@ mod tests {
     #[test]
     fn overlay_floats_load_clamped_and_nan_loads_as_the_default() {
         let out_of_range = ModConfig::from_toml_str(
-            "[overlay]\nopacity = 3.0\ncenter_opacity = -1.0\npad_corner_ratio = 0.9\n",
+            "[overlay]\nopacity = 3.0\ncenter_opacity = -1.0\npad_corner_ratio = 0.9\nhdr_paper_white_nits = 9000.0\n",
         )
         .expect("out-of-range values should load");
         assert_close(out_of_range.overlay.opacity, 1.0);
         assert_close(out_of_range.overlay.center_opacity, 0.0);
         assert_close(out_of_range.overlay.pad_corner_ratio, 0.5);
+        assert_close(
+            out_of_range.overlay.hdr_paper_white_nits,
+            MAX_HDR_PAPER_WHITE_NITS,
+        );
+
+        let low_hdr = ModConfig::from_toml_str("[overlay]\nhdr_paper_white_nits = 10.0\n")
+            .expect("low hdr_paper_white_nits should load");
+        assert_close(
+            low_hdr.overlay.hdr_paper_white_nits,
+            MIN_HDR_PAPER_WHITE_NITS,
+        );
 
         let nan = ModConfig::from_toml_str(
-            "[overlay]\nopacity = nan\ncenter_opacity = nan\npad_corner_ratio = -nan\n",
+            "[overlay]\nopacity = nan\ncenter_opacity = nan\npad_corner_ratio = -nan\nhdr_paper_white_nits = nan\n",
         )
         .expect("nan should load");
         let default = OverlayConfig::default();
         assert_close(nan.overlay.opacity, default.opacity);
         assert_close(nan.overlay.center_opacity, default.center_opacity);
         assert_close(nan.overlay.pad_corner_ratio, default.pad_corner_ratio);
+        assert_close(
+            nan.overlay.hdr_paper_white_nits,
+            default.hdr_paper_white_nits,
+        );
 
         // In-range values load unchanged.
         let edited = ModConfig::from_toml_str(
@@ -822,6 +851,7 @@ mod tests {
                 left_anchor_y: 0.65,
                 show_fp_cost: false,
                 show_slot_badges: false,
+                hdr_paper_white_nits: DEFAULT_HDR_PAPER_WHITE_NITS,
             },
             custom_spell_names: Arc::new(BTreeMap::from([(4000, "Custom Pebble".to_string())])),
             custom_item_names: Arc::new(BTreeMap::from([(1014, "Crimson Estus".to_string())])),
@@ -835,16 +865,32 @@ mod tests {
     fn released_configs_save_back_to_the_same_keys_and_values() {
         for released in [RELEASED_DEFAULT_TOML, RELEASED_CUSTOM_TOML] {
             let loaded = ModConfig::from_toml_str(released).expect("released config should load");
-            // Same flat key names, same tables, same values: only the key order may differ.
-            assert_eq!(saved_table(&loaded), parse_table(released));
+            // Same flat key names, same tables, same values: only the key order may differ,
+            // plus keys added after 8ed02ff taking their defaults.
+            let mut expected = parse_table(released);
+            expected["overlay"]
+                .as_table_mut()
+                .expect("overlay table")
+                .insert(
+                    "hdr_paper_white_nits".to_string(),
+                    toml::Value::Float(DEFAULT_HDR_PAPER_WHITE_NITS as f64),
+                );
+            assert_eq!(saved_table(&loaded), expected);
         }
     }
 
     // Bugs caught: 0, False positives: 0
     #[test]
     fn each_missing_key_takes_its_default_without_disturbing_other_keys() {
-        let defaults = parse_table(RELEASED_DEFAULT_TOML);
-        let custom = parse_table(RELEASED_CUSTOM_TOML);
+        let defaults = saved_table(&ModConfig::default());
+        let mut custom = parse_table(RELEASED_CUSTOM_TOML);
+        custom["overlay"]
+            .as_table_mut()
+            .expect("overlay table")
+            .insert(
+                "hdr_paper_white_nits".to_string(),
+                toml::Value::Float(320.0),
+            );
         let load = |table: &toml::Table| {
             let text = toml::to_string(table).expect("table should serialize");
             let cfg = ModConfig::from_toml_str(&text)
@@ -876,11 +922,18 @@ mod tests {
         assert_eq!(load(&toml::Table::new()), defaults, "empty file");
     }
 
-    // Bugs caught: 0, False positives: 0
+    // Bugs caught: 0, False positives: 1
     #[test]
     fn unknown_and_removed_keys_are_ignored() {
-        let custom = parse_table(RELEASED_CUSTOM_TOML);
-        let mut file = custom.clone();
+        let mut custom = parse_table(RELEASED_CUSTOM_TOML);
+        custom["overlay"]
+            .as_table_mut()
+            .expect("overlay table")
+            .insert(
+                "hdr_paper_white_nits".to_string(),
+                toml::Value::Float(DEFAULT_HDR_PAPER_WHITE_NITS as f64),
+            );
+        let mut file = parse_table(RELEASED_CUSTOM_TOML);
         // Keys removed in earlier releases, plus unknown scalars, arrays, dates, and tables.
         file.insert("switch_spell_on_hover".to_string(), true.into());
         file.insert("right_pad_layout".to_string(), "Radial8".into());

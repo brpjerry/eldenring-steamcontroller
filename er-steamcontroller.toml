@@ -65,6 +65,7 @@ left_anchor_x = 0.22
 left_anchor_y = 0.62
 show_fp_cost = true
 show_slot_badges = true
+hdr_paper_white_nits = 200.0
 
 [custom_spell_names]
 

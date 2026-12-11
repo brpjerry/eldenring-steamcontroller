@@ -11,7 +11,7 @@ macro_rules! shared_modules {
 }
 
 shared_modules!(
-    bhd, config, hardswap, icons, items, names, spells, state, weapons, wheel_view
+    bhd, config, hardswap, hdr, icons, items, names, spells, state, weapons, wheel_view
 );
 
 #[cfg(windows)]
@@ -102,6 +102,10 @@ mod entrypoint {
         // Start the in-process read-only HID reader once the game scheduler is live.
         spawn_hid_reader(shared.clone());
         register_game_task(cs_task, shared.clone());
+
+        // Install lightweight DXGI swapchain HDR observers before hudhook attaches so the
+        // first rendered frame already knows the active SDR/HDR output mode.
+        crate::hdr::install_hdr_hooks();
 
         // Attach DX12 ImGui overlay via hudhook.
         let overlay = WheelOverlay::new(shared, dll_dir);

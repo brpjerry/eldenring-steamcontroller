@@ -34,6 +34,10 @@ use crate::config::{
     ANCHOR_MAX, ANCHOR_MIN, ModConfig, WHEEL_RADIUS_PX_MAX, WHEEL_RADIUS_PX_MIN,
     should_flush_auto_save,
 };
+use crate::hdr::{
+    ColorOutput, HdrOutputMode, MAX_HDR_PAPER_WHITE_NITS, MIN_HDR_PAPER_WHITE_NITS,
+    current_hdr_mode, format_probed, request_format_probe,
+};
 use crate::icons::IconTextureManager;
 use crate::spells::SpellSchool;
 use crate::state::{HudSnapshot, ManualTest, SharedState, lock};
@@ -104,6 +108,7 @@ pub struct WheelOverlay {
     pending_save_since: Option<Instant>,
     last_edit_at: Option<Instant>,
     save_status: Option<(String, bool)>,
+    color_output: ColorOutput,
 }
 
 impl WheelOverlay {
@@ -125,6 +130,7 @@ impl WheelOverlay {
             pending_save_since: None,
             last_edit_at: None,
             save_status: None,
+            color_output: ColorOutput::sdr(),
         }
     }
 
@@ -164,12 +170,15 @@ impl WheelOverlay {
 impl ImguiRenderLoop for WheelOverlay {
     fn initialize(&mut self, ctx: &mut Context, _render_context: &mut dyn RenderContext) {
         ctx.set_ini_filename(None);
+        request_format_probe();
+        let hdr_nits = lock(&self.shared.config).overlay.hdr_paper_white_nits;
+        self.color_output = ColorOutput::new(current_hdr_mode(), hdr_nits);
         let disp_h = ctx.io().display_size[1];
         let effective_h = if disp_h > 100.0 { disp_h } else { 1080.0 };
         let ui_scale = overlay_ui_scale(effective_h);
         self.font_init_height = effective_h;
         self.banner_font_index = load_elden_ring_fonts(ctx, ui_scale);
-        style_elden_ring_theme(ctx, ui_scale);
+        style_elden_ring_theme(ctx, ui_scale, self.color_output);
         // `hudhook` destroys and recreates its DX12 TextureHeap whenever `initialize` runs
         // (initial setup, swapchain resize, HDR toggle, or device reset).
         self.icons.on_renderer_reset();
@@ -220,18 +229,29 @@ impl ImguiRenderLoop for WheelOverlay {
         ctx: &mut Context,
         render_context: &'a mut dyn RenderContext,
     ) {
-        // Only these two settings are read here, so they are copied out instead of the config.
-        let (toggle_vk, overlay_enabled) = {
+        // Only these three settings are read here, so they are copied out instead of the config.
+        let (toggle_vk, overlay_enabled, hdr_paper_white_nits) = {
             let c = lock(&self.shared.config);
-            (c.settings_toggle_vk, c.overlay.enabled)
+            (
+                c.settings_toggle_vk,
+                c.overlay.enabled,
+                c.overlay.hdr_paper_white_nits,
+            )
         };
+        let color_output = ColorOutput::new(current_hdr_mode(), hdr_paper_white_nits);
+        if color_output != self.color_output {
+            self.color_output = color_output;
+            apply_elden_ring_theme_colors(ctx, color_output);
+        }
         self.poll_settings_hotkey(toggle_vk);
 
         let settings_open = self.shared.settings_open.load(Ordering::Acquire);
         {
             let io = ctx.io_mut();
             let [disp_w, disp_h] = io.display_size;
-            io.mouse_draw_cursor = settings_open;
+            // In HDR, draw an HDR-encoded arrow cursor on the foreground draw list instead of
+            // ImGui's built-in software cursor (which hard-codes raw white -> 10,000 nits in PQ).
+            io.mouse_draw_cursor = settings_open && self.color_output.mode == HdrOutputMode::Sdr;
             if settings_open {
                 if !self.prev_settings_open {
                     self.first_mousemove_packed
@@ -265,7 +285,9 @@ impl ImguiRenderLoop for WheelOverlay {
         }
         // Request only icons a wheel can draw: the published wheels are the ones
         // `render_pad_wheels` draws (settings previews draw those same wheels).
-        if !overlay_enabled {
+        // Defer GPU icon uploads until the swapchain format probe has run once so textures are
+        // uploaded directly in the active SDR/HDR color space.
+        if !overlay_enabled || !format_probed() {
             return;
         }
         let mut icon_ids = Vec::new();
@@ -286,7 +308,8 @@ impl ImguiRenderLoop for WheelOverlay {
                 });
             }
         }
-        self.icons.sync(&icon_ids, render_context);
+        self.icons
+            .sync(&icon_ids, self.color_output.mode, render_context);
     }
 
     fn render(&mut self, ui: &mut Ui) {
@@ -337,6 +360,8 @@ impl ImguiRenderLoop for WheelOverlay {
             }
             if !settings_open {
                 self.shared.settings_open.store(false, Ordering::Release);
+            } else if self.color_output.mode != HdrOutputMode::Sdr {
+                render_hdr_mouse_cursor(ui, self.color_output);
             }
         }
 
@@ -375,6 +400,7 @@ impl WheelOverlay {
             scale: overlay_ui_scale(disp[1]),
             alpha,
             pulse: 0.5 + 0.5 * (ui.time() as f32 * 14.0).sin(),
+            color: self.color_output,
         };
         let on_screen = |[x, y]: [f32; 2]| [disp[0] * x, disp[1] * y];
 
@@ -463,13 +489,17 @@ impl WheelOverlay {
         let pos_x = (disp_w - win_w - 40.0 * scale).max(20.0 * scale);
         let mut open = true;
         let mut force_save = false;
-        let mut p = Panel { ui, dirty: false };
+        let mut p = Panel {
+            ui,
+            dirty: false,
+            color: self.color_output,
+        };
         ui.window("Steam Controller Wheel")
             .opened(&mut open)
             .size([win_w, win_h], Condition::FirstUseEver)
             .position([pos_x, 40.0 * scale], Condition::FirstUseEver)
             .build(|| {
-                settings_status_header(ui, snap);
+                settings_status_header(&p, snap);
                 self.pad_setup_section(&mut p, cfg);
                 for section in &CATEGORY_SECTIONS {
                     if cfg.state.has_category(section.category) {
@@ -481,7 +511,7 @@ impl WheelOverlay {
                 movement_section(&mut p, cfg);
                 self.overlay_section(&mut p, cfg);
                 force_save = self.reset_and_save_section(&mut p, cfg);
-                self.diagnostics_section(ui, snap);
+                self.diagnostics_section(&p, snap);
             });
         let dirty = p.dirty;
         SettingsOutcome {
@@ -673,7 +703,7 @@ impl WheelOverlay {
                 }
             }
         }
-        ui.text_colored(
+        p.text_colored(
             PANEL_READOUT,
             format!(
                 "Pressure  R: {:.2} (peak {:.2})  |  L: {:.2} (peak {:.2})",
@@ -720,7 +750,7 @@ impl WheelOverlay {
         } else {
             PANEL_WAITING
         };
-        ui.text_colored(status_color, snap.diag.hid.haptics_status);
+        p.text_colored(status_color, snap.diag.hid.haptics_status);
     }
 
     fn overlay_section(&mut self, p: &mut Panel<'_>, cfg: &mut ModConfig) {
@@ -756,6 +786,32 @@ impl WheelOverlay {
             "%.2f",
             &mut overlay.center_opacity,
         );
+        p.slider(
+            "HDR UI Brightness",
+            MIN_HDR_PAPER_WHITE_NITS,
+            MAX_HDR_PAPER_WHITE_NITS,
+            "%.0f nits",
+            &mut overlay.hdr_paper_white_nits,
+        );
+        match self.color_output.mode {
+            HdrOutputMode::Sdr => {}
+            HdrOutputMode::Hdr10Pq => {
+                p.note(
+                    PANEL_HINT,
+                    format!(
+                        "Detected {} output; encoding UI to {:.0} nits paper white.",
+                        self.color_output.mode.label(),
+                        overlay.hdr_paper_white_nits
+                    ),
+                );
+            }
+            HdrOutputMode::ScRgb => {
+                p.note(
+                    PANEL_HINT,
+                    "Detected HDR (scRGB) output; encoding linear UI at 80 nits (UNORM limit; brightness slider applies to HDR10 PQ).",
+                );
+            }
+        }
         if overlay.always_show {
             for side in PadSide::BOTH {
                 if !roles[side].is_disabled() {
@@ -850,23 +906,27 @@ impl WheelOverlay {
         }
         ui.same_line();
         if self.pending_save_since.is_some() {
-            ui.text_colored(PANEL_SAVING, "Saving...");
+            p.text_colored(PANEL_SAVING, "Saving...");
         } else if let Some((msg, is_err)) = &self.save_status {
             p.note(if *is_err { PANEL_ERROR } else { PANEL_SAVED }, msg);
         } else {
-            ui.text_colored(PANEL_HINT_FAINT, "Changes auto-save to TOML");
+            p.text_colored(PANEL_HINT_FAINT, "Changes auto-save to TOML");
         }
         reset
     }
 
-    fn diagnostics_section(&self, ui: &Ui, snap: &HudSnapshot) {
+    fn diagnostics_section(&self, p: &Panel<'_>, snap: &HudSnapshot) {
+        let ui = p.ui;
         ui.separator();
         if !ui.collapsing_header("Live Diagnostics & Test Actions", TreeNodeFlags::empty()) {
             return;
         }
         ui.text(format!(
-            "In-Game: {} | Polling: {} | HID Reports: {}",
-            snap.in_game, snap.diag.allow_polling, snap.diag.hid.reports_rx
+            "In-Game: {} | Polling: {} | HID Reports: {} | Output: {}",
+            snap.in_game,
+            snap.diag.allow_polling,
+            snap.diag.hid.reports_rx,
+            self.color_output.mode.label(),
         ));
         ui.text(format!(
             "HID Backend: {} | Open: {} | Last Report ID: {:?}",
@@ -876,7 +936,7 @@ impl WheelOverlay {
         ));
         ui.text(format!("Haptics: {}", snap.diag.hid.haptics_status));
         if let Some(ref err) = snap.diag.hid.last_error {
-            ui.text_colored(PANEL_ERROR, format!("Last HID Err: {err}"));
+            p.text_colored(PANEL_ERROR, format!("Last HID Err: {err}"));
         }
         ui.text(format!(
             "FP: {}/{} | Memory Slots: {} | Active Raw Slot: {}",
@@ -1090,6 +1150,7 @@ struct SettingsOutcome {
 struct Panel<'a> {
     ui: &'a Ui,
     dirty: bool,
+    color: ColorOutput,
 }
 
 impl Panel<'_> {
@@ -1104,9 +1165,16 @@ impl Panel<'_> {
         self.ui.text(title);
     }
 
-    /// Wrapped text in one of the panel colors.
+    /// Single-line text in one of the panel colors, encoded for the active SDR/HDR output.
+    fn text_colored(&self, color: [f32; 4], text: impl AsRef<str>) {
+        self.ui.text_colored(self.color.encode_rgba(color), text);
+    }
+
+    /// Wrapped text in one of the panel colors, encoded for the active SDR/HDR output.
     fn note(&self, color: [f32; 4], text: impl AsRef<str>) {
-        let _color = self.ui.push_style_color(StyleColor::Text, color);
+        let _color = self
+            .ui
+            .push_style_color(StyleColor::Text, self.color.encode_rgba(color));
         self.ui.text_wrapped(text);
     }
 
@@ -1219,7 +1287,7 @@ const CATEGORY_SECTIONS: [CategorySection; 3] = [
     },
 ];
 
-fn settings_status_header(ui: &Ui, snap: &HudSnapshot) {
+fn settings_status_header(p: &Panel<'_>, snap: &HudSnapshot) {
     let status_col = if snap.controller_connected {
         PANEL_OK
     } else if snap.hid_attached {
@@ -1240,8 +1308,8 @@ fn settings_status_header(ui: &Ui, snap: &HudSnapshot) {
     } else {
         format!("HID: {} (no Steam Controller open)", snap.diag.hid.backend)
     };
-    ui.text_colored(status_col, status_text);
-    ui.separator();
+    p.text_colored(status_col, status_text);
+    p.ui.separator();
 }
 
 /// The Spells section's own widgets; returns whether one that changes the wheel was edited.
@@ -1357,9 +1425,38 @@ struct WheelCtx<'a> {
     alpha: f32,
     /// `0.0..=1.0` oscillation behind the acting and charging highlights.
     pulse: f32,
+    /// Active SDR/HDR color encoding for this frame.
+    color: ColorOutput,
 }
 
 impl WheelCtx<'_> {
+    fn rgba(&self, r: f32, g: f32, b: f32, a: f32) -> ImColor32 {
+        let [er, eg, eb] = self.color.encode_rgb([r, g, b]);
+        ImColor32::from_rgba_f32s(er, eg, eb, a.clamp(0.0, 1.0))
+    }
+
+    fn rgb_a(&self, rgb: [f32; 3], a: f32) -> ImColor32 {
+        self.rgba(rgb[0], rgb[1], rgb[2], a)
+    }
+
+    fn color_at(&self, c: [f32; 4], alpha: f32) -> ImColor32 {
+        self.rgba(c[0], c[1], c[2], c[3] * alpha)
+    }
+
+    fn icon_tint(&self, tint: [f32; 4]) -> ImColor32 {
+        let [r, g, b, a] = self.color.icon_tint(tint);
+        ImColor32::from_rgba_f32s(r, g, b, a.clamp(0.0, 1.0))
+    }
+
+    fn pulsing_gold(&self, [green, green_swing, blue, blue_swing, opacity]: [f32; 5]) -> ImColor32 {
+        self.rgba(
+            1.0,
+            green + green_swing * self.pulse,
+            blue + blue_swing * self.pulse,
+            opacity * self.alpha,
+        )
+    }
+
     /// Draws `text` centered on `pos` over a drop shadow of opacity `alpha`.
     fn centered_text(&self, pos: [f32; 2], text: &str, color: ImColor32, alpha: f32) {
         self.sized_text(pos, self.ui.calc_text_size(text), text, color, alpha);
@@ -1377,7 +1474,7 @@ impl WheelCtx<'_> {
         let top_left = [pos[0] - tw * 0.5, pos[1] - th * 0.5];
         self.draw.add_text(
             [top_left[0] + 1.2, top_left[1] + 1.2],
-            rgba(0.0, 0.0, 0.0, 0.80 * alpha),
+            self.rgba(0.0, 0.0, 0.0, 0.80 * alpha),
             text,
         );
         self.draw.add_text(top_left, color, text);
@@ -1542,7 +1639,7 @@ fn draw_wheel(
         c.centered_text(
             center,
             &empty_label,
-            rgb_a(COL_GOLD_MUTED, 0.72 * c.alpha),
+            c.rgb_a(COL_GOLD_MUTED, 0.72 * c.alpha),
             c.alpha,
         );
     }
@@ -1569,7 +1666,7 @@ fn draw_backing(c: &WheelCtx<'_>, w: &Wheel<'_>) {
         for (reach, rgb, opacity) in BACKING_LAYERS {
             let reach = reach * scale;
             let (min, max) = w.pad_rect(-reach);
-            draw.add_rect(min, max, rgb_a(rgb, opacity * alpha))
+            draw.add_rect(min, max, c.rgb_a(rgb, opacity * alpha))
                 .filled(true)
                 .rounding(corner_px + reach * HALO_CORNER_GROWTH)
                 .build();
@@ -1606,7 +1703,7 @@ fn draw_backing(c: &WheelCtx<'_>, w: &Wheel<'_>) {
             &inner_ring,
             &outer_ring,
             true,
-            rgb_a(rgb, opacity * alpha),
+            c.rgb_a(rgb, opacity * alpha),
         );
     }
 }
@@ -1626,16 +1723,16 @@ fn draw_zone_fills(c: &WheelCtx<'_>, w: &Wheel<'_>) {
         };
         let theme = z.slot.theme();
         let fill_col = if z.is_acting {
-            rgba(
+            c.rgba(
                 0.46 + 0.14 * pulse,
                 0.37 + 0.11 * pulse,
                 0.16 + 0.05 * pulse,
                 (0.76 + 0.14 * pulse) * alpha,
             )
         } else if z.is_hovered {
-            color_at(theme.fill_hover, alpha)
+            c.color_at(theme.fill_hover, alpha)
         } else {
-            color_at(theme.fill, alpha)
+            c.color_at(theme.fill, alpha)
         };
         // Fill the zone; its shape also decides how its category rim is drawn.
         let (rim_alpha, rim_inset, rim_thick) = match zone.geometry {
@@ -1670,11 +1767,11 @@ fn draw_zone_fills(c: &WheelCtx<'_>, w: &Wheel<'_>) {
         if let Some(rim_col) = theme.rim {
             rim(
                 rim_inset * scale,
-                color_at(rim_col, alpha * rim_alpha),
+                c.color_at(rim_col, alpha * rim_alpha),
                 rim_thick * scale,
             );
         }
-        if let Some((rim_col, thick)) = active_rim_style(z, pulse, scale, alpha) {
+        if let Some((rim_col, thick)) = active_rim_style(c, z) {
             rim(2.2 * scale, rim_col, thick);
         }
     }
@@ -1686,7 +1783,7 @@ fn draw_dividers(c: &WheelCtx<'_>, w: &Wheel<'_>) {
         return;
     }
     let (draw, scale, alpha) = (c.draw, c.scale, c.alpha);
-    let div_col = rgb_a(COL_GOLD_MUTED, 0.34 * alpha);
+    let div_col = c.rgb_a(COL_GOLD_MUTED, 0.34 * alpha);
     let div_thick = (1.0 * scale).max(1.0);
     for z in &w.view.slots {
         let first_sample = w
@@ -1709,24 +1806,24 @@ fn draw_frame(c: &WheelCtx<'_>, w: &Wheel<'_>) {
     let center = w.center;
     let corner_px = w.geom.corner_px();
     let (pad_min, pad_max) = w.pad_rect(0.0);
-    draw.add_rect(pad_min, pad_max, rgb_a(COL_OBSIDIAN, 0.48 * alpha))
+    draw.add_rect(pad_min, pad_max, c.rgb_a(COL_OBSIDIAN, 0.48 * alpha))
         .thickness(5.0 * scale)
         .rounding(corner_px)
         .build();
-    draw.add_rect(pad_min, pad_max, rgb_a(COL_GOLD_MUTED, 0.80 * alpha))
+    draw.add_rect(pad_min, pad_max, c.rgb_a(COL_GOLD_MUTED, 0.80 * alpha))
         .thickness((1.5 * scale).max(1.2))
         .rounding(corner_px)
         .build();
     let inner_inset = 4.0 * scale;
     let (inner_min, inner_max) = w.pad_rect(inner_inset);
-    draw.add_rect(inner_min, inner_max, rgb_a(COL_GOLD_DIM, 0.48 * alpha))
+    draw.add_rect(inner_min, inner_max, c.rgb_a(COL_GOLD_DIM, 0.48 * alpha))
         .thickness((0.9 * scale).max(0.8))
         .rounding((corner_px - inner_inset * 0.85).max(0.0))
         .build();
 
     // Subtle cardinal filigree diamonds echoing Elden Ring's equipment frame / compass accents.
     let diamond_r = 3.2 * scale;
-    let diamond_col = rgb_a(COL_GOLD_BRIGHT, 0.72 * alpha);
+    let diamond_col = c.rgb_a(COL_GOLD_BRIGHT, 0.72 * alpha);
     for pt in [
         [center[0], pad_min[1]],
         [pad_max[0], center[1]],
@@ -1751,16 +1848,16 @@ fn draw_medallion(c: &WheelCtx<'_>, w: &Wheel<'_>) {
     if center_alpha > MIN_CENTER_ALPHA {
         let centered_hover = pad.sample.touched && pad.hovered_zone.is_none();
         let dead_fill = if centered_hover {
-            rgba(0.13, 0.115, 0.09, 0.94 * center_alpha)
+            c.rgba(0.13, 0.115, 0.09, 0.94 * center_alpha)
         } else {
-            rgb_a(COL_OBSIDIAN, 0.94 * center_alpha)
+            c.rgb_a(COL_OBSIDIAN, 0.94 * center_alpha)
         };
         draw.add_circle(center, inner_r, dead_fill)
             .filled(true)
             .num_segments(MEDALLION_SEGMENTS)
             .build();
     }
-    draw.add_circle(center, inner_r, rgb_a(COL_GOLD_MUTED, 0.72 * alpha))
+    draw.add_circle(center, inner_r, c.rgb_a(COL_GOLD_MUTED, 0.72 * alpha))
         .thickness((1.3 * scale).max(1.0))
         .num_segments(MEDALLION_SEGMENTS)
         .build();
@@ -1768,7 +1865,7 @@ fn draw_medallion(c: &WheelCtx<'_>, w: &Wheel<'_>) {
         draw.add_circle(
             center,
             inner_r - 3.5 * scale,
-            rgb_a(COL_GOLD_DIM, 0.42 * alpha),
+            c.rgb_a(COL_GOLD_DIM, 0.42 * alpha),
         )
         .thickness((0.9 * scale).max(0.8))
         .num_segments(MEDALLION_SEGMENTS)
@@ -1777,10 +1874,10 @@ fn draw_medallion(c: &WheelCtx<'_>, w: &Wheel<'_>) {
 
     if center_alpha > MIN_CENTER_ALPHA {
         if pad.hovered_zone.is_some() {
-            let pip_col = rgb_a(COL_GOLD_BRIGHT, 0.80 * center_alpha);
+            let pip_col = c.rgb_a(COL_GOLD_BRIGHT, 0.80 * center_alpha);
             draw_diamond(draw, center, 4.0 * scale, pip_col);
         } else {
-            let emblem_col = rgb_a(COL_GOLD_BRIGHT, 0.85 * center_alpha);
+            let emblem_col = c.rgb_a(COL_GOLD_BRIGHT, 0.85 * center_alpha);
             c.centered_text(center, side.letter(), emblem_col, center_alpha);
         }
     }
@@ -1801,7 +1898,7 @@ fn draw_charge_arc(c: &WheelCtx<'_>, w: &Wheel<'_>) {
         w.geom.inner_r + 1.5 * scale
     } else {
         let arc_r = 12.0 * scale;
-        let backing = rgb_a(COL_OBSIDIAN, CHARGE_ARC_BACKING_ALPHA * c.alpha);
+        let backing = c.rgb_a(COL_OBSIDIAN, CHARGE_ARC_BACKING_ALPHA * c.alpha);
         draw_arc(
             c.draw,
             w.center,
@@ -1813,7 +1910,7 @@ fn draw_charge_arc(c: &WheelCtx<'_>, w: &Wheel<'_>) {
         );
         arc_r
     };
-    let gold = pulsing_gold(CHARGE_ARC_GOLD, c.pulse, c.alpha);
+    let gold = c.pulsing_gold(CHARGE_ARC_GOLD);
     draw_arc(c.draw, w.center, arc_r, progress, gold, thickness, 36);
 }
 
@@ -1868,7 +1965,7 @@ fn draw_banner(c: &WheelCtx<'_>, w: &Wheel<'_>, show_top_pad_badge: bool) {
             (content_min_y - ribbon_h * 0.5 - 8.0 * scale).max(ribbon_h * 0.5 + 4.0 * scale);
         let ribbon_center = [center[0], ribbon_y];
         draw_elden_ring_ribbon(c, ribbon_center, ribbon_w, ribbon_h);
-        let badge_col = rgb_a(COL_IVORY, 0.94 * alpha);
+        let badge_col = c.rgb_a(COL_IVORY, 0.94 * alpha);
         c.sized_text(
             ribbon_center,
             badge_size,
@@ -1884,11 +1981,11 @@ fn draw_banner(c: &WheelCtx<'_>, w: &Wheel<'_>, show_top_pad_badge: bool) {
     let mut sub_pos = banner_center;
     if let Some(title) = &text.title {
         let title_col = if text.title_unusable {
-            rgb_a(COL_LOW_FP, 0.96 * alpha)
+            c.rgb_a(COL_LOW_FP, 0.96 * alpha)
         } else if text.title_is_hovered {
-            rgb_a(COL_IVORY, 0.98 * alpha)
+            c.rgb_a(COL_IVORY, 0.98 * alpha)
         } else {
-            rgb_a(COL_IVORY, 0.78 * alpha)
+            c.rgb_a(COL_IVORY, 0.78 * alpha)
         };
         let title_y = banner_center[1] - sub_h * 0.5 - 2.0 * scale;
         {
@@ -1903,7 +2000,7 @@ fn draw_banner(c: &WheelCtx<'_>, w: &Wheel<'_>, show_top_pad_badge: bool) {
         }
         sub_pos[1] = banner_center[1] + title_h * 0.5 + 1.0 * scale;
     }
-    let sub_col = rgb_a(COL_GOLD_MUTED, 0.86 * alpha);
+    let sub_col = c.rgb_a(COL_GOLD_MUTED, 0.86 * alpha);
     c.sized_text(sub_pos, sub_size, &text.subtitle, sub_col, alpha);
 }
 
@@ -1943,15 +2040,15 @@ fn draw_thumb_cursor(c: &WheelCtx<'_>, w: &Wheel<'_>) {
             } else {
                 14.0
             }) * scale;
-            draw.add_circle(dot, gauge_r, rgb_a(COL_GOLD_DIM, 0.34 * alpha))
+            draw.add_circle(dot, gauge_r, c.rgb_a(COL_GOLD_DIM, 0.34 * alpha))
                 .thickness((1.2 * scale).max(1.0))
                 .num_segments(24)
                 .build();
             if frac > 0.02 {
                 let arc_col = if stage2_flare {
-                    pulsing_gold(GAUGE_FLARE_GOLD, pulse, alpha)
+                    c.pulsing_gold(GAUGE_FLARE_GOLD)
                 } else {
-                    rgb_a(COL_GOLD_BRIGHT, (0.55 + 0.35 * frac) * alpha)
+                    c.rgb_a(COL_GOLD_BRIGHT, (0.55 + 0.35 * frac) * alpha)
                 };
                 let arc_thick = (if stage2_flare { 2.8 } else { 2.0 } * scale).max(1.5);
                 draw_arc(draw, dot, gauge_r, frac, arc_col, arc_thick, 24);
@@ -1964,7 +2061,7 @@ fn draw_thumb_cursor(c: &WheelCtx<'_>, w: &Wheel<'_>) {
         draw.add_circle(
             dot,
             glow_r,
-            rgb_a(COL_GOLD_BRIGHT, (0.28 + 0.24 * pulse) * alpha),
+            c.rgb_a(COL_GOLD_BRIGHT, (0.28 + 0.24 * pulse) * alpha),
         )
         .filled(true)
         .num_segments(20)
@@ -1972,7 +2069,7 @@ fn draw_thumb_cursor(c: &WheelCtx<'_>, w: &Wheel<'_>) {
         draw.add_circle(
             dot,
             glow_r,
-            rgb_a(COL_GOLD_BRIGHT, (0.72 + 0.24 * pulse) * alpha),
+            c.rgb_a(COL_GOLD_BRIGHT, (0.72 + 0.24 * pulse) * alpha),
         )
         .thickness((1.5 * scale).max(1.2))
         .num_segments(20)
@@ -1981,16 +2078,20 @@ fn draw_thumb_cursor(c: &WheelCtx<'_>, w: &Wheel<'_>) {
 
     let core_r = (if active_press { 6.5 } else { 4.8 }) * scale;
     let dot_col = if stage2_flare {
-        rgba(1.0, 0.94, 0.62, 0.98 * alpha)
+        c.rgba(1.0, 0.94, 0.62, 0.98 * alpha)
     } else if active_press {
-        rgb_a(COL_GOLD_BRIGHT, 0.98 * alpha)
+        c.rgb_a(COL_GOLD_BRIGHT, 0.98 * alpha)
     } else {
-        rgb_a(COL_IVORY, 0.92 * alpha)
+        c.rgb_a(COL_IVORY, 0.92 * alpha)
     };
-    draw.add_circle(dot, core_r + 1.6 * scale, rgb_a(COL_OBSIDIAN, 0.88 * alpha))
-        .filled(true)
-        .num_segments(18)
-        .build();
+    draw.add_circle(
+        dot,
+        core_r + 1.6 * scale,
+        c.rgb_a(COL_OBSIDIAN, 0.88 * alpha),
+    )
+    .filled(true)
+    .num_segments(18)
+    .build();
     draw.add_circle(dot, core_r, dot_col)
         .filled(true)
         .num_segments(18)
@@ -2025,27 +2126,27 @@ fn draw_slot_content(c: &WheelCtx<'_>, w: &Wheel<'_>, z: &SlotView<'_>) {
 
     // Soft recessed halo behind icon (warm gold glow when hovered/acting).
     let halo_col = if is_acting && usable {
-        rgb_a(COL_GOLD_BRIGHT, (0.24 + 0.14 * pulse) * alpha)
+        c.rgb_a(COL_GOLD_BRIGHT, (0.24 + 0.14 * pulse) * alpha)
     } else if is_hovered && usable {
-        rgb_a(COL_GOLD_BRIGHT, 0.16 * alpha)
+        c.rgb_a(COL_GOLD_BRIGHT, 0.16 * alpha)
     } else {
-        rgb_a(COL_OBSIDIAN, 0.34 * alpha)
+        c.rgb_a(COL_OBSIDIAN, 0.34 * alpha)
     };
     draw.add_circle(icon_center, half_icon * 1.05, halo_col)
         .filled(true)
         .num_segments(24)
         .build();
 
-    let tint = if !usable {
+    let tint = c.icon_tint(if !usable {
         // Clearly dimmed/desaturated look when empty or lacking FP.
-        rgba(0.36, 0.34, 0.35, 0.46 * alpha)
+        [0.36, 0.34, 0.35, 0.46 * alpha]
     } else if is_acting {
-        rgba(1.0, 0.96, 0.84, alpha)
+        [1.0, 0.96, 0.84, alpha]
     } else if is_hovered {
-        rgba(1.0, 0.99, 0.95, alpha)
+        [1.0, 0.99, 0.95, alpha]
     } else {
-        rgba(0.86, 0.84, 0.80, 0.90 * alpha)
-    };
+        [0.86, 0.84, 0.80, 0.90 * alpha]
+    });
 
     draw.add_image(tex_id, img_min, img_max).col(tint).build();
 
@@ -2056,13 +2157,13 @@ fn draw_slot_content(c: &WheelCtx<'_>, w: &Wheel<'_>, z: &SlotView<'_>) {
             draw,
             pip_pos,
             5.2 * scale,
-            rgb_a(COL_OBSIDIAN, 0.90 * alpha),
+            c.rgb_a(COL_OBSIDIAN, 0.90 * alpha),
         );
         draw_diamond(
             draw,
             pip_pos,
             3.6 * scale,
-            rgb_a(COL_GOLD_BRIGHT, 0.95 * alpha),
+            c.rgb_a(COL_GOLD_BRIGHT, 0.95 * alpha),
         );
     }
 
@@ -2075,11 +2176,11 @@ fn draw_slot_label(c: &WheelCtx<'_>, anchor: [f32; 2], slot: WheelSlot<'_>, is_h
     let (scale, alpha) = (c.scale, c.alpha);
     let short_name = abbreviate_name(slot.name());
     let name_col = if !slot.can_use() {
-        rgb_a(COL_LOW_FP, 0.92 * alpha)
+        c.rgb_a(COL_LOW_FP, 0.92 * alpha)
     } else if is_hovered {
-        rgb_a(COL_IVORY, 1.0 * alpha)
+        c.rgb_a(COL_IVORY, 1.0 * alpha)
     } else {
-        rgb_a(COL_IVORY, 0.88 * alpha)
+        c.rgb_a(COL_IVORY, 0.88 * alpha)
     };
 
     c.centered_text(
@@ -2113,13 +2214,13 @@ fn draw_slot_sub_caption(c: &WheelCtx<'_>, pos: [f32; 2], align_bottom: bool, sl
     draw.add_rect(
         [center[0] - tw * 0.5 - pad_x, center[1] - th * 0.5 - pad_y],
         [center[0] + tw * 0.5 + pad_x, center[1] + th * 0.5 + pad_y],
-        rgb_a(COL_OBSIDIAN, 0.62 * alpha),
+        c.rgb_a(COL_OBSIDIAN, 0.62 * alpha),
     )
     .filled(true)
     .rounding(2.5 * scale)
     .build();
 
-    let sub_col = color_at(slot.theme().caption, alpha);
+    let sub_col = c.color_at(slot.theme().caption, alpha);
     c.sized_text(center, sub_size, &sub, sub_col, alpha);
 }
 
@@ -2208,36 +2309,18 @@ const CHARGE_ARC_BACKING_ALPHA: f32 = 0.85;
 const GAUGE_FLARE_GOLD: [f32; 5] = [0.90, 0.06, 0.45, 0.12, 0.98];
 const ACTING_RIM_GOLD: [f32; 5] = [0.89, 0.06, 0.52, 0.10, 0.98];
 
-fn pulsing_gold(
-    [green, green_swing, blue, blue_swing, opacity]: [f32; 5],
-    pulse: f32,
-    alpha: f32,
-) -> ImColor32 {
-    rgba(
-        1.0,
-        green + green_swing * pulse,
-        blue + blue_swing * pulse,
-        opacity * alpha,
-    )
-}
-
 /// The rim that marks a slot as acting, hovered or selected in game, as `(color, thickness)`;
 /// `None` for a slot that is none of them.
-fn active_rim_style(
-    z: &SlotView<'_>,
-    pulse: f32,
-    scale: f32,
-    alpha: f32,
-) -> Option<(ImColor32, f32)> {
+fn active_rim_style(c: &WheelCtx<'_>, z: &SlotView<'_>) -> Option<(ImColor32, f32)> {
     if z.is_acting {
         Some((
-            pulsing_gold(ACTING_RIM_GOLD, pulse, alpha),
-            (3.0 + 0.8 * pulse) * scale,
+            c.pulsing_gold(ACTING_RIM_GOLD),
+            (3.0 + 0.8 * c.pulse) * c.scale,
         ))
     } else if z.is_hovered {
-        Some((rgb_a(COL_GOLD_BRIGHT, 0.92 * alpha), 2.5 * scale))
+        Some((c.rgb_a(COL_GOLD_BRIGHT, 0.92 * c.alpha), 2.5 * c.scale))
     } else if z.is_selected_in_game {
-        Some((rgb_a(COL_GOLD_MUTED, 0.76 * alpha), 1.8 * scale))
+        Some((c.rgb_a(COL_GOLD_MUTED, 0.76 * c.alpha), 1.8 * c.scale))
     } else {
         None
     }
@@ -2366,8 +2449,8 @@ fn draw_elden_ring_ribbon(c: &WheelCtx<'_>, center: [f32; 2], width: f32, height
 
     // A band from `top` to `bottom`: clear at both ends, solid between `x1` and `x2`.
     let band = |top: f32, bottom: f32, rgb: [f32; 3], opacity: f32| {
-        let solid = rgb_a(rgb, opacity * alpha);
-        let clear = rgb_a(rgb, 0.0);
+        let solid = c.rgb_a(rgb, opacity * alpha);
+        let clear = c.rgb_a(rgb, 0.0);
         draw.add_rect_filled_multicolor([x0, top], [x1, bottom], clear, solid, solid, clear);
         if x2 > x1 {
             draw.add_rect([x1, top], [x2, bottom], solid)
@@ -2428,22 +2511,9 @@ fn offset_point(center: [f32; 2], p: [f32; 2], k: f32) -> [f32; 2] {
     [center[0] + p[0] * k, center[1] + p[1] * k]
 }
 
-fn rgb_a(rgb: [f32; 3], a: f32) -> ImColor32 {
-    rgba(rgb[0], rgb[1], rgb[2], a)
-}
-
 /// `rgb` with opacity `a`, as `[r, g, b, a]`.
 const fn with_alpha(rgb: [f32; 3], a: f32) -> [f32; 4] {
     [rgb[0], rgb[1], rgb[2], a]
-}
-
-/// The `[r, g, b, opacity]` color `c` drawn at `alpha`.
-fn color_at(c: [f32; 4], alpha: f32) -> ImColor32 {
-    rgba(c[0], c[1], c[2], c[3] * alpha)
-}
-
-fn rgba(r: f32, g: f32, b: f32, a: f32) -> ImColor32 {
-    ImColor32::from_rgba_f32s(r, g, b, a.clamp(0.0, 1.0))
 }
 
 fn overlay_ui_scale(disp_h: f32) -> f32 {
@@ -2513,14 +2583,40 @@ fn load_elden_ring_fonts(ctx: &mut Context, ui_scale: f32) -> Option<usize> {
     None
 }
 
-fn style_elden_ring_theme(ctx: &mut Context, ui_scale: f32) {
-    let style = ctx.style_mut();
-    style.window_rounding = 3.0;
-    style.frame_rounding = 2.0;
-    style.grab_rounding = 2.0;
-    style.window_border_size = 1.2;
-    style.frame_border_size = 0.8;
+/// Draws an HDR-encoded arrow pointer on ImGui's foreground draw list in place of Dear ImGui's
+/// built-in software cursor (whose hard-coded white fill renders at peak PQ luminance in HDR10).
+fn render_hdr_mouse_cursor(ui: &Ui, color: ColorOutput) {
+    let [mx, my] = ui.io().mouse_pos;
+    if !mx.is_finite() || !my.is_finite() {
+        return;
+    }
+    let scale = overlay_ui_scale(ui.io().display_size[1]);
+    let pt = |dx: f32, dy: f32| [mx + dx * scale, my + dy * scale];
+    let tip = pt(0.0, 0.0);
+    let left_bottom = pt(0.0, 17.0);
+    let notch = pt(4.5, 13.5);
+    let right_wing = pt(12.5, 12.5);
 
+    let fill = color.encode_rgba([1.0, 1.0, 1.0, 1.0]);
+    let outline = color.encode_rgba([0.0, 0.0, 0.0, 0.95]);
+    let fg = ui.get_foreground_draw_list();
+    fg.add_triangle(tip, left_bottom, notch, fill)
+        .filled(true)
+        .build();
+    fg.add_triangle(tip, notch, right_wing, fill)
+        .filled(true)
+        .build();
+    fg.add_polyline(vec![tip, left_bottom, notch, right_wing, tip], outline)
+        .thickness((1.5 * scale).max(1.0))
+        .build();
+}
+
+fn apply_elden_ring_theme_colors(ctx: &mut Context, color: ColorOutput) {
+    let style = ctx.style_mut();
+    // Reset to ImGui's stock dark palette first so re-applying is idempotent across paper-white
+    // and SDR/HDR transitions and every unoverridden StyleColor (resize grip, scrollbars,
+    // selection, nav highlight) is also encoded once for HDR output.
+    style.use_dark_colors();
     let c = &mut style.colors;
     c[StyleColor::Text as usize] = with_alpha(COL_IVORY, 0.96);
     c[StyleColor::TextDisabled as usize] = [0.56, 0.52, 0.44, 0.85];
@@ -2543,6 +2639,20 @@ fn style_elden_ring_theme(ctx: &mut Context, ui_scale: f32) {
     c[StyleColor::HeaderHovered as usize] = [0.28, 0.23, 0.14, 0.94];
     c[StyleColor::HeaderActive as usize] = [0.35, 0.28, 0.16, 0.98];
     c[StyleColor::Separator as usize] = with_alpha(COL_GOLD_DIM, 0.55);
+    if color.mode != HdrOutputMode::Sdr {
+        for slot in c.iter_mut() {
+            *slot = color.encode_rgba(*slot);
+        }
+    }
+}
 
+fn style_elden_ring_theme(ctx: &mut Context, ui_scale: f32, color: ColorOutput) {
+    let style = ctx.style_mut();
+    style.window_rounding = 3.0;
+    style.frame_rounding = 2.0;
+    style.grab_rounding = 2.0;
+    style.window_border_size = 1.2;
+    style.frame_border_size = 0.8;
     style.scale_all_sizes(ui_scale);
+    apply_elden_ring_theme_colors(ctx, color);
 }
