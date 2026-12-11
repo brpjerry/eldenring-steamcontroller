@@ -413,7 +413,9 @@ pub struct CastIntent {
 /// What [`CastStateMachine::step`] reads on one game frame.
 #[derive(Debug, Clone, Copy)]
 pub struct StepInput<'a> {
-    pub touchpad: &'a TouchpadState,
+    /// Ordered HID touchpad samples observed since the previous game frame. An empty slice is
+    /// treated as disconnected.
+    pub samples: &'a [TouchpadState],
     pub cfg: &'a StateConfig,
     /// This frame's wheels: [`plan_wheels`](crate::wheels::plan_wheels) for the same `cfg`.
     pub wheels: &'a PerPad<Option<PadWheel>>,
@@ -437,6 +439,17 @@ struct PadUpdate {
     trigger: Option<PendingCast>,
     stage2_rising: bool,
     stage2_target: Option<PadActionTarget>,
+}
+
+/// Aggregated gesture transitions collected while ingesting one frame's ordered HID samples.
+#[derive(Debug, Default)]
+struct SampledFrame {
+    connected: bool,
+    trigger: Option<PendingCast>,
+    stage2_rising: PerPad<bool>,
+    stage2_target: PerPad<Option<PadActionTarget>>,
+    zone_crossed: PerPad<bool>,
+    pad_released: PerPad<bool>,
 }
 
 /// Inputs for [`Slot1LockController::step`] on a single game tick, for one category: spells
@@ -862,54 +875,137 @@ impl CastStateMachine {
     }
 
     /// Advances the unified multi-category (Spells, Consumables, and Hardswaps) state machine by
-    /// one game frame. `is_chargeable` tells whether the spell at a compacted index can be
-    /// charged right now. Returns the action to inject on this frame, if any.
+    /// one game frame. Sample ingestion runs across all ordered HID transitions in
+    /// `frame.samples`, then pulse timing and active-cast advancement run once for the frame.
+    /// `is_chargeable` tells whether the spell at a compacted index can be charged right now.
+    /// Returns the action to inject on this frame, if any.
     pub fn step<F>(&mut self, frame: StepInput<'_>, is_chargeable: F) -> Option<CastIntent>
     where
         F: Fn(usize) -> bool,
     {
-        let StepInput {
-            touchpad: input,
-            cfg,
-            wheels,
-            actions_enabled,
-            dt_ms,
-        } = frame;
+        let sampled = self.ingest_samples(
+            frame.samples,
+            frame.cfg,
+            frame.wheels,
+            frame.actions_enabled,
+        );
+        self.advance_frame(
+            sampled,
+            frame.cfg,
+            frame.actions_enabled,
+            frame.dt_ms,
+            is_chargeable,
+        )
+    }
+
+    /// Ingests every ordered HID sample delivered since the previous game frame, updating per-pad
+    /// runtime state, hover tracking, and any gesture triggers or Stage 2 rising edges.
+    fn ingest_samples(
+        &mut self,
+        samples: &[TouchpadState],
+        cfg: &StateConfig,
+        wheels: &PerPad<Option<PadWheel>>,
+        actions_enabled: bool,
+    ) -> SampledFrame {
         self.spell_hover.begin_frame();
         self.consumable_hover.begin_frame();
+
+        if samples.is_empty() {
+            self.pads = PerPad::default();
+            self.cancel_active_cast();
+            return SampledFrame::default();
+        }
+
+        let hover_selects = !cfg.trigger_mode.casts_from_touchpad();
+        let priority = cfg.priority_pad();
+        let by_priority = [priority, priority.other()];
+        let mut sampled = SampledFrame::default();
+
+        for &input in samples {
+            if !input.connected {
+                self.pads = PerPad::default();
+                self.cancel_active_cast();
+                self.spell_hover.begin_frame();
+                self.consumable_hover.begin_frame();
+                sampled = SampledFrame::default();
+                continue;
+            }
+
+            sampled.connected = true;
+            let updates = PerPad::from_fn(|side| {
+                Self::update_pad(
+                    &mut self.pads[side],
+                    side,
+                    input.pads[side],
+                    cfg,
+                    wheels[side].as_ref(),
+                    actions_enabled,
+                )
+            });
+
+            let spell_hover = self.category_hover_candidate(cfg, PadCategory::Spells);
+            self.spell_hover
+                .track(spell_hover, actions_enabled, hover_selects);
+            let consumable_hover = self.category_hover_candidate(cfg, PadCategory::Consumables);
+            self.consumable_hover
+                .track(consumable_hover, actions_enabled, hover_selects);
+
+            if let Some(trig) = by_priority
+                .into_iter()
+                .find_map(|side| updates[side].trigger)
+            {
+                sampled.trigger = Some(trig);
+            }
+
+            for side in PadSide::BOTH {
+                sampled.zone_crossed[side] |= self.pads[side].zone_crossed;
+                sampled.pad_released[side] |= !self.pads[side].effective_clicked;
+                if updates[side].stage2_rising {
+                    sampled.stage2_rising[side] = true;
+                    sampled.stage2_target[side] = updates[side].stage2_target;
+                    if let Some(trig) = sampled.trigger.as_mut()
+                        && trig.source_pad == side
+                        && updates[side].stage2_target == Some(trig.target)
+                    {
+                        trig.wants_charge_lock = true;
+                    }
+                }
+            }
+        }
+
+        for side in PadSide::BOTH {
+            self.pads[side].zone_crossed = sampled.zone_crossed[side];
+        }
+
+        sampled
+    }
+
+    /// Runs the once-per-game-frame cast selection, release-gap requeuing, charge-lock timing,
+    /// and minimum pulse countdown over the aggregated `sampled` transitions.
+    fn advance_frame<F>(
+        &mut self,
+        sampled: SampledFrame,
+        cfg: &StateConfig,
+        actions_enabled: bool,
+        dt_ms: f32,
+        is_chargeable: F,
+    ) -> Option<CastIntent>
+    where
+        F: Fn(usize) -> bool,
+    {
         let dt_ms = sanitize_dt(dt_ms);
         let charge_target_ms = cfg.full_charge_hold_ms as f32;
 
-        if !input.connected {
-            self.pads = PerPad::default();
-            self.cancel_active_cast();
+        if !sampled.connected {
             return None;
         }
-
-        let updates = PerPad::from_fn(|side| {
-            Self::update_pad(
-                &mut self.pads[side],
-                side,
-                input.pads[side],
-                cfg,
-                wheels[side].as_ref(),
-                actions_enabled,
-            )
-        });
-
-        let hover_selects = !cfg.trigger_mode.casts_from_touchpad();
-        let spell_hover = self.category_hover_candidate(cfg, PadCategory::Spells);
-        self.spell_hover
-            .track(spell_hover, actions_enabled, hover_selects);
-        let consumable_hover = self.category_hover_candidate(cfg, PadCategory::Consumables);
-        self.consumable_hover
-            .track(consumable_hover, actions_enabled, hover_selects);
 
         if !actions_enabled {
             self.cancel_active_cast();
             return None;
         }
 
+        let hover_selects = !cfg.trigger_mode.casts_from_touchpad();
         if hover_selects {
             // Spells & Consumables use hover-to-select in HoverOnly mode, while Hardswaps pads
             // continue executing on Click (soft-press / hardware click) below.
@@ -930,19 +1026,14 @@ impl CastStateMachine {
         let priority = cfg.priority_pad();
         let by_priority = [priority, priority.other()];
         let pending = self.pending_cast.take();
-        let pad_trigger = by_priority
-            .into_iter()
-            .find_map(|side| updates[side].trigger);
         // With no cast active, a Stage 2 rising edge also starts a spell cast (e.g. thumb clicked
         // in the deadzone, slid into a zone, then pressed past Stage 2, or pressed Stage 2 after a
         // TouchImmediate pulse ended).
         let stage2_start = by_priority
             .into_iter()
             .find_map(|side| {
-                let update = updates[side];
-                update
-                    .stage2_target
-                    .filter(|_| update.stage2_rising)
+                sampled.stage2_target[side]
+                    .filter(|_| sampled.stage2_rising[side])
                     .map(|t| (side, t))
             })
             .filter(|&(_, target)| {
@@ -954,7 +1045,7 @@ impl CastStateMachine {
                 hold_while_clicked: cfg.trigger_mode == TriggerMode::Click,
                 wants_charge_lock: true,
             });
-        let new_trigger = pad_trigger.or(pending).or(stage2_start);
+        let new_trigger = sampled.trigger.or(pending).or(stage2_start);
 
         if let Some(trig) = new_trigger {
             if self.active_cast.is_some() {
@@ -989,8 +1080,13 @@ impl CastStateMachine {
             active.elapsed_ms += dt_ms;
         }
 
-        let pad_still_clicked = self.pads[active.source_pad].effective_clicked;
-        let pad_stage2_rising = updates[active.source_pad].stage2_rising;
+        let pad_still_clicked = if active.emitted_first_frame {
+            self.pads[active.source_pad].effective_clicked
+                && !sampled.pad_released[active.source_pad]
+        } else {
+            self.pads[active.source_pad].effective_clicked
+        };
+        let pad_stage2_rising = sampled.stage2_rising[active.source_pad];
 
         // Escalate an in-flight Stage 1 spell cast into a latched Stage 2 full charge if the player
         // squeezes past the Stage 2 threshold before full charge would already have completed.
@@ -1726,8 +1822,16 @@ mod tests {
         }
 
         fn step(&mut self, input: TouchpadState, actions_enabled: bool) -> Option<CastIntent> {
+            self.step_samples(std::slice::from_ref(&input), actions_enabled)
+        }
+
+        fn step_samples(
+            &mut self,
+            samples: &[TouchpadState],
+            actions_enabled: bool,
+        ) -> Option<CastIntent> {
             let frame = StepInput {
-                touchpad: &input,
+                samples,
                 cfg: &self.cfg,
                 wheels: &self.wheels(),
                 actions_enabled,
@@ -4850,5 +4954,99 @@ mod tests {
             ..paddle_held
         });
         assert!(!ctrl.step(paddle_held).sprint_active);
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn click_mode_quick_click_and_release_between_frames_still_casts() {
+        let mut rig = Rig::new(test_base_cfg(), 4).non_chargeable();
+
+        // A quick click + release that both happen between two game ticks must still fire a full
+        // minimum pulse instead of being dropped.
+        assert_eq!(
+            rig.step_samples(&[right(touch(NORTH)), right(click(NORTH)), lifted()], true),
+            Some(press(Right, Spell(0)))
+        );
+
+        // Pulse runs for the remaining min_cast_pulse_frames - 1 frames, then stops cleanly.
+        for _ in 1..rig.cfg.min_cast_pulse_frames {
+            assert_eq!(
+                rig.step_samples(&[lifted()], true),
+                Some(hold(Right, Spell(0)))
+            );
+        }
+        assert_eq!(rig.step_samples(&[lifted()], true), None);
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn click_mode_stage1_then_stage2_then_release_within_one_frame_latches_charge() {
+        let mut rig = Rig::new(charge_cfg(0.85, 1800), 4);
+        let stage1 = right(click(NORTH).p(0.30));
+        let stage2 = right(click(NORTH).p(0.92));
+
+        let intent = rig
+            .step_samples(&[stage1, stage2, lifted()], true)
+            .expect("stage1 -> stage2 -> release in one frame should start a charged cast");
+        assert_eq!(intent.target, Spell(0));
+        assert!(intent.is_new_press);
+        assert!(intent.is_charge_locked);
+        assert!(intent.charge_lock_engaged);
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn touch_release_deadzone_slide_and_lift_within_one_frame_cancels_instead_of_casting() {
+        let mut rig = Rig::new(mode_cfg(TriggerMode::TouchRelease, 2), 4);
+
+        // Frame 1: thumb hovers North spell.
+        assert_eq!(rig.step(right(touch(NORTH)), true), None);
+        // Frame 2: between ticks, thumb slides into center deadzone and lifts.
+        assert_eq!(
+            rig.step_samples(&[right(touch(CENTER)), lifted()], true),
+            None,
+            "sliding into deadzone before lifting within the same frame must cancel"
+        );
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn touch_release_quick_touch_and_lift_within_one_frame_casts() {
+        let mut rig = Rig::new(mode_cfg(TriggerMode::TouchRelease, 2), 4);
+
+        assert_eq!(
+            rig.step_samples(&[right(touch(EAST)), lifted()], true),
+            Some(press(Right, Spell(1)))
+        );
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn mid_batch_disconnect_reset_clears_prior_gesture_history() {
+        let mut rig = Rig::new(mode_cfg(TriggerMode::TouchRelease, 2), 4);
+        let disconnected = TouchpadState::default();
+
+        // Armed on frame 1, then queue overflow / disconnect inserts a disconnected sample before
+        // the lifted report: must not fire TouchRelease.
+        assert_eq!(rig.step(right(touch(NORTH)), true), None);
+        assert_eq!(
+            rig.step_samples(&[disconnected, lifted()], true),
+            None,
+            "disconnect reset sample mid-batch must clear prior TouchRelease arming"
+        );
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn intermediate_zone_crossing_within_batch_preserves_hover_tick() {
+        let mut rig = Rig::new(test_base_cfg(), 4);
+        let east_b = right(touch((0.82, 0.02)));
+
+        assert_eq!(rig.step(right(touch(NORTH)), true), None);
+        assert_eq!(rig.step_samples(&[right(touch(EAST)), east_b], true), None);
+        assert!(
+            rig.sm.pads.right.zone_crossed,
+            "zone crossing on an earlier sample in the frame must stay visible for haptics"
+        );
     }
 }
