@@ -50,6 +50,7 @@ $ErrorActionPreference = 'Stop'
 # so the readback check catches an entry going missing.
 $requiredEntries = @(
     'er_steamcontroller.dll'
+    'er-steamcontroller.toml'
     'README.md'
     'LICENSE'
     'LICENSE-EXCEPTION'
@@ -149,6 +150,7 @@ try {
     # touching the output so a failure leaves any previous zip in place.
     $entries = [ordered]@{
         'er_steamcontroller.dll'   = $bytes
+        'er-steamcontroller.toml'  = [IO.File]::ReadAllBytes((Join-Path $root 'er-steamcontroller.toml'))
         'README.md'                = [IO.File]::ReadAllBytes((Join-Path $root 'README.md'))
         'LICENSE'                  = [IO.File]::ReadAllBytes((Join-Path $root 'LICENSE'))
         'LICENSE-EXCEPTION'        = [IO.File]::ReadAllBytes((Join-Path $root 'LICENSE-EXCEPTION'))

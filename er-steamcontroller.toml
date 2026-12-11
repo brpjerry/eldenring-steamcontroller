@@ -1,0 +1,73 @@
+# Elden Ring Steam Controller Mod configuration
+# Edit this file only while the game is closed; the in-game settings panel
+# auto-saves changes here.
+#
+# Common Windows virtual-key codes for `settings_toggle_vk`:
+#   Navigation keys (above the arrow keys):
+#     Insert = 45 (0x2D)      Home = 36 (0x24)      Page Up   = 33 (0x21, default)
+#     Delete = 46 (0x2E)      End  = 35 (0x23)      Page Down = 34 (0x22)
+#   Function keys:
+#     F1  = 112 (0x70)   F2  = 113 (0x71)   F3  = 114 (0x72)   F4  = 115 (0x73)
+#     F5  = 116 (0x74)   F6  = 117 (0x75)   F7  = 118 (0x76)   F8  = 119 (0x77)
+#     F9  = 120 (0x78)   F10 = 121 (0x79)   F11 = 122 (0x7A)   F12 = 123 (0x7B)
+#   Lock / system keys:
+#     Scroll Lock = 145 (0x91)   Pause = 19 (0x13)
+
+right_pad_assignment = "Spells"
+left_pad_assignment = "SpellOverflow"
+cast_hand = "Auto"
+primary_pad_max_spells = 4
+primary_pad_max_consumables = 4
+hardswap_hand = "RightActive"
+hardswap_max_weapons = 4
+primary_pad_max_hardswaps = 4
+trigger_mode = "Click"
+lock_slot1_default_spell = true
+lock_slot1_default_consumable = true
+catalyst_heavy_casts_slot2 = true
+rotate_spell_zones_half_step = false
+rotate_consumable_zones_half_step = false
+rotate_hardswap_zones_half_step = false
+center_deadzone = 0.40
+hysteresis_deg = 6.0
+pressure_click_threshold = 0.20
+hard_press_charge_enabled = true
+charge_pressure_threshold = 0.40
+full_charge_hold_ms = 1800
+min_cast_pulse_frames = 4
+haptics_enabled = true
+haptic_hover_ticks = true
+haptic_strength = 0.75
+split_sprint_dodge = false
+sprint_back_paddle = "R5"
+toggle_sprint = false
+settings_toggle_vk = 33
+
+[overlay]
+enabled = true
+always_show = false
+fade_out_ms = 260
+wheel_radius_px = 110.0
+pad_corner_ratio = 0.18
+opacity = 0.92
+center_opacity = 0.0
+spell_anchor_x = 0.097
+spell_anchor_y = 0.791
+consumable_anchor_x = 0.097
+consumable_anchor_y = 0.893
+right_weapon_anchor_x = 0.146
+right_weapon_anchor_y = 0.841
+left_weapon_anchor_x = 0.047
+left_weapon_anchor_y = 0.841
+right_anchor_x = 0.78
+right_anchor_y = 0.62
+left_anchor_x = 0.22
+left_anchor_y = 0.62
+show_fp_cost = true
+show_slot_badges = true
+
+[custom_spell_names]
+
+[custom_item_names]
+
+[custom_weapon_names]
