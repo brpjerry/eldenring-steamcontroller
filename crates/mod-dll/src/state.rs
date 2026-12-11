@@ -25,9 +25,9 @@ pub const OWNER_SILENCE_TAKEOVER: Duration = Duration::from_secs(1);
 /// the controller as disconnected.
 pub const STALE_HID_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Maximum ordered HID state reports buffered between two game frames (~256 ms at 250 Hz).
-/// Exceeding this drops the stale backlog and forces a disconnect reset before the latest sample
-/// so gesture history never carries across an extreme stall.
+/// Maximum ordered HID state reports buffered between two game frames. When more reports arrive
+/// before the next frame (e.g. during a game stall), the oldest queued report is dropped so the
+/// frame still steps through the most recent transitions without injecting a fake disconnect.
 pub const MAX_PENDING_HID_SAMPLES: usize = 64;
 
 /// First retry delay for a HID device path whose reader failed; doubles per consecutive failure.
@@ -440,8 +440,6 @@ pub struct LiveHidState {
     pub owner_generation: u64,
     /// Ordered HID state reports delivered by the active owner since the previous game frame.
     pending_samples: VecDeque<TouchpadState>,
-    /// True when `pending_samples` overflowed `MAX_PENDING_HID_SAMPLES` since the previous drain.
-    queue_overflowed: bool,
 }
 
 impl Default for LiveHidState {
@@ -457,7 +455,6 @@ impl Default for LiveHidState {
             active_target: None,
             owner_generation: 0,
             pending_samples: VecDeque::new(),
-            queue_overflowed: false,
         }
     }
 }
@@ -508,13 +505,11 @@ impl LiveHidState {
                     self.active_target = Some(src.clone());
                     self.owner_generation += 1;
                     self.pending_samples.clear();
-                    self.queue_overflowed = false;
                     self.pending_samples.push_back(state);
                     HidEffect::Probe
                 } else {
                     if self.pending_samples.len() >= MAX_PENDING_HID_SAMPLES {
-                        self.pending_samples.clear();
-                        self.queue_overflowed = true;
+                        self.pending_samples.pop_front();
                     }
                     self.pending_samples.push_back(state);
                     HidEffect::None
@@ -544,9 +539,7 @@ impl LiveHidState {
     /// on the first frame after ownership was claimed or released: that frame clears queued
     /// samples and takes every controller through its disconnect reset, so no gesture or toggle
     /// carries over from one owner's samples to the next (or to the same device after a reclaim),
-    /// and the new owner's samples start from a fresh first frame. If the queue overflowed
-    /// `MAX_PENDING_HID_SAMPLES`, a disconnected reset sample is prepended before the latest
-    /// sample so gesture history never bridges the lost interval.
+    /// and the new owner's samples start from a fresh first frame.
     pub fn drain_frame_inputs(
         &mut self,
         now: Instant,
@@ -561,13 +554,8 @@ impl LiveHidState {
             .is_some_and(|at| now.duration_since(at) <= STALE_HID_TIMEOUT);
         if !fresh || handoff {
             self.pending_samples.clear();
-            self.queue_overflowed = false;
             out.push(TouchpadState::default());
             return TouchpadState::default();
-        }
-        if self.queue_overflowed {
-            self.queue_overflowed = false;
-            out.push(TouchpadState::default());
         }
         if self.pending_samples.is_empty() {
             out.push(self.state);
@@ -587,7 +575,6 @@ impl LiveHidState {
         self.owner_generation += 1;
         self.state = TouchpadState::default();
         self.pending_samples.clear();
-        self.queue_overflowed = false;
         HidEffect::Disconnect
     }
 }
@@ -1655,7 +1642,7 @@ mod tests {
 
     // Bugs caught: 0, False positives: 0
     #[test]
-    fn drain_frame_inputs_preserves_report_order_and_resets_on_queue_overflow() {
+    fn drain_frame_inputs_preserves_report_order_and_drops_oldest_on_overflow() {
         let t0 = Instant::now();
         let dev = device("a", PID_TRITON_PUCK);
         let mut hid = LiveHidState::default();
@@ -1681,20 +1668,21 @@ mod tests {
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].raw_buttons, 4);
 
-        // Pushing more than MAX_PENDING_HID_SAMPLES drops the stale backlog and prepends a
-        // disconnected reset sample before the surviving sample(s).
-        for n in 10..(10 + MAX_PENDING_HID_SAMPLES as u32 + 2) {
+        // Pushing more than MAX_PENDING_HID_SAMPLES drops the oldest queued reports and keeps
+        // the latest window without injecting a fake disconnect.
+        let first_pushed = 10u32;
+        let total = MAX_PENDING_HID_SAMPLES as u32 + 2;
+        for n in first_pushed..(first_pushed + total) {
             let _ = hid.apply_report(&dev, held(n), t0);
         }
         let latest = hid.drain_frame_inputs(t0, &mut seen, &mut out);
-        let expected_last = 10 + MAX_PENDING_HID_SAMPLES as u32 + 1;
+        let expected_first = first_pushed + 2;
+        let expected_last = first_pushed + total - 1;
         assert_eq!(latest.raw_buttons, expected_last);
-        assert!(
-            !out[0].connected,
-            "overflow must prepend a disconnected reset sample"
-        );
+        assert_eq!(out.len(), MAX_PENDING_HID_SAMPLES);
+        assert!(out.iter().all(|s| s.connected));
+        assert_eq!(out.first().unwrap().raw_buttons, expected_first);
         assert_eq!(out.last().unwrap().raw_buttons, expected_last);
-        assert!(out.len() <= MAX_PENDING_HID_SAMPLES + 1);
     }
 
     /// The haptic writer thread's loop (`hid.rs::spawn_haptic_worker`) with handles named

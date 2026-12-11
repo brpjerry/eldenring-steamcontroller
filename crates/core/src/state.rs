@@ -5049,4 +5049,43 @@ mod tests {
             "zone crossing on an earlier sample in the frame must stay visible for haptics"
         );
     }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn held_click_released_and_repressed_in_deadzone_within_one_frame_ends_hold() {
+        let mut rig = Rig::new(mode_cfg(TriggerMode::Click, 1), 4).non_chargeable();
+
+        // Frame 1: click North (starts hold, consumes the 1-frame minimum pulse).
+        assert_eq!(
+            rig.step(right(click(NORTH)), true),
+            Some(press(Right, Spell(0)))
+        );
+        // Frame 2: release mid-frame and re-press in the center deadzone (no new trigger).
+        // The mid-frame release must end the in-flight hold rather than keeping it alive.
+        assert_eq!(
+            rig.step_samples(&[lifted(), right(click(CENTER))], true),
+            None
+        );
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn hover_only_multi_sample_batch_tracks_final_hover_change() {
+        let mut rig = Rig::new(mode_cfg(TriggerMode::HoverOnly, 2), 4);
+
+        assert_eq!(
+            rig.step_samples(&[right(touch(NORTH)), right(touch(EAST))], true),
+            None
+        );
+        assert_eq!(rig.sm.hover_select_spell(), Some(1));
+        assert_eq!(rig.sm.active_hover_spell(), Some(1));
+
+        // Sliding to deadzone after visiting South within the same frame leaves no selection.
+        assert_eq!(
+            rig.step_samples(&[right(touch(SOUTH)), right(touch(CENTER))], true),
+            None
+        );
+        assert_eq!(rig.sm.hover_select_spell(), None);
+        assert_eq!(rig.sm.active_hover_spell(), None);
+    }
 }
