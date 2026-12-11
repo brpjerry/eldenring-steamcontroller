@@ -67,8 +67,10 @@ struct GameTickState {
     sprint_dodge: SprintDodgeController,
     /// The sprint state last logged (`log_sprint_state`).
     sprint_state: SprintState,
-    /// `LiveHidState::owner_generation` as of the previous frame (`LiveHidState::frame_input`).
+    /// `LiveHidState::owner_generation` as of the previous frame (`LiveHidState::drain_frame_inputs`).
     hid_generation: u64,
+    /// Ordered HID samples drained for the current game frame (reused across frames).
+    hid_samples: Vec<TouchpadState>,
     last_frame_at: Option<Instant>,
     last_touch: PerPad<Option<Instant>>,
     peak_pressure: PerPad<f32>,
@@ -89,7 +91,7 @@ struct Frame<'a> {
     goods_names: &'a BTreeMap<i32, String>,
     weapon_names: &'a BTreeMap<i32, String>,
     cfg: ModConfig,
-    /// The pad state this frame is stepped with (`LiveHidState::frame_input`).
+    /// The latest pad state of this frame (`LiveHidState::drain_frame_inputs`).
     input: TouchpadState,
     hid: HidDiag,
     /// Real time since the previous frame.
@@ -226,8 +228,9 @@ impl GameTickState {
         // A frame after an ownership change reads as disconnected, so every controller's
         // disconnect handling resets it before the new owner's samples are stepped.
         let (input, hid) = {
-            let h = lock(&shared.hid);
-            (h.frame_input(now, &mut self.hid_generation), h.diag.clone())
+            let mut h = lock(&shared.hid);
+            let latest = h.drain_frame_inputs(now, &mut self.hid_generation, &mut self.hid_samples);
+            (latest, h.diag.clone())
         };
         let dt_ms = self.last_frame_at.map_or(FIRST_FRAME_DT_MS, |t| {
             now.duration_since(t).as_secs_f32() * 1000.0
@@ -237,11 +240,16 @@ impl GameTickState {
         if shared.reset_peak_pressure.swap(false, Ordering::AcqRel) {
             self.peak_pressure = PerPad::default();
         }
-        for side in PadSide::BOTH {
-            let sample = input.pads[side];
-            if input.connected && sample.touched {
-                self.last_touch[side] = Some(now);
-                self.peak_pressure[side] = self.peak_pressure[side].max(sample.pressure);
+        for sample_state in &self.hid_samples {
+            if !sample_state.connected {
+                continue;
+            }
+            for side in PadSide::BOTH {
+                let sample = sample_state.pads[side];
+                if sample.touched {
+                    self.last_touch[side] = Some(now);
+                    self.peak_pressure[side] = self.peak_pressure[side].max(sample.pressure);
+                }
             }
         }
         let settings_open = shared.settings_open.load(Ordering::Acquire);
@@ -266,7 +274,7 @@ impl GameTickState {
         // preview to draw.
         let wheels = plan_wheels(&frame.cfg.state, WheelCounts::default(), false);
         let step = StepInput {
-            touchpad: &frame.input,
+            samples: &self.hid_samples,
             cfg: &frame.cfg.state,
             wheels: &wheels,
             actions_enabled: false,
@@ -931,7 +939,7 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
     };
     let wheels = plan_wheels(&cfg.state, counts, slot2_reserved);
     let step = StepInput {
-        touchpad: &frame.input,
+        samples: &local.hid_samples,
         cfg: &cfg.state,
         wheels: &wheels,
         actions_enabled: pad.actions_enabled,

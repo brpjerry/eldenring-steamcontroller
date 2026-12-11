@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, Receiver, SyncSender};
@@ -24,6 +24,11 @@ pub const OWNER_SILENCE_TAKEOVER: Duration = Duration::from_secs(1);
 /// How long the game task keeps using the last pad state without a new report before it reads
 /// the controller as disconnected.
 pub const STALE_HID_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Maximum ordered HID state reports buffered between two game frames. When more reports arrive
+/// before the next frame (e.g. during a game stall), the oldest queued report is dropped so the
+/// frame still steps through the most recent transitions without injecting a fake disconnect.
+pub const MAX_PENDING_HID_SAMPLES: usize = 64;
 
 /// First retry delay for a HID device path whose reader failed; doubles per consecutive failure.
 pub const READER_RETRY_MIN: Duration = Duration::from_secs(2);
@@ -230,7 +235,7 @@ pub struct HudSnapshot {
 /// What a game tick puts in its [`HudSnapshot`] whether or not a player is loaded.
 #[derive(Debug)]
 pub struct TickHud {
-    /// The pad state the tick was stepped with (`LiveHidState::frame_input`).
+    /// The latest pad state the tick was stepped with (`LiveHidState::drain_frame_inputs`).
     pub input: TouchpadState,
     pub hid: HidDiag,
     pub wheels: PerPad<Option<PadWheel>>,
@@ -431,8 +436,10 @@ pub struct LiveHidState {
     pub last_report_at: Option<Instant>,
     pub active_target: Option<ActiveHapticTarget>,
     /// Changes every time ownership is claimed or released, so a reader of `state` can tell
-    /// one owner's samples from the next owner's (`frame_input`).
+    /// one owner's samples from the next owner's (`drain_frame_inputs`).
     pub owner_generation: u64,
+    /// Ordered HID state reports delivered by the active owner since the previous game frame.
+    pending_samples: VecDeque<TouchpadState>,
 }
 
 impl Default for LiveHidState {
@@ -447,6 +454,7 @@ impl Default for LiveHidState {
             last_report_at: None,
             active_target: None,
             owner_generation: 0,
+            pending_samples: VecDeque::new(),
         }
     }
 }
@@ -496,8 +504,14 @@ impl LiveHidState {
                 if claims {
                     self.active_target = Some(src.clone());
                     self.owner_generation += 1;
+                    self.pending_samples.clear();
+                    self.pending_samples.push_back(state);
                     HidEffect::Probe
                 } else {
+                    if self.pending_samples.len() >= MAX_PENDING_HID_SAMPLES {
+                        self.pending_samples.pop_front();
+                    }
+                    self.pending_samples.push_back(state);
                     HidEffect::None
                 }
             }
@@ -517,25 +531,38 @@ impl LiveHidState {
         }
     }
 
-    /// The pad state the game task steps with at `now`. `seen_generation` is the
+    /// Drains the ordered HID samples the game task should step with at `now` into `out`,
+    /// returning the latest sample for HUD/diagnostics. `seen_generation` is the
     /// `owner_generation` the game task saw on its previous frame and is updated in place.
     ///
     /// The state reads as disconnected once no report has arrived for `STALE_HID_TIMEOUT`, and
-    /// on the first frame after ownership was claimed or released: that frame takes every
-    /// controller through its disconnect reset, so no gesture or toggle carries over from one
-    /// owner's samples to the next (or to the same device after a reclaim), and the new owner's
-    /// samples start from a fresh first frame.
-    pub fn frame_input(&self, now: Instant, seen_generation: &mut u64) -> TouchpadState {
+    /// on the first frame after ownership was claimed or released: that frame clears queued
+    /// samples and takes every controller through its disconnect reset, so no gesture or toggle
+    /// carries over from one owner's samples to the next (or to the same device after a reclaim),
+    /// and the new owner's samples start from a fresh first frame.
+    pub fn drain_frame_inputs(
+        &mut self,
+        now: Instant,
+        seen_generation: &mut u64,
+        out: &mut Vec<TouchpadState>,
+    ) -> TouchpadState {
+        out.clear();
         let handoff =
             std::mem::replace(seen_generation, self.owner_generation) != self.owner_generation;
         let fresh = self
             .last_report_at
             .is_some_and(|at| now.duration_since(at) <= STALE_HID_TIMEOUT);
-        if fresh && !handoff {
-            self.state
-        } else {
-            TouchpadState::default()
+        if !fresh || handoff {
+            self.pending_samples.clear();
+            out.push(TouchpadState::default());
+            return TouchpadState::default();
         }
+        if self.pending_samples.is_empty() {
+            out.push(self.state);
+        } else {
+            out.extend(self.pending_samples.drain(..));
+        }
+        self.state
     }
 
     fn owns(&self, path: &str) -> bool {
@@ -547,6 +574,7 @@ impl LiveHidState {
         self.active_target = None;
         self.owner_generation += 1;
         self.state = TouchpadState::default();
+        self.pending_samples.clear();
         HidEffect::Disconnect
     }
 }
@@ -1156,11 +1184,12 @@ mod tests {
             let mut sm = CastStateMachine::new();
             // What the game task does each frame (`game.rs::step_game_frame`).
             let mut seen_generation = 0;
-            let mut frame = |hid: &LiveHidState, now| {
-                let input = hid.frame_input(now, &mut seen_generation);
+            let mut samples = Vec::new();
+            let mut frame = |hid: &mut LiveHidState, now| {
+                let _ = hid.drain_frame_inputs(now, &mut seen_generation, &mut samples);
                 // Actions enabled, 60 fps.
                 let frame = StepInput {
-                    touchpad: &input,
+                    samples: &samples,
                     cfg: &cfg,
                     wheels: &wheels,
                     actions_enabled: true,
@@ -1170,12 +1199,12 @@ mod tests {
             };
             let _ = hid.apply_report(&deck, hovering, t0);
             for _ in 0..2 {
-                assert_eq!(frame(&hid, t0), None, "{case}");
+                assert_eq!(frame(&mut hid, t0), None, "{case}");
             }
 
             handoff(&mut hid, lifted, t1);
             for _ in 0..3 {
-                if frame(&hid, t1).is_some() {
+                if frame(&mut hid, t1).is_some() {
                     fired_cases.push(case);
                     break;
                 }
@@ -1297,7 +1326,7 @@ mod tests {
         let tick = hud_tick();
         let mut sm = CastStateMachine::new();
         let frame = StepInput {
-            touchpad: &tick.input,
+            samples: std::slice::from_ref(&tick.input),
             cfg: &tick.wheel_config,
             wheels: &tick.wheels,
             actions_enabled: true,
@@ -1503,7 +1532,7 @@ mod tests {
         };
         let step = |sm: &mut CastStateMachine| {
             let frame = StepInput {
-                touchpad: &clicking,
+                samples: std::slice::from_ref(&clicking),
                 cfg: &cfg,
                 wheels: &wheels,
                 actions_enabled: true,
@@ -1576,24 +1605,84 @@ mod tests {
 
     // Bugs caught: 0, False positives: 0
     #[test]
-    fn frame_input_reads_disconnected_once_per_handoff_and_when_stale() {
+    fn drain_frame_inputs_reads_disconnected_once_per_handoff_and_when_stale() {
         let t0 = Instant::now();
         let mut hid = LiveHidState::default();
         let mut seen = 0;
-        assert_eq!(hid.frame_input(t0, &mut seen), TouchpadState::default());
+        let mut out = Vec::new();
+        assert_eq!(
+            hid.drain_frame_inputs(t0, &mut seen, &mut out),
+            TouchpadState::default()
+        );
+        assert_eq!(out, [TouchpadState::default()]);
 
         let _ = hid.apply_report(&device("a", PID_TRITON_PUCK), held(1), t0);
         // First frame of the new owner: disconnected, and the generation is now seen.
-        assert_eq!(hid.frame_input(t0, &mut seen), TouchpadState::default());
-        assert_eq!(seen, hid.owner_generation);
-        assert_eq!(hid.frame_input(t0, &mut seen), hid.state);
         assert_eq!(
-            hid.frame_input(t0 + STALE_HID_TIMEOUT, &mut seen),
+            hid.drain_frame_inputs(t0, &mut seen, &mut out),
+            TouchpadState::default()
+        );
+        assert_eq!(out, [TouchpadState::default()]);
+        assert_eq!(seen, hid.owner_generation);
+        assert_eq!(hid.drain_frame_inputs(t0, &mut seen, &mut out), hid.state);
+        assert_eq!(out, [hid.state]);
+        assert_eq!(
+            hid.drain_frame_inputs(t0 + STALE_HID_TIMEOUT, &mut seen, &mut out),
             hid.state
         );
+        assert_eq!(out, [hid.state]);
         let stale = t0 + STALE_HID_TIMEOUT + Duration::from_millis(1);
-        assert_eq!(hid.frame_input(stale, &mut seen), TouchpadState::default());
+        assert_eq!(
+            hid.drain_frame_inputs(stale, &mut seen, &mut out),
+            TouchpadState::default()
+        );
+        assert_eq!(out, [TouchpadState::default()]);
         assert_eq!(seen, hid.owner_generation);
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn drain_frame_inputs_preserves_report_order_and_drops_oldest_on_overflow() {
+        let t0 = Instant::now();
+        let dev = device("a", PID_TRITON_PUCK);
+        let mut hid = LiveHidState::default();
+        let mut seen = 0;
+        let mut out = Vec::new();
+
+        // Establish ownership and consume the handoff reset frame.
+        let _ = hid.apply_report(&dev, held(1), t0);
+        let _ = hid.drain_frame_inputs(t0, &mut seen, &mut out);
+
+        // Multiple packets between two game ticks drain in arrival order.
+        let _ = hid.apply_report(&dev, held(2), t0);
+        let _ = hid.apply_report(&dev, held(3), t0);
+        let _ = hid.apply_report(&dev, held(4), t0);
+        let latest = hid.drain_frame_inputs(t0, &mut seen, &mut out);
+        assert_eq!(latest.raw_buttons, 4);
+        let buttons: Vec<u32> = out.iter().map(|s| s.raw_buttons).collect();
+        assert_eq!(buttons, [2, 3, 4]);
+
+        // Next tick with no new reports reuses the latest fresh state.
+        let latest = hid.drain_frame_inputs(t0, &mut seen, &mut out);
+        assert_eq!(latest.raw_buttons, 4);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].raw_buttons, 4);
+
+        // Pushing more than MAX_PENDING_HID_SAMPLES drops the oldest queued reports and keeps
+        // the latest window without injecting a fake disconnect.
+        let first_pushed = 10u32;
+        let total = MAX_PENDING_HID_SAMPLES as u32 + 2;
+        for n in first_pushed..(first_pushed + total) {
+            let _ = hid.apply_report(&dev, held(n), t0);
+        }
+        let latest = hid.drain_frame_inputs(t0, &mut seen, &mut out);
+        let expected_first = first_pushed + 2;
+        let expected_last = first_pushed + total - 1;
+        assert_eq!(latest.raw_buttons, expected_last);
+        assert_eq!(out.len(), MAX_PENDING_HID_SAMPLES);
+        assert!(out.iter().all(|s| s.connected));
+        assert_eq!(out.first().unwrap().raw_buttons, expected_first);
+        assert_eq!(out.last().unwrap().raw_buttons, expected_last);
     }
 
     /// The haptic writer thread's loop (`hid.rs::spawn_haptic_worker`) with handles named
