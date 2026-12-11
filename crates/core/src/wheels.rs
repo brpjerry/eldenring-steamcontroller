@@ -1,7 +1,8 @@
 //! What goes on each pad's wheel: the per-category caps, splitting a category between
 //! a primary and an overflow pad, the frame's wheel plan, and the hardswap weapon pool.
 
-use crate::roles::{PadAssignment, PadCategory, PadSide, PerPad};
+use crate::catalyst::{CatalystCapabilities, SpellSchool, WeaponStance, resolve_cast_button};
+use crate::roles::{CastHand, PadAssignment, PadCategory, PadSide, PerPad};
 use crate::state::StateConfig;
 
 /// Maximum configurable spells assigned to the primary touchpad before overflowing.
@@ -176,6 +177,46 @@ pub fn select_hardswap_weapons(
     });
     candidates.truncate(MAX_HARDSWAP_WEAPONS);
     candidates
+}
+
+/// Returns whether `wheel` is currently usable for gameplay: it has at least one slot, plus a
+/// drawn catalyst able to cast at least one spell on the wheel (for Spells, checked via
+/// [`CastHand::Auto`] regardless of the configured cast-hand preference) or a resolved `EquipGear`
+/// hook (for Hardswaps).
+pub fn is_pad_wheel_available<F>(
+    wheel: Option<&PadWheel>,
+    stance: WeaponStance,
+    right_catalyst: CatalystCapabilities,
+    left_catalyst: CatalystCapabilities,
+    hardswap_ready: bool,
+    spell_school: F,
+) -> bool
+where
+    F: Fn(usize) -> Option<SpellSchool>,
+{
+    let Some(wheel) = wheel else {
+        return false;
+    };
+    if wheel.slots.is_empty() {
+        return false;
+    }
+    match wheel.category {
+        PadCategory::Spells => wheel.slots.iter().any(|&idx| {
+            spell_school(idx).is_some_and(|school| {
+                resolve_cast_button(
+                    CastHand::Auto,
+                    PadSide::Right,
+                    school,
+                    stance,
+                    right_catalyst,
+                    left_catalyst,
+                )
+                .is_some()
+            })
+        }),
+        PadCategory::Consumables => true,
+        PadCategory::Hardswaps => hardswap_ready,
+    }
 }
 
 #[cfg(test)]
@@ -681,5 +722,126 @@ mod tests {
             ),
             vec![0, 1]
         );
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn pad_wheel_availability_checks_slots_catalysts_and_hardswap_hook() {
+        let none_cat = CatalystCapabilities::default();
+        let staff = CatalystCapabilities {
+            can_sorcery: true,
+            ..Default::default()
+        };
+        let seal = CatalystCapabilities {
+            can_incantation: true,
+            ..Default::default()
+        };
+        let schools = [SpellSchool::Sorcery, SpellSchool::Incantation];
+        let lookup = |idx: usize| schools.get(idx).copied();
+
+        let empty_spells = PadWheel {
+            category: PadCategory::Spells,
+            slots: vec![],
+            rotate_half_step: false,
+        };
+        let sorcery_wheel = PadWheel {
+            category: PadCategory::Spells,
+            slots: vec![0],
+            rotate_half_step: false,
+        };
+        let incant_wheel = PadWheel {
+            category: PadCategory::Spells,
+            slots: vec![1],
+            rotate_half_step: false,
+        };
+        let consumables_wheel = PadWheel {
+            category: PadCategory::Consumables,
+            slots: vec![0],
+            rotate_half_step: false,
+        };
+        let hardswap_wheel = PadWheel {
+            category: PadCategory::Hardswaps,
+            slots: vec![0],
+            rotate_half_step: false,
+        };
+
+        // Disabled or empty wheels are unavailable.
+        assert!(!is_pad_wheel_available(
+            None,
+            WeaponStance::OneHanded,
+            staff,
+            seal,
+            true,
+            lookup
+        ));
+        assert!(!is_pad_wheel_available(
+            Some(&empty_spells),
+            WeaponStance::OneHanded,
+            staff,
+            seal,
+            true,
+            lookup
+        ));
+
+        // Spells require a drawn catalyst matching at least one spell on that pad.
+        assert!(!is_pad_wheel_available(
+            Some(&sorcery_wheel),
+            WeaponStance::OneHanded,
+            none_cat,
+            none_cat,
+            true,
+            lookup
+        ));
+        assert!(!is_pad_wheel_available(
+            Some(&sorcery_wheel),
+            WeaponStance::OneHanded,
+            none_cat,
+            seal,
+            true,
+            lookup
+        ));
+        assert!(is_pad_wheel_available(
+            Some(&incant_wheel),
+            WeaponStance::OneHanded,
+            none_cat,
+            seal,
+            true,
+            lookup
+        ));
+        // Two-handing a non-catalyst right weapon sheathes the left-hand seal.
+        assert!(!is_pad_wheel_available(
+            Some(&incant_wheel),
+            WeaponStance::TwoHandRight,
+            none_cat,
+            seal,
+            true,
+            lookup
+        ));
+
+        // Consumables are available whenever non-empty; Hardswaps also require `EquipGear`.
+        assert!(is_pad_wheel_available(
+            Some(&consumables_wheel),
+            WeaponStance::OneHanded,
+            none_cat,
+            none_cat,
+            false,
+            lookup
+        ));
+        assert!(!is_pad_wheel_available(
+            Some(&hardswap_wheel),
+            WeaponStance::OneHanded,
+            none_cat,
+            none_cat,
+            false,
+            lookup
+        ));
+        assert!(is_pad_wheel_available(
+            Some(&hardswap_wheel),
+            WeaponStance::OneHanded,
+            none_cat,
+            none_cat,
+            true,
+            lookup
+        ));
     }
 }

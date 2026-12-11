@@ -21,8 +21,9 @@ use er_sc_core::{
     PadFallbackAction, PadFallbackController, PadFallbackInput, PadSide, PadWheel, PerPad,
     Slot1LockController, Slot1LockInput, SprintDodgeAction, SprintDodgeController,
     SprintDodgeInput, SprintState, StepInput, TouchpadState, WeaponInventoryCandidate,
-    WeaponStance, WheelCounts, active_cast_buttons, plan_wheels, resolve_cast_button,
-    resolve_heavy_slot2_cast_button, select_frame_haptic, select_hardswap_weapons,
+    WeaponStance, WheelCounts, active_cast_buttons, is_pad_wheel_available, plan_wheels,
+    resolve_cast_button, resolve_heavy_slot2_cast_button, select_frame_haptic,
+    select_hardswap_weapons,
 };
 use fromsoftware_shared::{FromStatic, SharedTaskImpExt};
 use tracing::{debug, info, warn};
@@ -963,12 +964,13 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
     let fallback_active = PerPad::from_fn(|side| {
         !cfg.state.assignments()[side].is_disabled()
             && cfg.state.fallbacks()[side] != PadFallback::None
-            && !is_pad_available(
-                cfg,
-                &loadout,
-                local.equip_gear_fn.is_some(),
-                side,
+            && !is_pad_wheel_available(
                 wheels[side].as_ref(),
+                loadout.stance,
+                loadout.arms.right_catalyst,
+                loadout.arms.left_catalyst,
+                local.equip_gear_fn.is_some(),
+                |idx| loadout.spells.get(idx).map(|s| s.school),
             )
     });
     for side in PadSide::BOTH {
@@ -1390,40 +1392,6 @@ fn cast_button_to_user_input_key(button: CastButton) -> UserInputKey {
         CastButton::RightHeavy => UserInputKey::StrongAttack,
         CastButton::LeftLight => UserInputKey::Guard,
         CastButton::LeftSkill => UserInputKey::Skill,
-    }
-}
-
-/// Returns whether `side`'s assigned wheel is currently usable (has at least one slot, plus a
-/// matching active catalyst for Spells and a resolved `EquipGear` hook for Hardswaps).
-fn is_pad_available(
-    cfg: &ModConfig,
-    loadout: &Loadout,
-    hardswap_ready: bool,
-    side: PadSide,
-    wheel: Option<&PadWheel>,
-) -> bool {
-    let Some(wheel) = wheel else {
-        return false;
-    };
-    if wheel.slots.is_empty() {
-        return false;
-    }
-    match wheel.category {
-        PadCategory::Spells => wheel.slots.iter().any(|&idx| {
-            loadout.spells.get(idx).is_some_and(|spell| {
-                resolve_cast_button(
-                    cfg.cast_hand,
-                    side,
-                    spell.school,
-                    loadout.stance,
-                    loadout.arms.right_catalyst,
-                    loadout.arms.left_catalyst,
-                )
-                .is_some()
-            })
-        }),
-        PadCategory::Consumables => true,
-        PadCategory::Hardswaps => hardswap_ready,
     }
 }
 
