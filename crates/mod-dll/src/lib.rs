@@ -11,7 +11,7 @@ macro_rules! shared_modules {
 }
 
 shared_modules!(
-    bhd, config, hardswap, icons, items, names, spells, state, weapons, wheel_view
+    bhd, config, hardswap, hdr, icons, items, names, spells, state, weapons, wheel_view
 );
 
 #[cfg(windows)]
@@ -113,6 +113,7 @@ mod entrypoint {
         {
             error!("Failed to attach DX12 overlay hook (casting still active): {e:?}");
         } else {
+            crate::hdr::install_hdr_hooks();
             info!(
                 settings_toggle_vk,
                 "DX12 wheel overlay attached cleanly (default settings hotkey: 33 = Page Up)"
