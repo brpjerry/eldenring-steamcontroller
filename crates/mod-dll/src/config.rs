@@ -959,6 +959,11 @@ mod tests {
         cfg.save(&path)
             .expect("save over an existing file should succeed");
 
+        let on_disk = fs::read_to_string(&path).expect("saved config should be readable");
+        assert!(
+            on_disk.starts_with(CONFIG_HEADER_COMMENT),
+            "save() must write CONFIG_HEADER_COMMENT to disk"
+        );
         let reloaded = ModConfig::load_or_create(&path).expect("saved config should load");
         assert_eq!(reloaded.cast_hand, CastHand::Auto);
         assert_eq!(reloaded.state.primary_pad_max_spells, 7);
@@ -1258,22 +1263,22 @@ mod tests {
         assert!(reparsed.toggle_sprint);
     }
 
-    // Bugs caught: 0, False positives: 0
+    // Bugs caught: 0, False positives: 1
     #[test]
     fn bundled_stock_toml_matches_default_config_and_keybind_header() {
-        let stock = include_str!("../../../er-steamcontroller.toml");
+        let stock = include_str!("../../../er-steamcontroller.toml").replace("\r\n", "\n");
         assert!(
             stock.starts_with(CONFIG_HEADER_COMMENT),
             "bundled er-steamcontroller.toml must start with CONFIG_HEADER_COMMENT"
         );
 
-        let parsed = ModConfig::from_toml_str(stock).expect("stock TOML should parse");
+        let parsed = ModConfig::from_toml_str(&stock).expect("stock TOML should parse");
         let default = ModConfig::default();
         assert_eq!(parsed, default);
 
         // Every top-level and [overlay] key emitted by ModConfig::default() must appear in the
         // stock file so newly added settings do not silently drift out of the bundled config.
-        let stock_table: toml::Table = toml::from_str(stock).expect("stock TOML table");
+        let stock_table: toml::Table = toml::from_str(&stock).expect("stock TOML table");
         let default_table = saved_table(&default);
         let stock_keys: std::collections::BTreeSet<&str> =
             stock_table.keys().map(String::as_str).collect();

@@ -23,7 +23,7 @@ All sticks, triggers, face buttons, gyro, and other rear paddles continue workin
 ### 2. Mod Engine 3 (`me3`) Installation
 
 1. Download `er-steamcontroller-<version>-windows-x64.zip` from [Releases](https://github.com/brpjerry/eldenring-steamcontroller/releases).
-2. Extract it into an `eldenring-mods/` folder beside your `me3` profile (`~/.config/me3/profiles/` on Linux, `%LOCALAPPDATA%\garyttierney\me3\config\profiles\` on Windows) so the DLL is at `eldenring-mods/er-steamcontroller/er_steamcontroller.dll`.
+2. Extract it into an `eldenring-mods/` folder beside your `me3` profile (`~/.config/me3/profiles/` on Linux, `%LOCALAPPDATA%\garyttierney\me3\config\profiles\` on Windows) so the DLL is at `eldenring-mods/er-steamcontroller/er_steamcontroller.dll`. **Updating an existing install?** Skip or back up `er-steamcontroller.toml` before extracting so you do not overwrite your saved settings, hotkey, or custom name overrides.
 3. Add it to your `me3` profile (e.g. `eldenring-default.me3`):
 
 ```toml
