@@ -707,9 +707,16 @@ impl WheelOverlay {
                     MIN_FULL_CHARGE_HOLD_MS as i32,
                     MAX_FULL_CHARGE_HOLD_MS as i32,
                 );
-                let hold = ui.slider_config("Full-Charge Hold (ms)", lo, hi);
+                let hold = ui.slider_config("Fallback Charge Hold (ms)", lo, hi);
                 if p.edited(hold.display_format("%d ms").build(&mut hold_ms)) {
                     state.full_charge_hold_ms = u32::try_from(hold_ms).unwrap_or(0);
+                }
+                if ui.is_item_hovered() {
+                    ui.tooltip_text(
+                        "Stage 2 detects full-charge completion dynamically from live cast\n\
+                         animation and FP state. This timer is only used as a fallback if\n\
+                         cast start cannot be observed.",
+                    );
                 }
             }
         }

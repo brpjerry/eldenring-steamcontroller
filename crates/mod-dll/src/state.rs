@@ -1198,6 +1198,7 @@ mod tests {
                     wheels: &wheels,
                     actions_enabled: true,
                     dt_ms: 1000.0 / 60.0,
+                    charge_telemetry: None,
                 };
                 sm.step(frame, |_| true)
             };
@@ -1335,6 +1336,7 @@ mod tests {
             wheels: &tick.wheels,
             actions_enabled: true,
             dt_ms: 1000.0 / 60.0,
+            charge_telemetry: None,
         };
         let _ = sm.step(frame, |_| false);
         let touched_at = Instant::now();
@@ -1541,6 +1543,7 @@ mod tests {
                 wheels: &wheels,
                 actions_enabled: true,
                 dt_ms: 1000.0 / 60.0,
+                charge_telemetry: None,
             };
             sm.step(frame, |_| false)
         };

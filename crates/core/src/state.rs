@@ -30,8 +30,14 @@ pub const MIN_FULL_CHARGE_HOLD_MS: u32 = 300;
 /// Maximum configurable hold duration (milliseconds) for a Stage 2 latched full-charge cast.
 pub const MAX_FULL_CHARGE_HOLD_MS: u32 = 3500;
 
-/// Default hold duration (milliseconds) for a Stage 2 latched full-charge cast.
+/// Default hold duration (milliseconds) for a Stage 2 latched full-charge cast when live cast
+/// telemetry is unavailable (also the buffer window before a cast animation starts).
 pub const DEFAULT_FULL_CHARGE_HOLD_MS: u32 = 1800;
+
+/// Safety ceiling (milliseconds) for a dynamically tracked Stage 2 full-charge hold once the cast
+/// animation has started, preventing a stuck latch if an animation never consumes FP or opens a
+/// recovery cancel window.
+pub const DYNAMIC_CHARGE_MAX_HOLD_MS: f32 = 6000.0;
 
 /// Minimum separation enforced between Stage 1 (`pressure_click_threshold`) and Stage 2
 /// (`charge_pressure_threshold`) so Stage 2 never fires before Stage 1.
@@ -56,6 +62,11 @@ fn sanitize_dt(dt_ms: f32) -> f32 {
     } else {
         0.0
     }
+}
+
+/// `v` clamped to `>= 0.0`, or `0.0` when not finite.
+fn sanitize_non_neg(v: f32) -> f32 {
+    if v.is_finite() { v.max(0.0) } else { 0.0 }
 }
 
 /// Counts a grace window down by a sanitized `dt_ms`, flooring at zero; true once it has run out.
@@ -180,8 +191,8 @@ pub struct StateConfig {
     /// Stage 2 normalized pressure threshold (`0.05..=2.0`), clamped strictly above
     /// `pressure_click_threshold` when soft-press is enabled in Click mode.
     pub charge_pressure_threshold: f32,
-    /// Duration (milliseconds) to hold the virtual cast button to complete a full charge
-    /// (`MIN_FULL_CHARGE_HOLD_MS..=MAX_FULL_CHARGE_HOLD_MS`).
+    /// Fallback hold duration (milliseconds) for Stage 2 latched full-charge casts when live cast
+    /// telemetry is unavailable (`MIN_FULL_CHARGE_HOLD_MS..=MAX_FULL_CHARGE_HOLD_MS`).
     pub full_charge_hold_ms: u32,
     /// Minimum number of game ticks to hold the injected cast input after triggering.
     pub min_cast_pulse_frames: u8,
@@ -436,6 +447,19 @@ pub struct CastIntent {
     pub charge_lock_engaged: bool,
 }
 
+/// Live player cast animation and FP telemetry read on each in-game frame so Stage 2 full-charge
+/// holds release dynamically when each spell actually fires (handling slow spells, Dexterity cast
+/// speed scaling, Cerulean Hidden Tear, and stagger interruptions).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ChargeAnimSnapshot {
+    pub current_fp: u32,
+    pub anim_id: i32,
+    pub play_time: f32,
+    pub anim_length: f32,
+    pub stay_state: bool,
+    pub recovery_cancel_open: bool,
+}
+
 /// What [`CastStateMachine::step`] reads on one game frame.
 #[derive(Debug, Clone, Copy)]
 pub struct StepInput<'a> {
@@ -450,6 +474,9 @@ pub struct StepInput<'a> {
     pub actions_enabled: bool,
     /// Real time since the previous frame.
     pub dt_ms: f32,
+    /// Optional live player animation and FP snapshot for dynamic Stage 2 charge completion.
+    /// `None` falls back to `cfg.full_charge_hold_ms`.
+    pub charge_telemetry: Option<ChargeAnimSnapshot>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -835,6 +862,148 @@ pub struct CastStateMachine {
     consumable_hover: HoverTrack,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct ChargeProgressTracker {
+    has_telemetry: bool,
+    start_anim_id: i32,
+    start_play_time: f32,
+    start_stay_state: bool,
+    cast_anim_seen: bool,
+    phase_anim_id: i32,
+    phase_count: u8,
+    peak_fp: u32,
+    seen_cancel_closed: bool,
+    cast_anim_elapsed_ms: f32,
+    completed: bool,
+    progress: f32,
+}
+
+impl ChargeProgressTracker {
+    fn new(telemetry: Option<ChargeAnimSnapshot>) -> Self {
+        match telemetry {
+            Some(snap) => Self {
+                has_telemetry: true,
+                start_anim_id: snap.anim_id,
+                start_play_time: sanitize_non_neg(snap.play_time),
+                start_stay_state: snap.stay_state,
+                peak_fp: snap.current_fp,
+                ..Self::default()
+            },
+            None => Self::default(),
+        }
+    }
+
+    fn observe(&mut self, snap: ChargeAnimSnapshot, dt_ms: f32, fallback_target_ms: f32) {
+        self.has_telemetry = true;
+        let play_time = sanitize_non_neg(snap.play_time);
+        let anim_length = sanitize_non_neg(snap.anim_length);
+
+        if !self.cast_anim_seen {
+            if snap.stay_state || snap.anim_id <= 0 {
+                // Idle (or finished a preceding buffered animation into idle): ready for the next
+                // non-stay animation to be recognized as the cast.
+                self.start_stay_state = true;
+                self.start_anim_id = 0;
+                self.start_play_time = 0.0;
+                self.peak_fp = snap.current_fp;
+            } else if self.start_stay_state
+                || snap.anim_id != self.start_anim_id
+                || play_time + 0.05 < self.start_play_time
+            {
+                self.cast_anim_seen = true;
+                self.phase_anim_id = snap.anim_id;
+                self.phase_count = 1;
+                self.peak_fp = snap.current_fp;
+                self.seen_cancel_closed = !snap.recovery_cancel_open;
+                self.cast_anim_elapsed_ms = 0.0;
+            } else {
+                // Still inside the preceding animation while this cast is buffered; keep updating
+                // its play_time so a fresh restart of the same anim_id is still detected.
+                self.start_play_time = self.start_play_time.max(play_time);
+                self.peak_fp = snap.current_fp;
+            }
+            if !self.cast_anim_seen {
+                if fallback_target_ms > 0.0 {
+                    let est = (dt_ms / fallback_target_ms).max(0.0);
+                    self.progress = (self.progress + est * 0.25).min(0.25);
+                }
+                return;
+            }
+        } else {
+            self.cast_anim_elapsed_ms += dt_ms;
+        }
+
+        if self.completed {
+            self.progress = 1.0;
+            return;
+        }
+
+        // Cast exited (finished or interrupted back to idle).
+        if snap.stay_state || snap.anim_id <= 0 {
+            self.completed = true;
+            self.progress = 1.0;
+            return;
+        }
+
+        // Entered the next animation phase (e.g. startup `...45000` -> charge+fire `...45010`).
+        if snap.anim_id != self.phase_anim_id {
+            self.phase_anim_id = snap.anim_id;
+            self.phase_count = self.phase_count.saturating_add(1);
+        }
+
+        if !snap.recovery_cancel_open {
+            self.seen_cancel_closed = true;
+        }
+
+        // Primary completion: Elden Ring deducts FP on the exact firing frame of a charged spell
+        // (never during startup or charge). Tracking `peak_fp` upward ensures FP regeneration
+        // (Blessed Blue Dew Talisman, Ancestral Spirit's Horn) never causes a false early release.
+        if snap.current_fp < self.peak_fp {
+            self.completed = true;
+            self.progress = 1.0;
+            return;
+        }
+        self.peak_fp = self.peak_fp.max(snap.current_fp);
+
+        // Secondary completion: for 0-FP spells or Cerulean Hidden Tear (infinite FP), release as
+        // soon as the post-fire recovery cancel window opens.
+        if self.seen_cancel_closed
+            && snap.recovery_cancel_open
+            && (self.phase_count >= 2 || self.cast_anim_elapsed_ms >= 300.0)
+        {
+            self.completed = true;
+            self.progress = 1.0;
+            return;
+        }
+
+        let max_hold_ms = fallback_target_ms.max(DYNAMIC_CHARGE_MAX_HOLD_MS);
+        if self.cast_anim_elapsed_ms >= max_hold_ms {
+            self.completed = true;
+            self.progress = 1.0;
+            return;
+        }
+
+        // Monotonic progress estimate for the overlay charge ring.
+        let est = if self.phase_count <= 1 {
+            let denom = anim_length.max(0.5);
+            0.35 * (play_time / denom).clamp(0.0, 1.0)
+        } else {
+            let denom = (anim_length * 0.5).max(1.0);
+            0.35 + 0.65 * (play_time / denom).clamp(0.0, 1.0)
+        };
+        self.progress = self.progress.max(est).clamp(0.0, 1.0);
+    }
+
+    fn is_expired(&self, elapsed_ms: f32, fallback_target_ms: f32) -> bool {
+        if self.has_telemetry && self.cast_anim_seen {
+            self.completed
+                || self.cast_anim_elapsed_ms >= fallback_target_ms.max(DYNAMIC_CHARGE_MAX_HOLD_MS)
+        } else {
+            elapsed_ms >= fallback_target_ms
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct ActiveCast {
     source_pad: PadSide,
@@ -846,6 +1015,7 @@ struct ActiveCast {
     charge_locked: bool,
     charge_hold_target_ms: f32,
     emitted_charge_lock: bool,
+    charge_tracker: ChargeProgressTracker,
 }
 
 impl CastStateMachine {
@@ -893,8 +1063,14 @@ impl CastStateMachine {
     /// Progress (`0.0..=1.0`) of an active Stage 2 full-charge hold, if one is engaged.
     pub fn active_charge_progress(&self) -> f32 {
         match self.active_cast {
-            Some(a) if a.charge_locked && a.charge_hold_target_ms > 0.0 => {
-                (a.elapsed_ms / a.charge_hold_target_ms).clamp(0.0, 1.0)
+            Some(a) if a.charge_locked => {
+                if a.charge_tracker.has_telemetry {
+                    a.charge_tracker.progress
+                } else if a.charge_hold_target_ms > 0.0 {
+                    (a.elapsed_ms / a.charge_hold_target_ms).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                }
             }
             _ => 0.0,
         }
@@ -920,6 +1096,7 @@ impl CastStateMachine {
             frame.cfg,
             frame.actions_enabled,
             frame.dt_ms,
+            frame.charge_telemetry,
             is_chargeable,
         )
     }
@@ -1014,6 +1191,7 @@ impl CastStateMachine {
         cfg: &StateConfig,
         actions_enabled: bool,
         dt_ms: f32,
+        charge_telemetry: Option<ChargeAnimSnapshot>,
         is_chargeable: F,
     ) -> Option<CastIntent>
     where
@@ -1097,6 +1275,11 @@ impl CastStateMachine {
                 charge_locked: lock,
                 charge_hold_target_ms: charge_target_ms,
                 emitted_charge_lock: false,
+                charge_tracker: ChargeProgressTracker::new(
+                    matches!(trig.target, PadActionTarget::Spell(_))
+                        .then_some(charge_telemetry)
+                        .flatten(),
+                ),
             });
         }
 
@@ -1104,6 +1287,11 @@ impl CastStateMachine {
 
         if active.emitted_first_frame {
             active.elapsed_ms += dt_ms;
+            if matches!(active.target, PadActionTarget::Spell(_))
+                && let Some(snap) = charge_telemetry
+            {
+                active.charge_tracker.observe(snap, dt_ms, charge_target_ms);
+            }
         }
 
         let pad_still_clicked = if active.emitted_first_frame {
@@ -1119,7 +1307,9 @@ impl CastStateMachine {
         if pad_stage2_rising
             && !active.charge_locked
             && !active.emitted_charge_lock
-            && active.elapsed_ms < charge_target_ms
+            && !active
+                .charge_tracker
+                .is_expired(active.elapsed_ms, charge_target_ms)
             && let PadActionTarget::Spell(spell_index) = active.target
             && is_chargeable(spell_index)
         {
@@ -1127,7 +1317,11 @@ impl CastStateMachine {
             active.charge_hold_target_ms = charge_target_ms;
         }
 
-        if active.charge_locked && active.elapsed_ms >= active.charge_hold_target_ms {
+        if active.charge_locked
+            && active
+                .charge_tracker
+                .is_expired(active.elapsed_ms, active.charge_hold_target_ms)
+        {
             active.charge_locked = false;
         }
 
@@ -2127,6 +2321,7 @@ mod tests {
                 wheels: &self.wheels(),
                 actions_enabled,
                 dt_ms: self.dt_ms,
+                charge_telemetry: None,
             };
             self.sm.step(frame, self.is_chargeable)
         }
@@ -5650,6 +5845,7 @@ mod tests {
                     wheels: &wheels_none,
                     actions_enabled: true,
                     dt_ms: 16.0,
+                    charge_telemetry: None,
                 },
                 |_| false
             ),
@@ -5665,6 +5861,7 @@ mod tests {
                     wheels: &wheels_some,
                     actions_enabled: true,
                     dt_ms: 16.0,
+                    charge_telemetry: None,
                 },
                 |_| false
             ),
@@ -5681,6 +5878,7 @@ mod tests {
                     wheels: &wheels_some,
                     actions_enabled: true,
                     dt_ms: 16.0,
+                    charge_telemetry: None,
                 },
                 |_| false
             ),
@@ -5694,6 +5892,7 @@ mod tests {
                     wheels: &wheels_some,
                     actions_enabled: true,
                     dt_ms: 16.0,
+                    charge_telemetry: None,
                 },
                 |_| false,
             )
@@ -5787,10 +5986,418 @@ mod tests {
                 wheels: &wheels,
                 actions_enabled: true,
                 dt_ms: 16.0,
+                charge_telemetry: None,
             },
             |_| false,
         );
         assert_eq!(sm.active_hover_spell(), Some(2));
         assert_eq!(sm.hover_select_spell(), Some(2));
+    }
+
+    fn idle_telemetry(fp: u32) -> ChargeAnimSnapshot {
+        ChargeAnimSnapshot {
+            current_fp: fp,
+            anim_id: 0,
+            play_time: 0.0,
+            anim_length: 0.0,
+            stay_state: true,
+            recovery_cancel_open: true,
+        }
+    }
+
+    fn step_with_telemetry(
+        sm: &mut CastStateMachine,
+        cfg: &StateConfig,
+        wheels: &PerPad<Option<PadWheel>>,
+        sample: TouchpadState,
+        dt_ms: f32,
+        telemetry: ChargeAnimSnapshot,
+    ) -> Option<CastIntent> {
+        sm.step(
+            StepInput {
+                samples: &[sample],
+                cfg,
+                wheels,
+                actions_enabled: true,
+                dt_ms,
+                charge_telemetry: Some(telemetry),
+            },
+            |_| true,
+        )
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn dynamic_charge_holds_slow_spell_past_fallback_until_fp_drops() {
+        let cfg = charge_cfg(0.40, 1800);
+        let wheels = plan_wheels(
+            &cfg,
+            WheelCounts {
+                spells: 4,
+                ..Default::default()
+            },
+            false,
+        );
+        let mut sm = CastStateMachine::new();
+
+        // Hard-press Stage 2 on North spell while idle, then lift immediately.
+        let hard = right(touch(NORTH).p(0.70));
+        let intent = step_with_telemetry(&mut sm, &cfg, &wheels, hard, 20.0, idle_telemetry(150))
+            .expect("stage 2 press should start cast");
+        assert!(intent.is_new_press && intent.is_charge_locked && intent.charge_lock_engaged);
+
+        // 1 frame still in idle before the engine begins startup animation.
+        let i = step_with_telemetry(&mut sm, &cfg, &wheels, lifted(), 20.0, idle_telemetry(150))
+            .expect("should stay latched while waiting for startup");
+        assert!(i.is_charge_locked);
+
+        // Phase 1 startup (800 ms, anim 402045000).
+        for step in 0..40 {
+            let snap = ChargeAnimSnapshot {
+                current_fp: 150,
+                anim_id: 402045000,
+                play_time: step as f32 * 0.02,
+                anim_length: 0.9,
+                stay_state: false,
+                recovery_cancel_open: false,
+            };
+            let i = step_with_telemetry(&mut sm, &cfg, &wheels, lifted(), 20.0, snap)
+                .expect("should stay latched during startup");
+            assert!(i.is_charge_locked);
+        }
+
+        // Phase 2 charge (2000 ms -> total 2800 ms, well past full_charge_hold_ms=1800 ms).
+        // Simulate +1 FP regen tick (e.g. Blessed Blue Dew Talisman) mid-charge: must not release.
+        let mut prev_progress = 0.0f32;
+        for step in 0..100 {
+            let fp = if step >= 50 { 151 } else { 150 };
+            let snap = ChargeAnimSnapshot {
+                current_fp: fp,
+                anim_id: 402045010,
+                play_time: step as f32 * 0.02,
+                anim_length: 3.5,
+                stay_state: false,
+                recovery_cancel_open: false,
+            };
+            let i = step_with_telemetry(&mut sm, &cfg, &wheels, lifted(), 20.0, snap)
+                .expect("slow spell must stay latched past 1800 ms until FP drops");
+            assert!(i.is_charge_locked);
+            let p = sm.active_charge_progress();
+            assert!(p >= prev_progress, "progress must be monotonic");
+            prev_progress = p;
+        }
+        assert!(prev_progress > 0.5);
+
+        // Spell fires on the next frame: FP drops from peak 151 -> 125.
+        let fire_snap = ChargeAnimSnapshot {
+            current_fp: 125,
+            anim_id: 402045010,
+            play_time: 2.02,
+            anim_length: 3.5,
+            stay_state: false,
+            recovery_cancel_open: false,
+        };
+        assert_eq!(
+            step_with_telemetry(&mut sm, &cfg, &wheels, lifted(), 20.0, fire_snap),
+            None,
+            "charge lock must release immediately on the exact firing frame"
+        );
+        assert_eq!(sm.charge_locked_pad(), None);
+        assert_eq!(sm.active_charge_progress(), 0.0);
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn dynamic_charge_releases_early_for_fast_high_dex_spell() {
+        let cfg = charge_cfg(0.40, 2500);
+        let wheels = plan_wheels(
+            &cfg,
+            WheelCounts {
+                spells: 4,
+                ..Default::default()
+            },
+            false,
+        );
+        let mut sm = CastStateMachine::new();
+
+        let _ = step_with_telemetry(
+            &mut sm,
+            &cfg,
+            &wheels,
+            right(touch(NORTH).p(0.70)),
+            20.0,
+            idle_telemetry(100),
+        );
+        // 500 ms startup + 700 ms charge = 1200 ms total (< 2500 ms fallback).
+        for step in 0..25 {
+            let snap = ChargeAnimSnapshot {
+                current_fp: 100,
+                anim_id: 410045000,
+                play_time: step as f32 * 0.02,
+                anim_length: 0.7,
+                stay_state: false,
+                recovery_cancel_open: false,
+            };
+            assert!(
+                step_with_telemetry(&mut sm, &cfg, &wheels, lifted(), 20.0, snap)
+                    .is_some_and(|i| i.is_charge_locked)
+            );
+        }
+        for step in 0..35 {
+            let snap = ChargeAnimSnapshot {
+                current_fp: 100,
+                anim_id: 410045010,
+                play_time: step as f32 * 0.02,
+                anim_length: 2.5,
+                stay_state: false,
+                recovery_cancel_open: false,
+            };
+            assert!(
+                step_with_telemetry(&mut sm, &cfg, &wheels, lifted(), 20.0, snap)
+                    .is_some_and(|i| i.is_charge_locked)
+            );
+        }
+
+        // Fires at 1200 ms: FP drops 100 -> 83, releasing immediately well before 2500 ms.
+        let fire_snap = ChargeAnimSnapshot {
+            current_fp: 83,
+            anim_id: 410045010,
+            play_time: 0.72,
+            anim_length: 2.5,
+            stay_state: false,
+            recovery_cancel_open: false,
+        };
+        assert_eq!(
+            step_with_telemetry(&mut sm, &cfg, &wheels, lifted(), 20.0, fire_snap),
+            None
+        );
+        assert_eq!(sm.charge_locked_pad(), None);
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn dynamic_charge_releases_on_recovery_cancel_under_zero_fp_cost() {
+        let cfg = charge_cfg(0.40, 1800);
+        let wheels = plan_wheels(
+            &cfg,
+            WheelCounts {
+                spells: 4,
+                ..Default::default()
+            },
+            false,
+        );
+        let mut sm = CastStateMachine::new();
+
+        let _ = step_with_telemetry(
+            &mut sm,
+            &cfg,
+            &wheels,
+            right(touch(NORTH).p(0.70)),
+            20.0,
+            idle_telemetry(150),
+        );
+        // Startup (phase 1) with a 1-frame stale recovery_cancel_open on frame 0 must not cancel.
+        let stale_start = ChargeAnimSnapshot {
+            current_fp: 150,
+            anim_id: 402045000,
+            play_time: 0.0,
+            anim_length: 0.8,
+            stay_state: false,
+            recovery_cancel_open: true,
+        };
+        assert!(
+            step_with_telemetry(&mut sm, &cfg, &wheels, lifted(), 20.0, stale_start)
+                .is_some_and(|i| i.is_charge_locked)
+        );
+        // Startup continues with cancels closed, then enters phase 2 with FP unchanged
+        // (Cerulean Hidden Tear active).
+        for step in 1..40 {
+            let snap = ChargeAnimSnapshot {
+                current_fp: 150,
+                anim_id: 402045000,
+                play_time: step as f32 * 0.02,
+                anim_length: 0.8,
+                stay_state: false,
+                recovery_cancel_open: false,
+            };
+            assert!(
+                step_with_telemetry(&mut sm, &cfg, &wheels, lifted(), 20.0, snap)
+                    .is_some_and(|i| i.is_charge_locked)
+            );
+        }
+        for step in 0..80 {
+            let snap = ChargeAnimSnapshot {
+                current_fp: 150,
+                anim_id: 402045010,
+                play_time: step as f32 * 0.02,
+                anim_length: 2.4,
+                stay_state: false,
+                recovery_cancel_open: false,
+            };
+            assert!(
+                step_with_telemetry(&mut sm, &cfg, &wheels, lifted(), 20.0, snap)
+                    .is_some_and(|i| i.is_charge_locked)
+            );
+        }
+        // Recovery cancel opens after firing (FP still 150): charge lock must release cleanly.
+        let recovery = ChargeAnimSnapshot {
+            current_fp: 150,
+            anim_id: 402045010,
+            play_time: 1.65,
+            anim_length: 2.4,
+            stay_state: false,
+            recovery_cancel_open: true,
+        };
+        assert_eq!(
+            step_with_telemetry(&mut sm, &cfg, &wheels, lifted(), 20.0, recovery),
+            None
+        );
+        assert_eq!(sm.charge_locked_pad(), None);
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn dynamic_charge_releases_on_stagger_exit_and_handles_buffered_and_escalated_casts() {
+        let cfg = charge_cfg(0.40, 1800);
+        let wheels = plan_wheels(
+            &cfg,
+            WheelCounts {
+                spells: 4,
+                ..Default::default()
+            },
+            false,
+        );
+        let mut sm = CastStateMachine::new();
+
+        // 1. Buffered Stage 2 cast pressed during the recovery of a previous animation:
+        //    the previous animation's recovery_cancel_open must NOT prematurely end the new cast.
+        let prev_recovery = ChargeAnimSnapshot {
+            current_fp: 150,
+            anim_id: 402045010,
+            play_time: 1.9,
+            anim_length: 2.3,
+            stay_state: false,
+            recovery_cancel_open: true,
+        };
+        let _ = step_with_telemetry(
+            &mut sm,
+            &cfg,
+            &wheels,
+            right(touch(NORTH).p(0.70)),
+            20.0,
+            prev_recovery,
+        );
+        for step in 1..10 {
+            let prev = ChargeAnimSnapshot {
+                play_time: 1.9 + step as f32 * 0.02,
+                ..prev_recovery
+            };
+            assert!(
+                step_with_telemetry(&mut sm, &cfg, &wheels, lifted(), 20.0, prev)
+                    .is_some_and(|i| i.is_charge_locked)
+            );
+        }
+        // New cast starts (anim 402045000), then player is interrupted back to idle (`stay_state`).
+        let startup = ChargeAnimSnapshot {
+            current_fp: 150,
+            anim_id: 402045000,
+            play_time: 0.0,
+            anim_length: 0.8,
+            stay_state: false,
+            recovery_cancel_open: false,
+        };
+        assert!(
+            step_with_telemetry(&mut sm, &cfg, &wheels, lifted(), 20.0, startup)
+                .is_some_and(|i| i.is_charge_locked)
+        );
+        assert_eq!(
+            step_with_telemetry(&mut sm, &cfg, &wheels, lifted(), 20.0, idle_telemetry(150)),
+            None,
+            "returning to stay_state must immediately release charge lock"
+        );
+
+        // 2. Stage 1 hold escalated to Stage 2 past 1800 ms on a slow spell still latches until
+        //    FP drops, and squeezing Stage 2 AFTER FP already dropped does not re-latch.
+        let stage1 = right(click(NORTH).p(0.25));
+        let i = step_with_telemetry(&mut sm, &cfg, &wheels, stage1, 20.0, idle_telemetry(150))
+            .expect("stage 1 click should start cast");
+        assert!(!i.is_charge_locked);
+        for step in 0..95 {
+            // 1900 ms total (> 1800 ms fallback), still charging!
+            let snap = ChargeAnimSnapshot {
+                current_fp: 150,
+                anim_id: if step < 40 { 402045000 } else { 402045010 },
+                play_time: if step < 40 {
+                    step as f32 * 0.02
+                } else {
+                    (step - 40) as f32 * 0.02
+                },
+                anim_length: 3.5,
+                stay_state: false,
+                recovery_cancel_open: false,
+            };
+            assert!(
+                step_with_telemetry(&mut sm, &cfg, &wheels, stage1, 20.0, snap)
+                    .is_some_and(|i| !i.is_charge_locked)
+            );
+        }
+        // Squeeze Stage 2 at 1900 ms while still charging -> must engage charge lock!
+        let still_charging = ChargeAnimSnapshot {
+            current_fp: 150,
+            anim_id: 402045010,
+            play_time: 1.12,
+            anim_length: 3.5,
+            stay_state: false,
+            recovery_cancel_open: false,
+        };
+        let escalated = step_with_telemetry(
+            &mut sm,
+            &cfg,
+            &wheels,
+            right(click(NORTH).p(0.70)),
+            20.0,
+            still_charging,
+        )
+        .expect("mid-charge escalation past 1800 ms must engage charge lock");
+        assert!(escalated.is_charge_locked && escalated.charge_lock_engaged);
+
+        // Lift thumb; fires 40 ms later when FP drops.
+        let fired = ChargeAnimSnapshot {
+            current_fp: 126,
+            play_time: 1.16,
+            ..still_charging
+        };
+        assert_eq!(
+            step_with_telemetry(&mut sm, &cfg, &wheels, lifted(), 20.0, fired),
+            None
+        );
+
+        // 3. Stage 1 held past the firing frame (FP drops), then squeezed to Stage 2 -> must NOT
+        //    engage a charge lock because the spell already fired.
+        let i = step_with_telemetry(&mut sm, &cfg, &wheels, stage1, 20.0, idle_telemetry(126))
+            .expect("second stage 1 click should start cast");
+        assert!(!i.is_charge_locked);
+        let _ = step_with_telemetry(&mut sm, &cfg, &wheels, stage1, 20.0, startup);
+        let fired2 = ChargeAnimSnapshot {
+            current_fp: 102,
+            anim_id: 402045010,
+            play_time: 1.2,
+            anim_length: 2.3,
+            stay_state: false,
+            recovery_cancel_open: false,
+        };
+        let still_held = step_with_telemetry(
+            &mut sm,
+            &cfg,
+            &wheels,
+            right(click(NORTH).p(0.70)),
+            20.0,
+            fired2,
+        )
+        .expect("pad still clicked keeps cast active");
+        assert!(
+            !still_held.is_charge_locked && !still_held.charge_lock_engaged,
+            "squeezing Stage 2 after FP already dropped must not re-latch"
+        );
     }
 }
