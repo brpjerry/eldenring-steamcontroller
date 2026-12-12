@@ -12,9 +12,9 @@
 //!   `IDXGISwapChain3::SetColorSpace1`.
 //! - Encodes sRGB UI colors and uploaded icon textures into BT.2020 ST.2084 PQ (or linear scRGB)
 //!   scaled to a configurable paper-white brightness (`hdr_paper_white_nits`, default `200` nits).
-//! - Uploads PQ icon textures once at [`MAX_HDR_PAPER_WHITE_NITS`] and adjusts live icon
-//!   brightness through vertex tinting so dragging the brightness slider never re-uploads GPU
-//!   textures.
+//! - Encodes PQ icon textures once per DX12 `TextureHeap` lifetime at the active paper-white
+//!   luminance so highlights and dark linework sit on the exact ST.2084 curve without leaking
+//!   staging buffers on slider edits, and scales downward live through vertex tinting.
 
 use std::time::Duration;
 
@@ -22,9 +22,7 @@ use std::time::Duration;
 pub const DEFAULT_HDR_PAPER_WHITE_NITS: f32 = 200.0;
 /// Minimum configurable HDR UI paper-white luminance (in nits).
 pub const MIN_HDR_PAPER_WHITE_NITS: f32 = 80.0;
-/// Maximum configurable HDR UI paper-white luminance (in nits). Also used as the reference
-/// luminance for uploaded PQ icon textures so any slider value in `[MIN, MAX]` scales cleanly via
-/// vertex tinting without re-uploading textures.
+/// Maximum configurable HDR UI paper-white luminance (in nits).
 pub const MAX_HDR_PAPER_WHITE_NITS: f32 = 600.0;
 /// Maximum time [`format_probed`] delays icon uploads while waiting for the first visible
 /// swapchain probe before failing open to the current (default SDR) mode.
@@ -81,6 +79,14 @@ impl Default for ColorOutput {
     }
 }
 
+fn sanitize_paper_white_nits(nits: f32) -> f32 {
+    if nits.is_nan() {
+        DEFAULT_HDR_PAPER_WHITE_NITS
+    } else {
+        nits.clamp(MIN_HDR_PAPER_WHITE_NITS, MAX_HDR_PAPER_WHITE_NITS)
+    }
+}
+
 impl ColorOutput {
     pub const fn sdr() -> Self {
         Self {
@@ -90,14 +96,9 @@ impl ColorOutput {
     }
 
     pub fn new(mode: HdrOutputMode, paper_white_nits: f32) -> Self {
-        let clamped = if paper_white_nits.is_nan() {
-            DEFAULT_HDR_PAPER_WHITE_NITS
-        } else {
-            paper_white_nits.clamp(MIN_HDR_PAPER_WHITE_NITS, MAX_HDR_PAPER_WHITE_NITS)
-        };
         Self {
             mode,
-            paper_white_nits: clamped,
+            paper_white_nits: sanitize_paper_white_nits(paper_white_nits),
         }
     }
 
@@ -117,15 +118,19 @@ impl ColorOutput {
     }
 
     /// Converts an sRGB icon tint `[r, g, b, a]` into the vertex multiplier to pass to
-    /// `add_image(...).col(...)` for an icon texture uploaded via [`encode_icon_rgba8`].
-    pub fn icon_tint(self, srgb_tint: [f32; 4]) -> [f32; 4] {
+    /// `add_image(...).col(...)` for an icon texture uploaded via [`encode_icon_rgba8`] at
+    /// `uploaded_pq_nits` (ignored outside [`HdrOutputMode::Hdr10Pq`]).
+    pub fn icon_tint(self, srgb_tint: [f32; 4], uploaded_pq_nits: f32) -> [f32; 4] {
         match self.mode {
             HdrOutputMode::Sdr => srgb_tint,
             HdrOutputMode::Hdr10Pq => {
-                // Uploaded PQ icons are encoded at `MAX_HDR_PAPER_WHITE_NITS`. Scale down in PQ
-                // space at a representative icon highlight luminance so both `paper_white_nits`
-                // and dimming/hover tints map accurately into `[0.0, 1.0]`.
-                let ref_src = PQ_TINT_REF_LUMINANCE * (MAX_HDR_PAPER_WHITE_NITS / PQ_MAX_NITS);
+                // Uploaded PQ icons are encoded at `uploaded_pq_nits` (locked per `TextureHeap`
+                // lifetime, so matching `self.paper_white_nits` makes a neutral `[1, 1, 1]` tint
+                // evaluate to exact `1.0` with zero PQ tone distortion). Lowering the brightness
+                // slider scales down live in PQ space relative to `uploaded_pq_nits`; raising
+                // above `uploaded_pq_nits` clamps at `1.0` until the next renderer reset.
+                let src_nits = sanitize_paper_white_nits(uploaded_pq_nits);
+                let ref_src = PQ_TINT_REF_LUMINANCE * (src_nits / PQ_MAX_NITS);
                 let ref_dst = PQ_TINT_REF_LUMINANCE * (self.paper_white_nits / PQ_MAX_NITS);
                 let denom = linear_to_pq(ref_src).max(1e-6);
                 let scale = |ch: f32| {
@@ -152,6 +157,61 @@ impl ColorOutput {
                     srgb_tint[3],
                 ]
             }
+        }
+    }
+}
+
+/// Tracks the paper-white luminance baked into uploaded HDR10 PQ icon textures for the current
+/// DX12 `TextureHeap` lifetime.
+///
+/// Tracks the live `hdr_paper_white_nits` setting until the first PQ icon uploads into the heap,
+/// then keeps `uploaded_nits` fixed until the next real renderer reset (`on_reset`), avoiding
+/// duplicate `load_texture` calls into a live `hudhook` heap (which cannot free textures or
+/// staging buffers).
+#[derive(Debug, Clone, Copy)]
+pub struct PqIconBrightness {
+    uploaded_nits: f32,
+    has_uploaded: bool,
+}
+
+impl Default for PqIconBrightness {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PqIconBrightness {
+    pub const fn new() -> Self {
+        Self {
+            uploaded_nits: DEFAULT_HDR_PAPER_WHITE_NITS,
+            has_uploaded: false,
+        }
+    }
+
+    /// Paper-white luminance (nits) that currently uploaded PQ icon textures are encoded at.
+    pub const fn uploaded_nits(&self) -> f32 {
+        self.uploaded_nits
+    }
+
+    /// Marks that at least one GPU icon texture has been uploaded at [`Self::uploaded_nits`].
+    pub fn mark_uploaded(&mut self) {
+        self.has_uploaded = true;
+    }
+
+    /// Clears upload tracking after a real swapchain/device reset or HDR mode change.
+    pub fn on_reset(&mut self) {
+        self.has_uploaded = false;
+    }
+
+    /// Updates the encoding luminance before any PQ icon has been uploaded into the current heap;
+    /// once locked by [`Self::mark_uploaded`], `uploaded_nits()` stays fixed until [`Self::on_reset`].
+    pub fn sync(&mut self, mode: HdrOutputMode, desired_nits: f32) {
+        let desired = sanitize_paper_white_nits(desired_nits);
+        if mode != HdrOutputMode::Hdr10Pq {
+            self.uploaded_nits = desired;
+            self.has_uploaded = false;
+        } else if !self.has_uploaded {
+            self.uploaded_nits = desired;
         }
     }
 }
@@ -189,6 +249,16 @@ pub fn srgb_to_linear(c: f32) -> f32 {
         c / 12.92
     } else {
         ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// IEC 61966-2-1 sRGB OETF: converts one linear light channel in `[0, 1]` back to sRGB `[0, 1]`.
+pub fn linear_to_srgb(c: f32) -> f32 {
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.003_130_8 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
     }
 }
 
@@ -248,11 +318,16 @@ fn encode_srgb_to_scrgb(srgb: [f32; 3], paper_white_nits: f32) -> [f32; 3] {
 /// Encodes an sRGB RGBA8 icon buffer for GPU upload under `mode`.
 ///
 /// - [`HdrOutputMode::Sdr`]: copies bytes unchanged.
-/// - [`HdrOutputMode::Hdr10Pq`]: encodes pixels into BT.2020 ST.2084 PQ at
-///   [`MAX_HDR_PAPER_WHITE_NITS`] so live `hdr_paper_white_nits` slider edits work through
-///   [`ColorOutput::icon_tint`] without re-uploading GPU textures.
+/// - [`HdrOutputMode::Hdr10Pq`]: encodes pixels into BT.2020 ST.2084 PQ directly at
+///   `paper_white_nits` so dark details and highlights preserve exact ST.2084 contrast without
+///   multiplicative PQ tone lift.
 /// - [`HdrOutputMode::ScRgb`]: converts sRGB channels to linear BT.709 (preserving alpha).
-pub fn encode_icon_rgba8(srgb_rgba: &[u8], mode: HdrOutputMode, out: &mut Vec<u8>) {
+pub fn encode_icon_rgba8(
+    srgb_rgba: &[u8],
+    mode: HdrOutputMode,
+    paper_white_nits: f32,
+    out: &mut Vec<u8>,
+) {
     out.clear();
     if mode == HdrOutputMode::Sdr {
         out.extend_from_slice(srgb_rgba);
@@ -265,7 +340,7 @@ pub fn encode_icon_rgba8(srgb_rgba: &[u8], mode: HdrOutputMode, out: &mut Vec<u8
     }
 
     out.reserve(srgb_rgba.len());
-    let pq_scale = MAX_HDR_PAPER_WHITE_NITS / PQ_MAX_NITS;
+    let pq_scale = sanitize_paper_white_nits(paper_white_nits) / PQ_MAX_NITS;
     for px in srgb_rgba.as_chunks::<4>().0 {
         let lin709 = [
             lut[px[0] as usize],
@@ -744,7 +819,10 @@ mod tests {
     fn sdr_output_is_identity_and_hdr10_scales_white_to_paper_white_nits() {
         let sample = [0.90, 0.77, 0.45, 0.85];
         assert_eq!(ColorOutput::sdr().encode_rgba(sample), sample);
-        assert_eq!(ColorOutput::sdr().icon_tint(sample), sample);
+        assert_eq!(
+            ColorOutput::sdr().icon_tint(sample, DEFAULT_HDR_PAPER_WHITE_NITS),
+            sample
+        );
 
         let hdr200 = ColorOutput::new(HdrOutputMode::Hdr10Pq, 200.0);
         let white200 = hdr200.encode_rgba([1.0, 1.0, 1.0, 0.75]);
@@ -757,6 +835,12 @@ mod tests {
         let white400 = hdr400.encode_rgb([1.0, 1.0, 1.0]);
         assert!(white400[0] > white200[0]);
         assert!(white400[0] < 0.70);
+
+        // sRGB EOTF / OETF round-trips every 8-bit code value exactly.
+        for v in 0..=255u8 {
+            let rt = (linear_to_srgb(srgb_to_linear(v as f32 / 255.0)) * 255.0).round() as u8;
+            assert_eq!(rt, v, "sRGB round-trip mismatch at {v}");
+        }
     }
 
     // Bugs caught: 0, False positives: 0
@@ -764,28 +848,55 @@ mod tests {
     fn hdr10_icon_encoding_and_tint_stay_in_bounds_and_preserve_alpha() {
         let srgb_pixels = [255, 255, 255, 200, 0, 0, 0, 0, 230, 196, 115, 255];
         let mut encoded = Vec::new();
-        encode_icon_rgba8(&srgb_pixels, HdrOutputMode::Sdr, &mut encoded);
+        encode_icon_rgba8(&srgb_pixels, HdrOutputMode::Sdr, 200.0, &mut encoded);
         assert_eq!(encoded, srgb_pixels);
 
-        encode_icon_rgba8(&srgb_pixels, HdrOutputMode::Hdr10Pq, &mut encoded);
+        // Encoding directly at 200 nits maps pure white near PQ(200/10000) ~= 0.5791 (~148/255).
+        encode_icon_rgba8(&srgb_pixels, HdrOutputMode::Hdr10Pq, 200.0, &mut encoded);
         assert_eq!(encoded.len(), srgb_pixels.len());
-        // Alpha bytes are preserved verbatim.
         assert_eq!([encoded[3], encoded[7], encoded[11]], [200, 0, 255]);
-        // Pure white at MAX_HDR_PAPER_WHITE_NITS (600 nits) maps near PQ(0.06) ~= 0.692 (~176/255).
-        let expected_white = (linear_to_pq(MAX_HDR_PAPER_WHITE_NITS / PQ_MAX_NITS) * 255.0).round();
+        let expected_white = (linear_to_pq(200.0 / PQ_MAX_NITS) * 255.0).round();
         assert!((encoded[0] as f32 - expected_white).abs() <= 1.0);
         assert_eq!(&encoded[4..8], &[0, 0, 0, 0]);
 
-        // Icon tint multipliers stay in [0, 1], increase with paper white, and dim unusable icons.
+        // Neutral tint at matching uploaded nits is exact 1.0 (zero PQ shadow lift); dimming
+        // downward and unusable tints scale below 1.0 while preserving alpha.
         let hdr200 = ColorOutput::new(HdrOutputMode::Hdr10Pq, 200.0);
-        let hdr600 = ColorOutput::new(HdrOutputMode::Hdr10Pq, MAX_HDR_PAPER_WHITE_NITS);
-        let full600 = hdr600.icon_tint([1.0, 1.0, 1.0, 0.9]);
-        let full200 = hdr200.icon_tint([1.0, 1.0, 1.0, 0.9]);
-        let dim200 = hdr200.icon_tint([0.36, 0.34, 0.35, 0.46]);
-        assert_close(full600[0], 1.0, 1e-5);
-        assert!(full200[0] > dim200[0] && full200[0] < full600[0]);
-        assert!(dim200[0] > 0.0 && dim200[0] < 0.7);
+        let exact200 = hdr200.icon_tint([1.0, 1.0, 1.0, 0.9], 200.0);
+        let preview_from_600 = hdr200.icon_tint([1.0, 1.0, 1.0, 0.9], MAX_HDR_PAPER_WHITE_NITS);
+        let dim200 = hdr200.icon_tint([0.36, 0.34, 0.35, 0.46], 200.0);
+        assert_close(exact200[0], 1.0, 1e-5);
+        assert_close(exact200[1], 1.0, 1e-5);
+        assert_close(exact200[2], 1.0, 1e-5);
+        assert_close(exact200[3], 0.9, 1e-6);
+        assert!(preview_from_600[0] > dim200[0] && preview_from_600[0] < exact200[0]);
+        assert!(dim200[0] > 0.0 && dim200[0] < 0.8);
         assert_close(dim200[3], 0.46, 1e-6);
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn pq_icon_brightness_locks_encoding_nits_per_heap_lifetime_and_updates_on_reset() {
+        let mut tracker = PqIconBrightness::new();
+
+        // Before first upload into a heap, tracks live setting (clamped/sanitized).
+        tracker.sync(HdrOutputMode::Hdr10Pq, 250.0);
+        assert_close(tracker.uploaded_nits(), 250.0, 1e-5);
+        tracker.sync(HdrOutputMode::Hdr10Pq, 320.0);
+        assert_close(tracker.uploaded_nits(), 320.0, 1e-5);
+
+        // Once icons upload into the live heap, slider changes keep `uploaded_nits` fixed so
+        // `IconTextureManager` never leaks duplicate textures into the active heap.
+        tracker.mark_uploaded();
+        tracker.sync(HdrOutputMode::Hdr10Pq, 450.0);
+        assert_close(tracker.uploaded_nits(), 320.0, 1e-5);
+        tracker.sync(HdrOutputMode::Hdr10Pq, 120.0);
+        assert_close(tracker.uploaded_nits(), 320.0, 1e-5);
+
+        // After a real renderer reset (new heap), the new setting takes effect on the next sync.
+        tracker.on_reset();
+        tracker.sync(HdrOutputMode::Hdr10Pq, 450.0);
+        assert_close(tracker.uploaded_nits(), 450.0, 1e-5);
     }
 
     // Bugs caught: 0, False positives: 0
@@ -804,7 +915,7 @@ mod tests {
         assert_close(enc200[2], 1.0, 1e-6);
         assert_close(enc200[3], 0.7, 1e-6);
 
-        let tint = scrgb200.icon_tint([0.5, 1.0, 0.0, 0.4]);
+        let tint = scrgb200.icon_tint([0.5, 1.0, 0.0, 0.4], 200.0);
         assert_close(tint[0], srgb_to_linear(0.5), 1e-6);
         assert_close(tint[1], 1.0, 1e-6);
         assert_close(tint[2], 0.0, 1e-6);
@@ -812,7 +923,7 @@ mod tests {
 
         let srgb_pixels = [128, 255, 0, 180];
         let mut encoded = Vec::new();
-        encode_icon_rgba8(&srgb_pixels, HdrOutputMode::ScRgb, &mut encoded);
+        encode_icon_rgba8(&srgb_pixels, HdrOutputMode::ScRgb, 200.0, &mut encoded);
         let expected_mid = (srgb_to_linear(128.0 / 255.0) * 255.0).round() as u8;
         assert_eq!(encoded, [expected_mid, 255, 0, 180]);
     }
