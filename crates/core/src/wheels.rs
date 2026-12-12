@@ -219,6 +219,18 @@ where
     }
 }
 
+/// Returns whether at least one pad currently owns an active (non-fallback) wheel for `category`.
+/// Used to stand down `lock_slot1_default_spell` / `lock_slot1_default_consumable` (and switch
+/// `HeavySlot2Controller` to its own save/restore path) while every pad assigned to that category
+/// is currently in fallback.
+pub fn has_active_wheel_category(wheels: &PerPad<Option<PadWheel>>, category: PadCategory) -> bool {
+    PadSide::BOTH.into_iter().any(|side| {
+        wheels[side]
+            .as_ref()
+            .is_some_and(|w| w.category == category)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

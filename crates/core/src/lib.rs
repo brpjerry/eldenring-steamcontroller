@@ -28,11 +28,12 @@ pub use roles::{
     preferred_pad_for_category,
 };
 pub use state::{
-    CastIntent, CastStateMachine, ChargeAnimSnapshot, FrameHapticInput, HeavySlot2Controller,
-    HeavySlot2Input, MAX_FULL_CHARGE_HOLD_MS, MAX_PRESSURE, MIN_FULL_CHARGE_HOLD_MS,
-    PadActionTarget, PadFallbackAction, PadFallbackController, PadFallbackInput, PadRuntimeState,
-    PadSample, Slot1LockController, Slot1LockInput, SprintDodgeAction, SprintDodgeController,
-    SprintDodgeInput, SprintState, StateConfig, StepInput, TouchpadState, select_frame_haptic,
+    CastIntent, CastStateMachine, ChargeAnimSnapshot, DPadBits, FrameHapticInput,
+    HeavySlot2Controller, HeavySlot2Input, MAX_FULL_CHARGE_HOLD_MS, MAX_PRESSURE,
+    MIN_FULL_CHARGE_HOLD_MS, PadActionTarget, PadFallbackAction, PadFallbackController,
+    PadFallbackInput, PadRuntimeState, PadSample, Slot1LockController, Slot1LockInput,
+    SprintDodgeAction, SprintDodgeController, SprintDodgeInput, SprintState, StateConfig,
+    StepInput, TouchpadState, select_frame_haptic,
 };
 pub use triton::{
     BackPaddle, BackPaddles, DEFAULT_HAPTIC_STRENGTH, HapticEvent, PID_STEAM_DECK, PID_TRITON_PUCK,
@@ -43,6 +44,7 @@ pub use triton::{
 pub use wheels::{
     DEFAULT_HARDSWAP_MAX_WEAPONS, DEFAULT_PRIMARY_PAD_MAX_HARDSWAPS, MAX_HARDSWAP_WEAPONS,
     MAX_PRIMARY_PAD_CONSUMABLES, MAX_PRIMARY_PAD_SPELLS, PadWheel, WeaponInventoryCandidate,
-    WheelCounts, is_pad_wheel_available, plan_wheels, select_hardswap_weapons,
+    WheelCounts, has_active_wheel_category, is_pad_wheel_available, plan_wheels,
+    select_hardswap_weapons,
 };
 pub use zones::{ZoneGeometry, dynamic_zones};

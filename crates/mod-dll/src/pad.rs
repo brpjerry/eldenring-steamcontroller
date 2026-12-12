@@ -2,19 +2,64 @@
 //! virtual inputs behind them, pressing, releasing and raw-polling those, and keeping mouse
 //! input away from the game while the settings panel is open.
 
+use eldenring::DLMap;
 use eldenring::cs::{CSMenuManImp, CSMouseMan, CSPad, UserInputKey};
-use eldenring::fd4::{FD4PadManager, InputType};
+use eldenring::fd4::{FD4PadManager, InputType, InputTypeGroup};
 use fromsoftware_shared::FromStatic;
 
 use crate::state::{MOUSE_BUTTON_CODE_BASE, mouse_button_index};
 
-/// The bindings of `key` the game would poll right now, as `(virtual input index, type)`: the
+/// Shared raw `CSPad` key codes for one D-pad direction across both `CSInGamePad` (gameplay
+/// weapon switches and pouch) and `CSMenuViewerPad` (HUD spell/item cycling and menu navigation),
+/// resolved dynamically through each pad's own `input_type_group` / `CSKeyAssign`.
+#[derive(Debug, Clone, Copy)]
+pub struct DPadRawKeys {
+    pub held: i32,
+    pub tap: i32,
+    pub long_hold: Option<i32>,
+    pub menu_edge: i32,
+    pub menu_repeat: i32,
+}
+
+pub const DPAD_UP_KEYS: DPadRawKeys = DPadRawKeys {
+    held: 252,
+    tap: 253,
+    long_hold: Some(255),
+    menu_edge: 305,
+    menu_repeat: 306,
+};
+pub const DPAD_DOWN_KEYS: DPadRawKeys = DPadRawKeys {
+    held: 256,
+    tap: 257,
+    long_hold: Some(259),
+    menu_edge: 309,
+    menu_repeat: 310,
+};
+pub const DPAD_RIGHT_KEYS: DPadRawKeys = DPadRawKeys {
+    held: 260,
+    tap: 261,
+    long_hold: None,
+    menu_edge: 313,
+    menu_repeat: 314,
+};
+pub const DPAD_LEFT_KEYS: DPadRawKeys = DPadRawKeys {
+    held: 264,
+    tap: 265,
+    long_hold: None,
+    menu_edge: 317,
+    menu_repeat: 318,
+};
+
+/// The bindings of `raw_key` the game would poll right now, as `(virtual input index, type)`: the
 /// enabled ones (`state_1 && !state_2`) that have a non-negative virtual input index.
-fn active_bindings(pad: &CSPad, key: UserInputKey) -> impl Iterator<Item = (i32, InputType)> {
+fn active_raw_bindings(pad: &CSPad, raw_key: i32) -> impl Iterator<Item = (i32, InputType)> {
     let check_map = unsafe { pad.input_code_check.as_ref() };
     let key_assign = unsafe { pad.key_assign.as_ref() };
-    unsafe { pad.input_type_group.as_ref() }
-        .find(&key)
+    // SAFETY: `UserInputKey` is `#[repr(i32)]` and `DLMap` is keyed by that raw `i32` code.
+    let raw_group_map =
+        unsafe { &*(pad.input_type_group.as_ptr() as *const DLMap<i32, InputTypeGroup>) };
+    raw_group_map
+        .find(&raw_key)
         .into_iter()
         .flat_map(|group| group.iter())
         .filter_map(move |(mapped_input, input_type)| {
@@ -25,6 +70,11 @@ fn active_bindings(pad: &CSPad, key: UserInputKey) -> impl Iterator<Item = (i32,
             let vidx = key_assign.get_virtual_input_index(mapped_input)?;
             (vidx >= 0).then_some((vidx, input_type))
         })
+}
+
+/// The bindings of `key` the game would poll right now, as `(virtual input index, type)`.
+fn active_bindings(pad: &CSPad, key: UserInputKey) -> impl Iterator<Item = (i32, InputType)> {
+    active_raw_bindings(pad, key as i32)
 }
 
 /// How many digital inputs the pad's virtual multi device holds.
@@ -43,13 +93,13 @@ fn mouse_button_of(pad: &CSPad, vidx: i32) -> Option<usize> {
         .and_then(mouse_button_index)
 }
 
-/// The virtual digital input to press for `key`: its first active key-down binding, preferring
-/// one that is not bound to the mouse.
-pub fn resolve_digital_vidx(pad: &CSPad, key: UserInputKey) -> Option<i32> {
+/// The virtual digital input to press for `raw_key`: its first active key-down binding,
+/// preferring one that is not bound to the mouse.
+pub fn resolve_raw_digital_vidx(pad: &CSPad, raw_key: i32) -> Option<i32> {
     let key_assign = unsafe { pad.key_assign.as_ref() };
     let bit_cap = digital_bit_capacity(pad);
     let mut mouse_bound = None;
-    for (vidx, input_type) in active_bindings(pad, key) {
+    for (vidx, input_type) in active_raw_bindings(pad, raw_key) {
         if input_type != InputType::AreKeysDown || vidx as usize >= bit_cap {
             continue;
         }
@@ -64,6 +114,12 @@ pub fn resolve_digital_vidx(pad: &CSPad, key: UserInputKey) -> Option<i32> {
         mouse_bound = mouse_bound.or(Some(vidx));
     }
     mouse_bound
+}
+
+/// The virtual digital input to press for `key`: its first active key-down binding, preferring
+/// one that is not bound to the mouse.
+pub fn resolve_digital_vidx(pad: &CSPad, key: UserInputKey) -> Option<i32> {
+    resolve_raw_digital_vidx(pad, key as i32)
 }
 
 /// Reads the live physical digital state of `key` directly from `virtual_multi_device`,
@@ -89,14 +145,19 @@ pub fn poll_raw_digital_key(pad: &CSPad, key: UserInputKey) -> bool {
     })
 }
 
-/// Presses `key` on `pad` for this frame. False when the key has no usable binding.
-pub fn inject_digital_key(pad: &mut CSPad, key: UserInputKey) -> bool {
-    let Some(vidx) = resolve_digital_vidx(pad, key) else {
+/// Presses `raw_key` on `pad` for this frame. False when the key has no usable binding.
+pub fn inject_raw_digital_key(pad: &mut CSPad, raw_key: i32) -> bool {
+    let Some(vidx) = resolve_raw_digital_vidx(pad, raw_key) else {
         return false;
     };
     let multi_device = unsafe { pad.pad_device.as_mut().virtual_multi_device.as_mut() };
     multi_device.set_virtual_digital_state(vidx as usize, true);
     true
+}
+
+/// Presses `key` on `pad` for this frame. False when the key has no usable binding.
+pub fn inject_digital_key(pad: &mut CSPad, key: UserInputKey) -> bool {
+    inject_raw_digital_key(pad, key as i32)
 }
 
 /// Writes a non-negative analog deflection (`0.0..=1.0`) to `key`'s active stick binding on `pad`

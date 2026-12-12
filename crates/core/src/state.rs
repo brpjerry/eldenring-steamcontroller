@@ -402,15 +402,18 @@ pub struct FrameHapticInput {
     pub intent: Option<CastIntent>,
     pub cast_succeeded: bool,
     pub cast_blocked: bool,
-    /// Pad whose hover tick wins when both pads cross a zone on the same frame.
+    /// Pad whose hover tick or fallback D-pad click wins when both pads fire on the same frame.
     pub primary_pad: PadSide,
+    /// Per-pad flag: `true` on frames where a D-pad fallback press (or long-hold) fires.
+    pub fallback_dpad_pressed: PerPad<bool>,
     pub zone_crossed: PerPad<bool>,
     pub haptics_enabled: bool,
     pub hover_ticks_enabled: bool,
 }
 
 /// Selects at most one `(pad, HapticEvent)` cue for a game frame so cast clicks, Stage 2
-/// charge locks, blocked-cast cues, and zone-crossing ticks never double-fire or overlap.
+/// charge locks, blocked-cast cues, fallback D-pad clicks, and zone-crossing ticks never
+/// double-fire or overlap.
 pub fn select_frame_haptic(input: FrameHapticInput) -> Option<(PadSide, HapticEvent)> {
     if !input.haptics_enabled {
         return None;
@@ -427,10 +430,16 @@ pub fn select_frame_haptic(input: FrameHapticInput) -> Option<(PadSide, HapticEv
         } else if input.cast_blocked && intent.is_new_press {
             return Some((intent.source_pad, HapticEvent::BlockedSoft));
         }
-        return None;
     }
 
-    if !input.hover_ticks_enabled {
+    if let Some(pad) = [input.primary_pad, input.primary_pad.other()]
+        .into_iter()
+        .find(|&pad| input.fallback_dpad_pressed[pad])
+    {
+        return Some((pad, HapticEvent::CastClick));
+    }
+
+    if input.intent.is_some() || !input.hover_ticks_enabled {
         return None;
     }
 
@@ -1844,6 +1853,13 @@ impl SprintDodgeController {
 const FALLBACK_STICK_DEADZONE: f32 = 0.12;
 /// Radial deadzone for D-pad fallback emulation (`0..1`).
 const FALLBACK_DPAD_DEADZONE: f32 = 0.25;
+/// Initial hold delay (ms) before menu D-pad auto-repeat starts (matches Elden Ring's ~200 ms).
+const FALLBACK_DPAD_REPEAT_DELAY_MS: f32 = 200.0;
+/// Cadence (ms) between menu D-pad auto-repeat pulses while held (matches Elden Ring's ~67 ms).
+const FALLBACK_DPAD_REPEAT_INTERVAL_MS: f32 = 67.0;
+/// Continuous hold duration (ms) before D-pad Up/Down fallback triggers Elden Ring's
+/// long-hold jump-to-Slot-1 input (matches Elden Ring's ~500 ms).
+const FALLBACK_DPAD_LONG_HOLD_MS: f32 = 500.0;
 
 /// Per-frame inputs for [`PadFallbackController::step`].
 #[derive(Debug, Clone, Copy)]
@@ -1857,6 +1873,9 @@ pub struct PadFallbackInput<'a> {
     pub fallback_active: PerPad<bool>,
     /// True while gameplay pad polling is active and the settings panel is closed.
     pub actions_enabled: bool,
+    /// Frame delta time in milliseconds (used for menu auto-repeat and D-pad Up/Down long-hold
+    /// jump-to-Slot-1).
+    pub dt_ms: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1867,6 +1886,27 @@ enum DPadDirection {
     Right,
 }
 
+/// Cardinal boolean flags for one D-pad signal layer (held, 1-frame tap, menu repeat, or
+/// long-hold).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DPadBits {
+    pub up: bool,
+    pub down: bool,
+    pub left: bool,
+    pub right: bool,
+}
+
+impl DPadBits {
+    fn set(&mut self, dir: DPadDirection) {
+        match dir {
+            DPadDirection::Up => self.up = true,
+            DPadDirection::Down => self.down = true,
+            DPadDirection::Left => self.left = true,
+            DPadDirection::Right => self.right = true,
+        }
+    }
+}
+
 /// Virtual stick and D-pad outputs to inject for the current frame from fallback touchpads.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct PadFallbackAction {
@@ -1874,10 +1914,20 @@ pub struct PadFallbackAction {
     pub left_stick: [f32; 2],
     /// Emulated Right Stick `(x, y)` in `-1.0..=1.0` (`+x` = Right, `+y` = Up).
     pub right_stick: [f32; 2],
+    /// Held D-pad levels (including the minimum pulse tail on fast taps).
     pub dpad_up: bool,
     pub dpad_down: bool,
     pub dpad_left: bool,
     pub dpad_right: bool,
+    /// Single-frame rising-edge tap pulses for gameplay switching and menu press edges.
+    pub dpad_tap: DPadBits,
+    /// Single-frame menu repeat pulses (initial press plus auto-repeat while held).
+    pub dpad_repeat: DPadBits,
+    /// Single-frame long-hold pulses (`up` / `down` jump-to-Slot-1 at 500 ms).
+    pub dpad_long_hold: DPadBits,
+    /// Per-pad flag: `true` on frames where a D-pad fallback press (or long-hold) fires and
+    /// should emit a click haptic on that pad.
+    pub dpad_pressed: PerPad<bool>,
 }
 
 impl PadFallbackAction {
@@ -1895,17 +1945,37 @@ pub struct PadFallbackController {
     suppressed_until_lift: PerPad<bool>,
     dpad_clicked: PerPad<bool>,
     dpad_pulse: PerPad<Option<(DPadDirection, u8)>>,
+    dpad_hold_dir: PerPad<Option<DPadDirection>>,
+    dpad_hold_ms: PerPad<f32>,
+    dpad_next_repeat_ms: PerPad<f32>,
+    dpad_long_hold_fired: PerPad<bool>,
 }
 
 impl PadFallbackController {
+    fn reset_dpad_hold(&mut self, side: PadSide) {
+        self.dpad_hold_dir[side] = None;
+        self.dpad_hold_ms[side] = 0.0;
+        self.dpad_next_repeat_ms[side] = 0.0;
+        self.dpad_long_hold_fired[side] = false;
+    }
+
+    fn reset_all_dpad_state(&mut self) {
+        self.dpad_clicked = PerPad::default();
+        self.dpad_pulse = PerPad::default();
+        self.dpad_hold_dir = PerPad::default();
+        self.dpad_hold_ms = PerPad::default();
+        self.dpad_next_repeat_ms = PerPad::default();
+        self.dpad_long_hold_fired = PerPad::default();
+    }
+
     pub fn step(&mut self, input: PadFallbackInput<'_>) -> PadFallbackAction {
+        let dt_ms = sanitize_dt(input.dt_ms);
         if input.samples.is_empty() {
             self.suppressed_until_lift = PerPad {
                 left: true,
                 right: true,
             };
-            self.dpad_clicked = PerPad::default();
-            self.dpad_pulse = PerPad::default();
+            self.reset_all_dpad_state();
             return PadFallbackAction::default();
         }
 
@@ -1926,8 +1996,7 @@ impl PadFallbackController {
                     left: true,
                     right: true,
                 };
-                self.dpad_clicked = PerPad::default();
-                self.dpad_pulse = PerPad::default();
+                self.reset_all_dpad_state();
                 latest_stick_sample = PerPad::default();
                 frame_dpad = PerPad::default();
                 dpad_rising = PerPad::default();
@@ -1947,6 +2016,7 @@ impl PadFallbackController {
                     self.suppressed_until_lift[side] = sample.touched;
                     self.dpad_clicked[side] = false;
                     self.dpad_pulse[side] = None;
+                    self.reset_dpad_hold(side);
                     latest_stick_sample[side] = None;
                     continue;
                 };
@@ -1957,6 +2027,7 @@ impl PadFallbackController {
                     }
                     self.dpad_clicked[side] = false;
                     self.dpad_pulse[side] = None;
+                    self.reset_dpad_hold(side);
                     latest_stick_sample[side] = None;
                     continue;
                 }
@@ -1967,6 +2038,7 @@ impl PadFallbackController {
                         latest_stick_sample[side] = Some(sample);
                         self.dpad_clicked[side] = false;
                         self.dpad_pulse[side] = None;
+                        self.reset_dpad_hold(side);
                     }
                     PadFallback::DPad => {
                         latest_stick_sample[side] = None;
@@ -2011,16 +2083,48 @@ impl PadFallbackController {
                     let emit = if let Some(dir) = frame_dpad[side] {
                         if dpad_rising[side] {
                             self.dpad_pulse[side] = Some((dir, min_pulse_frames.saturating_sub(1)));
-                        } else if let Some((pulse_dir, rem)) = self.dpad_pulse[side].as_mut() {
-                            if *pulse_dir == dir {
-                                *rem = rem.saturating_sub(1);
+                            action.dpad_pressed[side] = true;
+                            action.dpad_tap.set(dir);
+                            action.dpad_repeat.set(dir);
+                            self.dpad_hold_dir[side] = self.dpad_clicked[side].then_some(dir);
+                            self.dpad_hold_ms[side] = 0.0;
+                            self.dpad_next_repeat_ms[side] = FALLBACK_DPAD_REPEAT_DELAY_MS;
+                            self.dpad_long_hold_fired[side] = false;
+                        } else {
+                            if let Some((pulse_dir, rem)) = self.dpad_pulse[side].as_mut() {
+                                if *pulse_dir == dir {
+                                    *rem = rem.saturating_sub(1);
+                                } else {
+                                    *pulse_dir = dir;
+                                    *rem = min_pulse_frames.saturating_sub(1);
+                                }
+                            }
+                            if self.dpad_clicked[side] && self.dpad_hold_dir[side] == Some(dir) {
+                                self.dpad_hold_ms[side] += dt_ms;
+                                if self.dpad_hold_ms[side] >= self.dpad_next_repeat_ms[side] {
+                                    action.dpad_repeat.set(dir);
+                                    while self.dpad_next_repeat_ms[side] <= self.dpad_hold_ms[side]
+                                    {
+                                        self.dpad_next_repeat_ms[side] +=
+                                            FALLBACK_DPAD_REPEAT_INTERVAL_MS;
+                                    }
+                                }
+                                if !self.dpad_long_hold_fired[side]
+                                    && self.dpad_hold_ms[side] >= FALLBACK_DPAD_LONG_HOLD_MS
+                                {
+                                    self.dpad_long_hold_fired[side] = true;
+                                    if matches!(dir, DPadDirection::Up | DPadDirection::Down) {
+                                        action.dpad_long_hold.set(dir);
+                                        action.dpad_pressed[side] = true;
+                                    }
+                                }
                             } else {
-                                *pulse_dir = dir;
-                                *rem = min_pulse_frames.saturating_sub(1);
+                                self.reset_dpad_hold(side);
                             }
                         }
                         Some(dir)
                     } else if let Some((dir, rem)) = self.dpad_pulse[side] {
+                        self.reset_dpad_hold(side);
                         if rem > 0 {
                             self.dpad_pulse[side] = Some((dir, rem - 1));
                             Some(dir)
@@ -2029,6 +2133,7 @@ impl PadFallbackController {
                             None
                         }
                     } else {
+                        self.reset_dpad_hold(side);
                         None
                     };
                     match emit {
@@ -2246,6 +2351,7 @@ mod tests {
             cast_succeeded: false,
             cast_blocked: false,
             primary_pad: Right,
+            fallback_dpad_pressed: PerPad::default(),
             zone_crossed: PerPad::default(),
             haptics_enabled: true,
             hover_ticks_enabled: true,
@@ -5619,6 +5725,7 @@ mod tests {
                 cfg: &cfg,
                 fallback_active: active,
                 actions_enabled: true,
+                dt_ms: 16.0,
             }),
             PadFallbackAction::default()
         );
@@ -5630,6 +5737,7 @@ mod tests {
             cfg: &cfg,
             fallback_active: active,
             actions_enabled: true,
+            dt_ms: 16.0,
         });
         assert!(out.left_stick_moving());
         assert!((out.left_stick[0]).abs() < 1e-5);
@@ -5658,6 +5766,7 @@ mod tests {
                 cfg: &cfg,
                 fallback_active: active,
                 actions_enabled: true,
+                dt_ms: 16.0,
             }),
             PadFallbackAction::default()
         );
@@ -5675,6 +5784,7 @@ mod tests {
                 cfg: &cfg,
                 fallback_active: active,
                 actions_enabled: true,
+                dt_ms: 16.0,
             });
             assert_eq!(
                 (out.dpad_up, out.dpad_down, out.dpad_left, out.dpad_right),
@@ -5692,6 +5802,7 @@ mod tests {
                 cfg: &cfg,
                 fallback_active: active,
                 actions_enabled: true,
+                dt_ms: 16.0,
             });
         }
         let fast = ctrl.step(PadFallbackInput {
@@ -5699,16 +5810,26 @@ mod tests {
             cfg: &cfg,
             fallback_active: active,
             actions_enabled: true,
+            dt_ms: 16.0,
         });
         assert!(fast.dpad_up && !fast.dpad_down && !fast.dpad_left && !fast.dpad_right);
+        assert!(fast.dpad_tap.up && fast.dpad_repeat.up);
+        assert!(fast.dpad_pressed.left && !fast.dpad_pressed.right);
         for _ in 0..2 {
             let hold = ctrl.step(PadFallbackInput {
                 samples: &[lifted()],
                 cfg: &cfg,
                 fallback_active: active,
                 actions_enabled: true,
+                dt_ms: 16.0,
             });
             assert!(hold.dpad_up, "fast D-pad tap should hold for min pulse");
+            assert!(!hold.dpad_tap.up, "tap pulse must fire on 1 frame only");
+            assert!(
+                !hold.dpad_repeat.up,
+                "repeat pulse must not fire after lift"
+            );
+            assert!(!hold.dpad_pressed.left, "click haptic fires once per press");
         }
         assert_eq!(
             ctrl.step(PadFallbackInput {
@@ -5716,6 +5837,7 @@ mod tests {
                 cfg: &cfg,
                 fallback_active: active,
                 actions_enabled: true,
+                dt_ms: 16.0,
             }),
             PadFallbackAction::default()
         );
@@ -5728,6 +5850,7 @@ mod tests {
                 cfg: &cfg,
                 fallback_active: active,
                 actions_enabled: true,
+                dt_ms: 16.0,
             });
             assert!(held.dpad_up && !held.dpad_right);
         }
@@ -5737,6 +5860,7 @@ mod tests {
                 cfg: &cfg,
                 fallback_active: active,
                 actions_enabled: true,
+                dt_ms: 16.0,
             }),
             PadFallbackAction::default()
         );
@@ -5748,6 +5872,7 @@ mod tests {
             cfg: &cfg,
             fallback_active: active,
             actions_enabled: true,
+            dt_ms: 16.0,
         });
         assert!(up.dpad_up && !up.dpad_right);
         let right_dir = ctrl.step(PadFallbackInput {
@@ -5755,14 +5880,17 @@ mod tests {
             cfg: &cfg,
             fallback_active: active,
             actions_enabled: true,
+            dt_ms: 16.0,
         });
         assert!(right_dir.dpad_right && !right_dir.dpad_up);
+        assert!(right_dir.dpad_pressed.left);
         for _ in 0..2 {
             let hold = ctrl.step(PadFallbackInput {
                 samples: &[lifted()],
                 cfg: &cfg,
                 fallback_active: active,
                 actions_enabled: true,
+                dt_ms: 16.0,
             });
             assert!(hold.dpad_right && !hold.dpad_up);
         }
@@ -5772,6 +5900,7 @@ mod tests {
                 cfg: &cfg,
                 fallback_active: active,
                 actions_enabled: true,
+                dt_ms: 16.0,
             }),
             PadFallbackAction::default()
         );
@@ -5784,8 +5913,271 @@ mod tests {
                 cfg: &cfg,
                 fallback_active: active,
                 actions_enabled: true,
+                dt_ms: 16.0,
             }),
             PadFallbackAction::default()
+        );
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn fallback_dpad_up_down_emit_single_frame_taps_long_hold_and_click_haptics() {
+        let mut cfg = test_base_cfg();
+        cfg.left_pad_fallback = PadFallback::DPad;
+        let active = PerPad {
+            left: true,
+            right: false,
+        };
+        let mut ctrl = PadFallbackController::default();
+
+        // Initial press of South emits held level, 1-frame tap + menu repeat, and left haptic.
+        let press = ctrl.step(PadFallbackInput {
+            samples: &[left(click(SOUTH))],
+            cfg: &cfg,
+            fallback_active: active,
+            actions_enabled: true,
+            dt_ms: 16.0,
+        });
+        assert!(
+            press.dpad_down
+                && press.dpad_tap.down
+                && press.dpad_repeat.down
+                && !press.dpad_long_hold.down
+        );
+        assert!(press.dpad_pressed.left && !press.dpad_pressed.right);
+
+        // Continuing to hold stays quiet for tap, emits periodic menu repeats after 200 ms, and
+        // emits a single 1-frame long-hold pulse + confirmation click haptic at 500 ms.
+        let mut hold_fires = 0;
+        let mut tap_fires = 0;
+        let mut repeat_fires = 0;
+        let mut haptic_fires = 0;
+        for _ in 0..40 {
+            let step = ctrl.step(PadFallbackInput {
+                samples: &[left(click(SOUTH))],
+                cfg: &cfg,
+                fallback_active: active,
+                actions_enabled: true,
+                dt_ms: 20.0,
+            });
+            assert!(step.dpad_down);
+            if step.dpad_tap.down {
+                tap_fires += 1;
+            }
+            if step.dpad_repeat.down {
+                repeat_fires += 1;
+            }
+            if step.dpad_long_hold.down {
+                hold_fires += 1;
+            }
+            if step.dpad_pressed.left {
+                haptic_fires += 1;
+            }
+        }
+        assert_eq!(tap_fires, 0, "continuous hold must not re-fire tap");
+        assert!(
+            (8..=10).contains(&repeat_fires),
+            "800ms hold after 200ms delay at 67ms cadence should emit ~9 menu repeats, got {repeat_fires}"
+        );
+        assert_eq!(
+            hold_fires, 1,
+            "long-hold jump-to-Slot-1 fires once per hold"
+        );
+        assert_eq!(haptic_fires, 1, "long-hold emits one confirmation click");
+
+        // Releasing and pressing North resets the timer and fires dpad_tap.up + dpad_long_hold.up.
+        let _ = ctrl.step(PadFallbackInput {
+            samples: &[lifted()],
+            cfg: &cfg,
+            fallback_active: active,
+            actions_enabled: true,
+            dt_ms: 16.0,
+        });
+        let up_press = ctrl.step(PadFallbackInput {
+            samples: &[left(click(NORTH))],
+            cfg: &cfg,
+            fallback_active: active,
+            actions_enabled: true,
+            dt_ms: 16.0,
+        });
+        assert!(
+            up_press.dpad_up
+                && up_press.dpad_tap.up
+                && up_press.dpad_repeat.up
+                && !up_press.dpad_long_hold.up
+        );
+        assert!(up_press.dpad_pressed.left);
+        let mut up_hold_fires = 0;
+        for _ in 0..30 {
+            let step = ctrl.step(PadFallbackInput {
+                samples: &[left(click(NORTH))],
+                cfg: &cfg,
+                fallback_active: active,
+                actions_enabled: true,
+                dt_ms: 20.0,
+            });
+            if step.dpad_long_hold.up {
+                up_hold_fires += 1;
+            }
+        }
+        assert_eq!(up_hold_fires, 1);
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn frame_haptic_fallback_dpad_click_outranks_hover_and_yields_to_wheel_cast() {
+        let left_dpad = PerPad {
+            left: true,
+            right: false,
+        };
+        // Fallback D-pad click fires CastClick on the pressed pad even when hover ticks are off.
+        assert_eq!(
+            select_frame_haptic(FrameHapticInput {
+                fallback_dpad_pressed: left_dpad,
+                hover_ticks_enabled: false,
+                ..haptics_on()
+            }),
+            Some((Left, HapticEvent::CastClick))
+        );
+        // Outranks a simultaneous hover tick on the primary pad.
+        assert_eq!(
+            select_frame_haptic(FrameHapticInput {
+                fallback_dpad_pressed: left_dpad,
+                zone_crossed: PerPad {
+                    left: false,
+                    right: true,
+                },
+                ..haptics_on()
+            }),
+            Some((Left, HapticEvent::CastClick))
+        );
+        // Yields to an active wheel action on the same frame, still fires during held cast frames
+        // (when the cast emits no cue of its own), and respects haptics_enabled=false.
+        assert_eq!(
+            select_frame_haptic(FrameHapticInput {
+                intent: Some(press(Right, Spell(0))),
+                cast_succeeded: true,
+                fallback_dpad_pressed: left_dpad,
+                ..haptics_on()
+            }),
+            Some((Right, HapticEvent::CastClick))
+        );
+        assert_eq!(
+            select_frame_haptic(FrameHapticInput {
+                intent: Some(hold(Right, Spell(0))),
+                cast_succeeded: true,
+                fallback_dpad_pressed: left_dpad,
+                ..haptics_on()
+            }),
+            Some((Left, HapticEvent::CastClick))
+        );
+        assert_eq!(
+            select_frame_haptic(FrameHapticInput {
+                fallback_dpad_pressed: left_dpad,
+                haptics_enabled: false,
+                ..haptics_on()
+            }),
+            None
+        );
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn slot1_lock_stand_down_hands_r2_slot2_restore_to_heavy_slot2_controller() {
+        use crate::wheels::has_active_wheel_category;
+
+        // Two attuned spells with Slot 1 locked and Slot 2 reserved for pure-catalyst R2 leaves
+        // the Spells wheel empty, so a Spells pad with a fallback enters fallback mode.
+        let mut cfg = test_base_cfg();
+        cfg.right_pad_assignment = PadAssignment::Spells;
+        cfg.left_pad_assignment = PadAssignment::SpellOverflow;
+        cfg.right_pad_fallback = PadFallback::DPad;
+        cfg.left_pad_fallback = PadFallback::DPad;
+        cfg.lock_slot1_default_spell = true;
+        cfg.catalyst_heavy_casts_slot2 = true;
+
+        let planned = plan_wheels(
+            &cfg,
+            WheelCounts {
+                spells: 2,
+                ..Default::default()
+            },
+            true,
+        );
+        let sm_wheels = PerPad::from_fn(|side| {
+            let avail = crate::wheels::is_pad_wheel_available(
+                planned[side].as_ref(),
+                crate::catalyst::WeaponStance::OneHanded,
+                crate::catalyst::CatalystCapabilities::from_weapon_param(true, false, false, 0),
+                crate::catalyst::CatalystCapabilities::default(),
+                true,
+                |_| Some(crate::catalyst::SpellSchool::Sorcery),
+            );
+            if avail { planned[side].clone() } else { None }
+        });
+        let spell_wheel_active = has_active_wheel_category(&sm_wheels, PadCategory::Spells);
+        assert!(!spell_wheel_active);
+
+        // With Slot 1 lock standing down (`lock_enabled = false`), HeavySlot2Controller uses its
+        // own save/restore path so an R2 Slot 2 cast restores the previous slot instead of leaving
+        // Slot 2 selected for subsequent R1 presses.
+        let mut heavy = HeavySlot2Controller::new();
+        let mut slot1 = Slot1LockController::new();
+        let mut selected_slot = 0i32;
+
+        let step_r2 = |heavy: &mut HeavySlot2Controller,
+                       slot1: &mut Slot1LockController,
+                       r2_held: bool,
+                       selected: &mut i32,
+                       dt_ms: f32| {
+            let act = heavy.step(HeavySlot2Input {
+                enabled: cfg.catalyst_heavy_casts_slot2 && cfg.has_category(PadCategory::Spells),
+                allow_update: true,
+                attuned_spell_count: 2,
+                eligible: true,
+                physical_strong_attack: r2_held,
+                physical_cast_held: false,
+                touchpad_cast_active: false,
+                external_slot_override: false,
+                lock_slot1_enabled: cfg.lock_slot1_default_spell && spell_wheel_active,
+                current_raw_slot: *selected,
+                slot2_raw_slot: 1,
+                min_pulse_frames: 2,
+                dt_ms,
+            });
+            if act.cast_slot2 {
+                *selected = 1;
+            } else if let Some(restore) = act.restore_raw_slot {
+                *selected = restore;
+            }
+            assert_eq!(
+                slot1.step(Slot1LockInput {
+                    lock_enabled: cfg.lock_slot1_default_spell && spell_wheel_active,
+                    trigger_mode: cfg.trigger_mode,
+                    slot_count: 2,
+                    allow_update: true,
+                    cast_active: act.cast_slot2,
+                    hovered_slot: None,
+                    hover_edge_slot: None,
+                    physical_button_held: false,
+                    dt_ms,
+                }),
+                None
+            );
+            act
+        };
+
+        let pressed = step_r2(&mut heavy, &mut slot1, true, &mut selected_slot, 16.0);
+        assert!(pressed.cast_slot2);
+        assert_eq!(selected_slot, 1);
+
+        // Release R2 and advance past min_pulse + restore grace -> restores Slot 1 (raw slot 0).
+        for _ in 0..30 {
+            let _ = step_r2(&mut heavy, &mut slot1, false, &mut selected_slot, 20.0);
+        }
+        assert_eq!(
+            selected_slot, 0,
+            "HeavySlot2Controller should restore previous slot when Slot 1 lock stands down"
         );
     }
 
@@ -5806,6 +6198,7 @@ mod tests {
                 cfg: &cfg,
                 fallback_active: PerPad::default(),
                 actions_enabled: true,
+                dt_ms: 16.0,
             }),
             PadFallbackAction::default()
         );
@@ -5822,6 +6215,7 @@ mod tests {
                 cfg: &cfg,
                 fallback_active: active,
                 actions_enabled: true,
+                dt_ms: 16.0,
             }),
             PadFallbackAction::default()
         );
@@ -5832,12 +6226,14 @@ mod tests {
             cfg: &cfg,
             fallback_active: active,
             actions_enabled: true,
+            dt_ms: 16.0,
         });
         let out = ctrl.step(PadFallbackInput {
             samples: &[held],
             cfg: &cfg,
             fallback_active: active,
             actions_enabled: true,
+            dt_ms: 16.0,
         });
         assert_eq!(out.left_stick, [0.0, 0.0]);
         assert!(out.right_stick[0] > 0.7);
@@ -5943,6 +6339,7 @@ mod tests {
             cfg: &cfg,
             fallback_active: active,
             actions_enabled: true,
+            dt_ms: 16.0,
         });
         assert_eq!(out, PadFallbackAction::default());
 
@@ -5952,12 +6349,14 @@ mod tests {
             cfg: &cfg,
             fallback_active: active,
             actions_enabled: true,
+            dt_ms: 16.0,
         });
         let resumed = ctrl.step(PadFallbackInput {
             samples: &[held],
             cfg: &cfg,
             fallback_active: active,
             actions_enabled: true,
+            dt_ms: 16.0,
         });
         assert!(resumed.right_stick[0] > 0.7);
 
@@ -5968,6 +6367,7 @@ mod tests {
                 cfg: &cfg,
                 fallback_active: active,
                 actions_enabled: false,
+                dt_ms: 16.0,
             }),
             PadFallbackAction::default()
         );
@@ -5977,6 +6377,7 @@ mod tests {
                 cfg: &cfg,
                 fallback_active: active,
                 actions_enabled: true,
+                dt_ms: 16.0,
             }),
             PadFallbackAction::default()
         );

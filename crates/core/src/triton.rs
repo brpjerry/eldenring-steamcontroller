@@ -103,9 +103,9 @@ pub const ID_OUT_REPORT_HAPTIC_COMMAND: u8 = 0x82;
 
 pub const HID_HAPTIC_COMMAND_REPORT_BYTES: usize = 4;
 
-// Triton haptic actuator side bitmask (`MsgHapticCommand::side`).
-pub const TRITON_HAPTIC_SIDE_LEFT: u8 = 0x01;
-pub const TRITON_HAPTIC_SIDE_RIGHT: u8 = 0x02;
+// Triton haptic actuator side index (`MsgHapticCommand::side`: 0 = Left, 1 = Right, 2 = Both).
+pub const TRITON_HAPTIC_SIDE_LEFT: u8 = 0x00;
+pub const TRITON_HAPTIC_SIDE_RIGHT: u8 = 0x01;
 
 // Triton discrete haptic command IDs (`haptic_type_t` in SDL3 `steam/controller_structs.h`).
 pub const TRITON_HAPTIC_CMD_TICK: u8 = 1;
@@ -143,7 +143,7 @@ impl HapticEvent {
     }
 }
 
-/// Maps a [`PadSide`] to Triton's haptic actuator side bitmask (`0x01 = Left`, `0x02 = Right`).
+/// Maps a [`PadSide`] to Triton's `MsgHapticCommand::side` actuator index (`0 = Left`, `1 = Right`).
 pub fn triton_haptic_side(side: PadSide) -> u8 {
     match side {
         PadSide::Left => TRITON_HAPTIC_SIDE_LEFT,
@@ -784,11 +784,11 @@ HID_UNIQ=
     fn encodes_triton_haptic_command_reports_accurately() {
         assert_eq!(
             encode_triton_haptic_command(PadSide::Left, TRITON_HAPTIC_CMD_CLICK, -2),
-            [0x82, 0x01, 0x02, (-2i8) as u8]
+            [0x82, 0x00, 0x02, (-2i8) as u8]
         );
         assert_eq!(
             encode_triton_haptic_command(PadSide::Right, TRITON_HAPTIC_CMD_TICK, 3),
-            [0x82, 0x02, 0x01, 0x03]
+            [0x82, 0x01, 0x01, 0x03]
         );
 
         // Gain mapping scales monotonically and clamps within [-24, +6] dB.

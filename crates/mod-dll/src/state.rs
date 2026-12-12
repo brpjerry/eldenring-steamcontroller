@@ -1897,18 +1897,18 @@ mod tests {
         h.wake(true, 1, Some(&a), t0, None);
         assert_eq!(h.writer.status(), (false, "Read-Write (untested)"));
 
-        // One `0x82` report per command: right side, tick (1) or click (2), and the gain of
-        // strength 1.0 (+3 dB) plus the event's offset, capped at +6 dB.
+        // One `0x82` report per command: right side (index 1), tick (1) or click (2), and the gain
+        // of strength 1.0 (+3 dB) plus the event's offset, capped at +6 dB.
         for (event, reports) in [
-            (HapticEvent::CastClick, vec![[0x82, 0x02, 2, 3]]),
+            (HapticEvent::CastClick, vec![[0x82, 0x01, 2, 3]]),
             (
                 HapticEvent::ChargeLock,
-                vec![[0x82, 0x02, 2, 3], [0x82, 0x02, 2, 6]],
+                vec![[0x82, 0x01, 2, 3], [0x82, 0x01, 2, 6]],
             ),
-            (HapticEvent::HoverTick, vec![[0x82, 0x02, 1, (-3i8) as u8]]),
+            (HapticEvent::HoverTick, vec![[0x82, 0x01, 1, (-3i8) as u8]]),
             (
                 HapticEvent::BlockedSoft,
-                vec![[0x82, 0x02, 1, (-7i8) as u8]],
+                vec![[0x82, 0x01, 1, (-7i8) as u8]],
             ),
         ] {
             h.written.clear();
