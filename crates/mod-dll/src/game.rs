@@ -21,9 +21,9 @@ use er_sc_core::{
     PadFallback, PadFallbackAction, PadFallbackController, PadFallbackInput, PadSide, PadWheel,
     PerPad, Slot1LockController, Slot1LockInput, SprintDodgeAction, SprintDodgeController,
     SprintDodgeInput, SprintState, StepInput, TouchpadState, WeaponInventoryCandidate,
-    WeaponStance, WheelCounts, active_cast_buttons, is_pad_wheel_available, plan_wheels,
-    resolve_cast_button, resolve_heavy_slot2_cast_button, select_frame_haptic,
-    select_hardswap_weapons,
+    WeaponStance, WheelCounts, active_cast_buttons, has_active_wheel_category,
+    is_pad_wheel_available, plan_wheels, resolve_cast_button, resolve_heavy_slot2_cast_button,
+    select_frame_haptic, select_hardswap_weapons,
 };
 use fromsoftware_shared::{FromStatic, SharedTaskImpExt};
 use tracing::{debug, info, warn};
@@ -642,7 +642,10 @@ impl GameTickState {
     /// The R2 -> Slot 2 intercept: while R2 is held with a catalyst that can cast Slot 2
     /// (`button`), swallows the heavy attack, presses that cast button with Slot 2 selected,
     /// and afterwards restores the slot selected before. `touchpad_cast_active` makes it stand
-    /// down for a trackpad cast of this frame. Returns whether it pressed the cast button.
+    /// down for a trackpad cast of this frame. `spell_wheel_active` matches `step_slot_locks` so
+    /// the intercept saves and restores the previous slot itself while the Slot 1 lock stands
+    /// down in fallback. Returns whether it pressed the cast button.
+    #[allow(clippy::too_many_arguments)]
     fn step_heavy_slot2(
         &mut self,
         frame: &Frame<'_>,
@@ -651,6 +654,7 @@ impl GameTickState {
         pad: &PadReadout,
         button: Option<CastButton>,
         touchpad_cast_active: bool,
+        spell_wheel_active: bool,
     ) -> bool {
         let cfg = &frame.cfg.state;
         let spells_assigned = cfg.has_category(PadCategory::Spells);
@@ -664,7 +668,7 @@ impl GameTickState {
             physical_cast_held: pad.cast_held,
             touchpad_cast_active,
             external_slot_override: self.sm.hover_select_spell().is_some(),
-            lock_slot1_enabled: cfg.lock_slot1_default_spell && spells_assigned,
+            lock_slot1_enabled: cfg.lock_slot1_default_spell && spell_wheel_active,
             current_raw_slot: game.data.equipment.equip_magic_data.selected_slot,
             slot2_raw_slot: slot2.map_or(-1, |s| s.raw_slot_index as i32),
             min_pulse_frames: cfg.min_cast_pulse_frames,
@@ -1051,15 +1055,20 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
     });
 
     // The writes: the action first, then each controller knowing what ran before it.
+    let spell_wheel_active = has_active_wheel_category(&sm_wheels, PadCategory::Spells);
+    let consumable_wheel_active = has_active_wheel_category(&sm_wheels, PadCategory::Consumables);
     let acted = local.dispatch(&frame, &mut game, &mut loadout, action);
     let pad_cast = acted.cast_injected;
-    let r2_cast = local.step_heavy_slot2(&frame, &mut game, &loadout, &pad, heavy_button, pad_cast);
+    let r2_cast = local.step_heavy_slot2(
+        &frame,
+        &mut game,
+        &loadout,
+        &pad,
+        heavy_button,
+        pad_cast,
+        spell_wheel_active,
+    );
     let cast_active = pad_cast || r2_cast;
-    let has_active_wheel = |cat| {
-        PadSide::BOTH
-            .into_iter()
-            .any(|side| sm_wheels[side].as_ref().is_some_and(|w| w.category == cat))
-    };
     local.step_slot_locks(
         &frame,
         &mut game,
@@ -1067,8 +1076,8 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         &pad,
         cast_active,
         acted.item_injected,
-        has_active_wheel(PadCategory::Spells),
-        has_active_wheel(PadCategory::Consumables),
+        spell_wheel_active,
+        consumable_wheel_active,
     );
     if let Some((side, event)) = select_frame_haptic(FrameHapticInput {
         intent: sm_intent,

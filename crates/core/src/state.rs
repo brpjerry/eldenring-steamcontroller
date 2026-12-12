@@ -430,7 +430,6 @@ pub fn select_frame_haptic(input: FrameHapticInput) -> Option<(PadSide, HapticEv
         } else if input.cast_blocked && intent.is_new_press {
             return Some((intent.source_pad, HapticEvent::BlockedSoft));
         }
-        return None;
     }
 
     if let Some(pad) = [input.primary_pad, input.primary_pad.other()]
@@ -440,7 +439,7 @@ pub fn select_frame_haptic(input: FrameHapticInput) -> Option<(PadSide, HapticEv
         return Some((pad, HapticEvent::CastClick));
     }
 
-    if !input.hover_ticks_enabled {
+    if input.intent.is_some() || !input.hover_ticks_enabled {
         return None;
     }
 
@@ -6052,7 +6051,8 @@ mod tests {
             }),
             Some((Left, HapticEvent::CastClick))
         );
-        // Yields to an active wheel action on the same frame and respects haptics_enabled=false.
+        // Yields to an active wheel action on the same frame, still fires during held cast frames
+        // (when the cast emits no cue of its own), and respects haptics_enabled=false.
         assert_eq!(
             select_frame_haptic(FrameHapticInput {
                 intent: Some(press(Right, Spell(0))),
@@ -6064,11 +6064,120 @@ mod tests {
         );
         assert_eq!(
             select_frame_haptic(FrameHapticInput {
+                intent: Some(hold(Right, Spell(0))),
+                cast_succeeded: true,
+                fallback_dpad_pressed: left_dpad,
+                ..haptics_on()
+            }),
+            Some((Left, HapticEvent::CastClick))
+        );
+        assert_eq!(
+            select_frame_haptic(FrameHapticInput {
                 fallback_dpad_pressed: left_dpad,
                 haptics_enabled: false,
                 ..haptics_on()
             }),
             None
+        );
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn slot1_lock_stand_down_hands_r2_slot2_restore_to_heavy_slot2_controller() {
+        use crate::wheels::has_active_wheel_category;
+
+        // Two attuned spells with Slot 1 locked and Slot 2 reserved for pure-catalyst R2 leaves
+        // the Spells wheel empty, so a Spells pad with a fallback enters fallback mode.
+        let mut cfg = test_base_cfg();
+        cfg.right_pad_assignment = PadAssignment::Spells;
+        cfg.left_pad_assignment = PadAssignment::SpellOverflow;
+        cfg.right_pad_fallback = PadFallback::DPad;
+        cfg.left_pad_fallback = PadFallback::DPad;
+        cfg.lock_slot1_default_spell = true;
+        cfg.catalyst_heavy_casts_slot2 = true;
+
+        let planned = plan_wheels(
+            &cfg,
+            WheelCounts {
+                spells: 2,
+                ..Default::default()
+            },
+            true,
+        );
+        let sm_wheels = PerPad::from_fn(|side| {
+            let avail = crate::wheels::is_pad_wheel_available(
+                planned[side].as_ref(),
+                crate::catalyst::WeaponStance::OneHanded,
+                crate::catalyst::CatalystCapabilities::from_weapon_param(true, false, false, 0),
+                crate::catalyst::CatalystCapabilities::default(),
+                true,
+                |_| Some(crate::catalyst::SpellSchool::Sorcery),
+            );
+            if avail { planned[side].clone() } else { None }
+        });
+        let spell_wheel_active = has_active_wheel_category(&sm_wheels, PadCategory::Spells);
+        assert!(!spell_wheel_active);
+
+        // With Slot 1 lock standing down (`lock_enabled = false`), HeavySlot2Controller uses its
+        // own save/restore path so an R2 Slot 2 cast restores the previous slot instead of leaving
+        // Slot 2 selected for subsequent R1 presses.
+        let mut heavy = HeavySlot2Controller::new();
+        let mut slot1 = Slot1LockController::new();
+        let mut selected_slot = 0i32;
+
+        let step_r2 = |heavy: &mut HeavySlot2Controller,
+                       slot1: &mut Slot1LockController,
+                       r2_held: bool,
+                       selected: &mut i32,
+                       dt_ms: f32| {
+            let act = heavy.step(HeavySlot2Input {
+                enabled: cfg.catalyst_heavy_casts_slot2 && cfg.has_category(PadCategory::Spells),
+                allow_update: true,
+                attuned_spell_count: 2,
+                eligible: true,
+                physical_strong_attack: r2_held,
+                physical_cast_held: false,
+                touchpad_cast_active: false,
+                external_slot_override: false,
+                lock_slot1_enabled: cfg.lock_slot1_default_spell && spell_wheel_active,
+                current_raw_slot: *selected,
+                slot2_raw_slot: 1,
+                min_pulse_frames: 2,
+                dt_ms,
+            });
+            if act.cast_slot2 {
+                *selected = 1;
+            } else if let Some(restore) = act.restore_raw_slot {
+                *selected = restore;
+            }
+            assert_eq!(
+                slot1.step(Slot1LockInput {
+                    lock_enabled: cfg.lock_slot1_default_spell && spell_wheel_active,
+                    trigger_mode: cfg.trigger_mode,
+                    slot_count: 2,
+                    allow_update: true,
+                    cast_active: act.cast_slot2,
+                    hovered_slot: None,
+                    hover_edge_slot: None,
+                    physical_button_held: false,
+                    dt_ms,
+                }),
+                None
+            );
+            act
+        };
+
+        let pressed = step_r2(&mut heavy, &mut slot1, true, &mut selected_slot, 16.0);
+        assert!(pressed.cast_slot2);
+        assert_eq!(selected_slot, 1);
+
+        // Release R2 and advance past min_pulse + restore grace -> restores Slot 1 (raw slot 0).
+        for _ in 0..30 {
+            let _ = step_r2(&mut heavy, &mut slot1, false, &mut selected_slot, 20.0);
+        }
+        assert_eq!(
+            selected_slot, 0,
+            "HeavySlot2Controller should restore previous slot when Slot 1 lock stands down"
         );
     }
 
