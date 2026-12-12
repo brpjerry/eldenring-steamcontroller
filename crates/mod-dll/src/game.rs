@@ -1402,24 +1402,24 @@ fn inject_fallback(game: &mut Game, action: PadFallbackAction) {
     if ly > 0.0 {
         let _ = game.inject_analog(UserInputKey::MoveForwards, ly);
     } else if ly < 0.0 {
-        let _ = game.inject_analog(UserInputKey::MoveBackwards, -ly);
+        let _ = game.inject_analog(UserInputKey::MoveBackwards, ly);
     }
     if lx > 0.0 {
         let _ = game.inject_analog(UserInputKey::MoveRight, lx);
     } else if lx < 0.0 {
-        let _ = game.inject_analog(UserInputKey::MoveLeft, -lx);
+        let _ = game.inject_analog(UserInputKey::MoveLeft, lx);
     }
 
     let [rx, ry] = action.right_stick;
     if ry > 0.0 {
         let _ = game.inject_analog(UserInputKey::MoveCameraUp, ry);
     } else if ry < 0.0 {
-        let _ = game.inject_analog(UserInputKey::MoveCameraDown, -ry);
+        let _ = game.inject_analog(UserInputKey::MoveCameraDown, ry);
     }
     if rx > 0.0 {
         let _ = game.inject_analog(UserInputKey::MoveCameraRight, rx);
     } else if rx < 0.0 {
-        let _ = game.inject_analog(UserInputKey::MoveCameraLeft, -rx);
+        let _ = game.inject_analog(UserInputKey::MoveCameraLeft, rx);
     }
 
     if action.dpad_up {
