@@ -19,7 +19,8 @@ use std::io::Cursor;
 
 use crate::hdr::{linear_to_srgb, srgb_to_linear};
 
-/// Target maximum pixel dimension for uploaded overlay icons (`256x256` RGBA8 = 256 KiB).
+/// Target maximum pixel dimension for uploaded overlay icons (`256x256` RGBA8 = 256 KiB;
+/// up to ~40 MiB decoded CPU cache at `MAX_CACHED_ICONS = 160`, ~3–8 MiB in typical play).
 pub const ICON_MAX_DIM: u32 = 256;
 
 /// Maximum GPU texture uploads performed per DX12 `before_render` frame to prevent frame hitches.
@@ -417,7 +418,6 @@ mod runtime {
     use std::path::{Path, PathBuf};
     use std::sync::Mutex;
     use std::sync::mpsc::{self, Receiver, Sender};
-    use std::time::Instant;
 
     use hudhook::RenderContext;
     use hudhook::imgui::TextureId;
@@ -492,12 +492,8 @@ mod runtime {
                 self.cache.on_renderer_reset();
                 self.pq_brightness.on_reset();
             }
-            if self
-                .pq_brightness
-                .sync(hdr_mode, color_output.paper_white_nits, Instant::now())
-            {
-                self.cache.on_renderer_reset();
-            }
+            self.pq_brightness
+                .sync(hdr_mode, color_output.paper_white_nits);
             let new_ids = self.cache.queue_needed(icon_ids);
             if self.cache.take_cap_block_report() {
                 warn!(
@@ -1085,5 +1081,32 @@ mod tests {
                 "expected linear-light midpoint ~188, got {ch}"
             );
         }
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn downscale_rgba_handles_non_integer_ratios_and_premultiplied_semi_transparency() {
+        // 5x5 -> 3x3 non-integer ratio of a uniform semi-transparent color must preserve both
+        // color and alpha across every interior and edge pixel without coverage drift.
+        let mut uniform = Vec::with_capacity(5 * 5 * 4);
+        for _ in 0..25 {
+            uniform.extend_from_slice(&[200, 120, 40, 128]);
+        }
+        let out_u = downscale_rgba(uniform, 5, 5, 3);
+        assert_eq!((out_u.width, out_u.height), (3, 3));
+        for px in out_u.rgba.as_chunks::<4>().0 {
+            assert_eq!(px, &[200, 120, 40, 128]);
+        }
+
+        // Half opaque white + half transparent black -> alpha 0.5 (~128) and RGB still 255
+        // (premultiplied averaging avoids dark fringing from the transparent pixels).
+        let half = vec![
+            255, 255, 255, 255, 0, 0, 0, 0, //
+            255, 255, 255, 255, 0, 0, 0, 0,
+        ];
+        let out_h = downscale_rgba(half, 2, 2, 1);
+        assert_eq!((out_h.width, out_h.height), (1, 1));
+        assert_eq!(&out_h.rgba[0..3], &[255, 255, 255]);
+        assert!((out_h.rgba[3] as i32 - 128).abs() <= 1);
     }
 }

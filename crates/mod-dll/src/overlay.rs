@@ -813,14 +813,22 @@ impl WheelOverlay {
         match self.color_output.mode {
             HdrOutputMode::Sdr => {}
             HdrOutputMode::Hdr10Pq => {
-                p.note(
-                    PANEL_HINT,
+                let uploaded_nits = self.icons.uploaded_pq_nits();
+                let note = if overlay.hdr_paper_white_nits > uploaded_nits + 0.5 {
+                    format!(
+                        "Detected {} output; encoding UI to {:.0} nits (icons brighten above {:.0} nits after restart or display reset).",
+                        self.color_output.mode.label(),
+                        overlay.hdr_paper_white_nits,
+                        uploaded_nits
+                    )
+                } else {
                     format!(
                         "Detected {} output; encoding UI to {:.0} nits paper white.",
                         self.color_output.mode.label(),
                         overlay.hdr_paper_white_nits
-                    ),
-                );
+                    )
+                };
+                p.note(PANEL_HINT, note);
             }
             HdrOutputMode::ScRgb => {
                 p.note(

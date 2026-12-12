@@ -12,11 +12,11 @@
 //!   `IDXGISwapChain3::SetColorSpace1`.
 //! - Encodes sRGB UI colors and uploaded icon textures into BT.2020 ST.2084 PQ (or linear scRGB)
 //!   scaled to a configurable paper-white brightness (`hdr_paper_white_nits`, default `200` nits).
-//! - Encodes PQ icon textures directly at the active paper-white luminance so highlights and dark
-//!   linework sit on the exact ST.2084 curve, previewing live brightness slider drags through
-//!   vertex tinting and debouncing re-encoding until the slider settles.
+//! - Encodes PQ icon textures once per DX12 `TextureHeap` lifetime at the active paper-white
+//!   luminance so highlights and dark linework sit on the exact ST.2084 curve without leaking
+//!   staging buffers on slider edits, and scales downward live through vertex tinting.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Default SDR paper-white luminance (in nits) used when encoding the UI for HDR output.
 pub const DEFAULT_HDR_PAPER_WHITE_NITS: f32 = 200.0;
@@ -24,9 +24,6 @@ pub const DEFAULT_HDR_PAPER_WHITE_NITS: f32 = 200.0;
 pub const MIN_HDR_PAPER_WHITE_NITS: f32 = 80.0;
 /// Maximum configurable HDR UI paper-white luminance (in nits).
 pub const MAX_HDR_PAPER_WHITE_NITS: f32 = 600.0;
-/// Quiet interval after an HDR brightness slider edit before PQ icon textures re-encode at the
-/// new paper-white luminance (avoids per-frame GPU texture uploads while dragging).
-pub const PQ_REUPLOAD_DEBOUNCE: Duration = Duration::from_millis(400);
 /// Maximum time [`format_probed`] delays icon uploads while waiting for the first visible
 /// swapchain probe before failing open to the current (default SDR) mode.
 pub const PROBE_FAIL_OPEN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -163,14 +160,17 @@ impl ColorOutput {
     }
 }
 
-/// Tracks the paper-white luminance currently baked into uploaded HDR10 PQ icon textures and
-/// debounces re-encoding after brightness slider edits so dragging never uploads per frame.
+/// Tracks the paper-white luminance baked into uploaded HDR10 PQ icon textures for the current
+/// DX12 `TextureHeap` lifetime.
+///
+/// Tracks the live `hdr_paper_white_nits` setting until the first PQ icon uploads into the heap,
+/// then keeps `uploaded_nits` fixed until the next real renderer reset (`on_reset`), avoiding
+/// duplicate `load_texture` calls into a live `hudhook` heap (which cannot free textures or
+/// staging buffers).
 #[derive(Debug, Clone, Copy)]
 pub struct PqIconBrightness {
     uploaded_nits: f32,
     has_uploaded: bool,
-    last_desired_nits: f32,
-    changed_at: Option<Instant>,
 }
 
 impl Default for PqIconBrightness {
@@ -184,8 +184,6 @@ impl PqIconBrightness {
         Self {
             uploaded_nits: DEFAULT_HDR_PAPER_WHITE_NITS,
             has_uploaded: false,
-            last_desired_nits: DEFAULT_HDR_PAPER_WHITE_NITS,
-            changed_at: None,
         }
     }
 
@@ -199,49 +197,21 @@ impl PqIconBrightness {
         self.has_uploaded = true;
     }
 
-    /// Clears upload tracking after a swapchain/device reset or HDR mode change.
+    /// Clears upload tracking after a real swapchain/device reset or HDR mode change.
     pub fn on_reset(&mut self) {
         self.has_uploaded = false;
-        self.changed_at = None;
     }
 
-    /// Advances brightness tracking for this frame. Returns `true` once a settled brightness edit
-    /// in [`HdrOutputMode::Hdr10Pq`] should invalidate and re-upload active GPU icons at the new
-    /// `uploaded_nits()`.
-    pub fn sync(&mut self, mode: HdrOutputMode, desired_nits: f32, now: Instant) -> bool {
+    /// Updates the encoding luminance before any PQ icon has been uploaded into the current heap;
+    /// once locked by [`Self::mark_uploaded`], `uploaded_nits()` stays fixed until [`Self::on_reset`].
+    pub fn sync(&mut self, mode: HdrOutputMode, desired_nits: f32) {
         let desired = sanitize_paper_white_nits(desired_nits);
         if mode != HdrOutputMode::Hdr10Pq {
             self.uploaded_nits = desired;
-            self.last_desired_nits = desired;
             self.has_uploaded = false;
-            self.changed_at = None;
-            return false;
-        }
-        if !self.has_uploaded {
+        } else if !self.has_uploaded {
             self.uploaded_nits = desired;
-            self.last_desired_nits = desired;
-            self.changed_at = None;
-            return false;
         }
-        if (desired - self.uploaded_nits).abs() < 0.5 {
-            self.last_desired_nits = desired;
-            self.changed_at = None;
-            return false;
-        }
-        if (desired - self.last_desired_nits).abs() >= 0.5 || self.changed_at.is_none() {
-            self.last_desired_nits = desired;
-            self.changed_at = Some(now);
-            return false;
-        }
-        if let Some(since) = self.changed_at
-            && now.duration_since(since) >= PQ_REUPLOAD_DEBOUNCE
-        {
-            self.uploaded_nits = desired;
-            self.changed_at = None;
-            self.has_uploaded = false;
-            return true;
-        }
-        false
     }
 }
 
@@ -905,46 +875,27 @@ mod tests {
 
     // Bugs caught: 0, False positives: 0
     #[test]
-    fn pq_icon_brightness_debounces_slider_drags_without_spurious_reuploads() {
+    fn pq_icon_brightness_locks_encoding_nits_per_heap_lifetime_and_updates_on_reset() {
         let mut tracker = PqIconBrightness::new();
-        let t0 = Instant::now();
 
-        // Before first upload, tracks live setting with no re-upload trigger.
-        assert!(!tracker.sync(HdrOutputMode::Hdr10Pq, 250.0, t0));
+        // Before first upload into a heap, tracks live setting (clamped/sanitized).
+        tracker.sync(HdrOutputMode::Hdr10Pq, 250.0);
         assert_close(tracker.uploaded_nits(), 250.0, 1e-5);
+        tracker.sync(HdrOutputMode::Hdr10Pq, 320.0);
+        assert_close(tracker.uploaded_nits(), 320.0, 1e-5);
+
+        // Once icons upload into the live heap, slider changes keep `uploaded_nits` fixed so
+        // `IconTextureManager` never leaks duplicate textures into the active heap.
         tracker.mark_uploaded();
+        tracker.sync(HdrOutputMode::Hdr10Pq, 450.0);
+        assert_close(tracker.uploaded_nits(), 320.0, 1e-5);
+        tracker.sync(HdrOutputMode::Hdr10Pq, 120.0);
+        assert_close(tracker.uploaded_nits(), 320.0, 1e-5);
 
-        // Dragging the slider resets the debounce timer and never re-uploads mid-drag.
-        let t1 = t0 + Duration::from_millis(100);
-        assert!(!tracker.sync(HdrOutputMode::Hdr10Pq, 300.0, t1));
-        assert_close(tracker.uploaded_nits(), 250.0, 1e-5);
-        let t2 = t1 + Duration::from_millis(300);
-        assert!(!tracker.sync(HdrOutputMode::Hdr10Pq, 400.0, t2));
-        let t3 = t2 + Duration::from_millis(300);
-        assert!(!tracker.sync(HdrOutputMode::Hdr10Pq, 400.0, t3));
-
-        // Once settled for PQ_REUPLOAD_DEBOUNCE, commits the new nits and triggers one re-upload.
-        let t4 = t2 + PQ_REUPLOAD_DEBOUNCE;
-        assert!(tracker.sync(HdrOutputMode::Hdr10Pq, 400.0, t4));
-        assert_close(tracker.uploaded_nits(), 400.0, 1e-5);
-
-        // Reverting back to the uploaded nits before debounce expires cancels any re-upload.
-        tracker.mark_uploaded();
-        assert!(!tracker.sync(
-            HdrOutputMode::Hdr10Pq,
-            320.0,
-            t4 + Duration::from_millis(50)
-        ));
-        assert!(!tracker.sync(
-            HdrOutputMode::Hdr10Pq,
-            400.0,
-            t4 + Duration::from_millis(150)
-        ));
-        assert!(!tracker.sync(
-            HdrOutputMode::Hdr10Pq,
-            400.0,
-            t4 + Duration::from_millis(700)
-        ));
+        // After a real renderer reset (new heap), the new setting takes effect on the next sync.
+        tracker.on_reset();
+        tracker.sync(HdrOutputMode::Hdr10Pq, 450.0);
+        assert_close(tracker.uploaded_nits(), 450.0, 1e-5);
     }
 
     // Bugs caught: 0, False positives: 0
