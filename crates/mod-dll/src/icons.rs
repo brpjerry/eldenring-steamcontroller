@@ -17,8 +17,10 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Cursor;
 
-/// Target maximum pixel dimension for uploaded overlay icons (`128x128` RGBA8 = 64 KiB).
-pub const ICON_MAX_DIM: u32 = 128;
+use crate::hdr::{linear_to_srgb, srgb_to_linear};
+
+/// Target maximum pixel dimension for uploaded overlay icons (`256x256` RGBA8 = 256 KiB).
+pub const ICON_MAX_DIM: u32 = 256;
 
 /// Maximum GPU texture uploads performed per DX12 `before_render` frame to prevent frame hitches.
 pub const MAX_GPU_UPLOADS_PER_FRAME: usize = 2;
@@ -325,9 +327,8 @@ pub fn decode_png_rgba(png_bytes: &[u8], max_dim: u32) -> Result<DecodedIcon, St
 }
 
 /// Downscales an RGBA8 image so its longer side is `max_dim` (smaller images are returned as
-/// is) with an unweighted box filter: each output pixel is the plain mean of every source pixel
-/// its footprint touches, without weighting edge pixels by coverage. Color is averaged weighted
-/// by alpha (premultiplied space) to prevent dark edge fringes.
+/// is) using exact pixel-coverage area averaging in linear-light premultiplied space, preserving
+/// highlight crispness and preventing dark edge fringes around transparent borders.
 fn downscale_rgba(src: Vec<u8>, src_w: u32, src_h: u32, max_dim: u32) -> DecodedIcon {
     if max_dim == 0 || (src_w <= max_dim && src_h <= max_dim) {
         return DecodedIcon {
@@ -345,44 +346,56 @@ fn downscale_rgba(src: Vec<u8>, src_w: u32, src_h: u32, max_dim: u32) -> Decoded
         (w, max_dim)
     };
 
-    let mut dst = vec![0u8; (dst_w * dst_h * 4) as usize];
-    for dy in 0..dst_h {
-        let y0 = (dy as u64 * src_h as u64 / dst_h as u64) as u32;
-        let y1 = (((dy + 1) as u64 * src_h as u64).div_ceil(dst_h as u64) as u32)
-            .min(src_h)
-            .max(y0 + 1);
-        for dx in 0..dst_w {
-            let x0 = (dx as u64 * src_w as u64 / dst_w as u64) as u32;
-            let x1 = (((dx + 1) as u64 * src_w as u64).div_ceil(dst_w as u64) as u32)
-                .min(src_w)
-                .max(x0 + 1);
+    let mut srgb_lut = [0.0f32; 256];
+    for (i, slot) in srgb_lut.iter_mut().enumerate() {
+        *slot = srgb_to_linear(i as f32 / 255.0);
+    }
 
-            let mut sum_r: u64 = 0;
-            let mut sum_g: u64 = 0;
-            let mut sum_b: u64 = 0;
-            let mut sum_a: u64 = 0;
-            let mut count: u64 = 0;
+    let scale_x = src_w as f32 / dst_w as f32;
+    let scale_y = src_h as f32 / dst_h as f32;
+    let mut dst = vec![0u8; (dst_w * dst_h * 4) as usize];
+
+    for dy in 0..dst_h {
+        let fy0 = dy as f32 * scale_y;
+        let fy1 = ((dy + 1) as f32 * scale_y).min(src_h as f32);
+        let y0 = (fy0.floor() as u32).min(src_h - 1);
+        let y1 = (fy1.ceil() as u32).min(src_h).max(y0 + 1);
+        for dx in 0..dst_w {
+            let fx0 = dx as f32 * scale_x;
+            let fx1 = ((dx + 1) as f32 * scale_x).min(src_w as f32);
+            let x0 = (fx0.floor() as u32).min(src_w - 1);
+            let x1 = (fx1.ceil() as u32).min(src_w).max(x0 + 1);
+
+            let mut sum_r = 0.0f32;
+            let mut sum_g = 0.0f32;
+            let mut sum_b = 0.0f32;
+            let mut sum_a = 0.0f32;
+            let mut sum_w = 0.0f32;
 
             for sy in y0..y1 {
+                let wy = (fy1.min((sy + 1) as f32) - fy0.max(sy as f32)).max(0.0);
                 let row = (sy * src_w) as usize;
                 for sx in x0..x1 {
+                    let wx = (fx1.min((sx + 1) as f32) - fx0.max(sx as f32)).max(0.0);
+                    let w = wx * wy;
                     let i = (row + sx as usize) * 4;
-                    let a = src[i + 3] as u64;
-                    sum_r += src[i] as u64 * a;
-                    sum_g += src[i + 1] as u64 * a;
-                    sum_b += src[i + 2] as u64 * a;
-                    sum_a += a;
-                    count += 1;
+                    let a = src[i + 3] as f32 / 255.0;
+                    let wa = w * a;
+                    sum_r += srgb_lut[src[i] as usize] * wa;
+                    sum_g += srgb_lut[src[i + 1] as usize] * wa;
+                    sum_b += srgb_lut[src[i + 2] as usize] * wa;
+                    sum_a += wa;
+                    sum_w += w;
                 }
             }
 
             let out_i = ((dy * dst_w + dx) * 4) as usize;
-            let avg_a = ((sum_a + count / 2) / count).min(255) as u8;
-            if let Some(r) = (sum_r + sum_a / 2).checked_div(sum_a) {
-                dst[out_i] = r.min(255) as u8;
-                dst[out_i + 1] = ((sum_g + sum_a / 2) / sum_a).min(255) as u8;
-                dst[out_i + 2] = ((sum_b + sum_a / 2) / sum_a).min(255) as u8;
-                dst[out_i + 3] = avg_a;
+            if sum_a > 1e-7 && sum_w > 0.0 {
+                let inv_a = 1.0 / sum_a;
+                dst[out_i] = (linear_to_srgb(sum_r * inv_a) * 255.0).round() as u8;
+                dst[out_i + 1] = (linear_to_srgb(sum_g * inv_a) * 255.0).round() as u8;
+                dst[out_i + 2] = (linear_to_srgb(sum_b * inv_a) * 255.0).round() as u8;
+                dst[out_i + 3] = ((sum_a / sum_w).clamp(0.0, 1.0) * 255.0).round() as u8;
             } else {
                 dst[out_i..out_i + 4].copy_from_slice(&[0, 0, 0, 0]);
             }
@@ -404,6 +417,7 @@ mod runtime {
     use std::path::{Path, PathBuf};
     use std::sync::Mutex;
     use std::sync::mpsc::{self, Receiver, Sender};
+    use std::time::Instant;
 
     use hudhook::RenderContext;
     use hudhook::imgui::TextureId;
@@ -411,7 +425,7 @@ mod runtime {
 
     use crate::bhd::{MAX_ENTRY_BYTES, SoloEntry, extract_tpf_dds, parse_bhf4_knowledge_index};
     use crate::game_files::GameFiles;
-    use crate::hdr::{HdrOutputMode, encode_icon_rgba8};
+    use crate::hdr::{ColorOutput, HdrOutputMode, PqIconBrightness, encode_icon_rgba8};
     use crate::state::lock;
 
     use super::{
@@ -425,6 +439,7 @@ mod runtime {
         req_tx: Mutex<Sender<u16>>,
         res_rx: Mutex<Receiver<IconLoadOutcome>>,
         uploaded_mode: HdrOutputMode,
+        pq_brightness: PqIconBrightness,
         encode_buf: Vec<u8>,
     }
 
@@ -445,6 +460,7 @@ mod runtime {
                 req_tx: Mutex::new(req_tx),
                 res_rx: Mutex::new(res_rx),
                 uploaded_mode: HdrOutputMode::Sdr,
+                pq_brightness: PqIconBrightness::new(),
                 encode_buf: Vec::new(),
             }
         }
@@ -453,19 +469,33 @@ mod runtime {
         /// recreates its DX12 `TextureHeap` on swapchain/HDR/device reset.
         pub fn on_renderer_reset(&mut self) {
             self.cache.on_renderer_reset();
+            self.pq_brightness.on_reset();
+        }
+
+        /// Paper-white luminance (nits) that currently uploaded HDR10 PQ textures are encoded at.
+        pub fn uploaded_pq_nits(&self) -> f32 {
+            self.pq_brightness.uploaded_nits()
         }
 
         /// Sets the icons the wheels can currently draw, drains decoded buffers from the
         /// background thread, and uploads up to [`MAX_GPU_UPLOADS_PER_FRAME`] textures via
-        /// `load_texture`, encoding pixels for `hdr_mode` when HDR output is active.
+        /// `load_texture`, encoding pixels for `color_output` when HDR output is active.
         pub fn sync(
             &mut self,
             icon_ids: &[u16],
-            hdr_mode: HdrOutputMode,
+            color_output: ColorOutput,
             render_context: &mut dyn RenderContext,
         ) {
+            let hdr_mode = color_output.mode;
             if hdr_mode != self.uploaded_mode {
                 self.uploaded_mode = hdr_mode;
+                self.cache.on_renderer_reset();
+                self.pq_brightness.on_reset();
+            }
+            if self
+                .pq_brightness
+                .sync(hdr_mode, color_output.paper_white_nits, Instant::now())
+            {
                 self.cache.on_renderer_reset();
             }
             let new_ids = self.cache.queue_needed(icon_ids);
@@ -487,13 +517,15 @@ mod runtime {
                     self.cache.ingest_outcome(outcome);
                 }
             }
+            let upload_nits = self.pq_brightness.uploaded_nits();
             let encode_buf = &mut self.encode_buf;
-            self.cache
+            let uploaded = self
+                .cache
                 .upload_pending(MAX_GPU_UPLOADS_PER_FRAME, |icon_id, icon| {
                     let pixels: &[u8] = if hdr_mode == HdrOutputMode::Sdr {
                         &icon.rgba
                     } else {
-                        encode_icon_rgba8(&icon.rgba, hdr_mode, encode_buf);
+                        encode_icon_rgba8(&icon.rgba, hdr_mode, upload_nits, encode_buf);
                         encode_buf.as_slice()
                     };
                     render_context
@@ -507,6 +539,9 @@ mod runtime {
                             );
                         })
                 });
+            if uploaded > 0 && hdr_mode == HdrOutputMode::Hdr10Pq {
+                self.pq_brightness.mark_uploaded();
+            }
         }
 
         pub fn texture_for(&self, icon_id: Option<u16>) -> Option<TextureId> {
@@ -1031,5 +1066,24 @@ mod tests {
         let dec_ga = decode_png_rgba(&ga_png, 128).expect("GA PNG should decode");
         assert_eq!((dec_ga.width, dec_ga.height), (1, 1));
         assert_eq!(dec_ga.rgba, vec![180, 180, 180, 128]);
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn downscale_rgba_averages_in_linear_light_without_darkening_highlights() {
+        // 2x2 black-and-white checkerboard: linear average is 0.5 -> sRGB ~188 (not gamma 128).
+        let checker = vec![
+            255, 255, 255, 255, 0, 0, 0, 255, //
+            0, 0, 0, 255, 255, 255, 255, 255,
+        ];
+        let out = downscale_rgba(checker, 2, 2, 1);
+        assert_eq!((out.width, out.height), (1, 1));
+        assert_eq!(out.rgba[3], 255);
+        for &ch in &out.rgba[0..3] {
+            assert!(
+                (ch as i32 - 188).abs() <= 1,
+                "expected linear-light midpoint ~188, got {ch}"
+            );
+        }
     }
 }

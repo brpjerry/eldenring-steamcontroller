@@ -309,7 +309,7 @@ impl ImguiRenderLoop for WheelOverlay {
             }
         }
         self.icons
-            .sync(&icon_ids, self.color_output.mode, render_context);
+            .sync(&icon_ids, self.color_output, render_context);
     }
 
     fn render(&mut self, ui: &mut Ui) {
@@ -1462,7 +1462,7 @@ impl WheelCtx<'_> {
     }
 
     fn icon_tint(&self, tint: [f32; 4]) -> ImColor32 {
-        let [r, g, b, a] = self.color.icon_tint(tint);
+        let [r, g, b, a] = self.color.icon_tint(tint, self.icons.uploaded_pq_nits());
         ImColor32::from_rgba_f32s(r, g, b, a.clamp(0.0, 1.0))
     }
 
@@ -2137,10 +2137,14 @@ fn draw_slot_content(c: &WheelCtx<'_>, w: &Wheel<'_>, z: &SlotView<'_>) {
     let icons = &w.geom.icons;
     let icon_side = (icons.base_side * hover_boost)
         .min(icons.max_boosted_side)
-        .max(1.0);
+        .max(1.0)
+        .round();
     let half_icon = icon_side * 0.5;
-    let img_min = [icon_center[0] - half_icon, icon_center[1] - half_icon];
-    let img_max = [icon_center[0] + half_icon, icon_center[1] + half_icon];
+    let img_min = [
+        (icon_center[0] - half_icon).round(),
+        (icon_center[1] - half_icon).round(),
+    ];
+    let img_max = [img_min[0] + icon_side, img_min[1] + icon_side];
 
     // Soft recessed halo behind icon (warm gold glow when hovered/acting).
     let halo_col = if is_acting && usable {
