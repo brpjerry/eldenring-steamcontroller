@@ -531,7 +531,7 @@ impl GameTickState {
                     spell = %spell.name,
                     raw_slot = spell.raw_slot_index,
                     button = btn,
-                    hold_ms = frame.cfg.state.full_charge_hold_ms,
+                    fallback_hold_ms = frame.cfg.state.full_charge_hold_ms,
                     "Engaged Stage 2 full-charge cast lock"
                 );
             } else {

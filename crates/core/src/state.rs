@@ -39,6 +39,13 @@ pub const DEFAULT_FULL_CHARGE_HOLD_MS: u32 = 1800;
 /// recovery cancel window.
 pub const DYNAMIC_CHARGE_MAX_HOLD_MS: f32 = 6000.0;
 
+/// Minimum elapsed cast-animation time (milliseconds) before a recovery cancel window can end a
+/// single-phase 0-FP charge lock.
+const MIN_RECOVERY_CANCEL_ELAPSED_MS: f32 = 300.0;
+
+/// Backward `play_time` jump (seconds) that indicates the same `anim_id` restarted from the top.
+const PLAY_TIME_RESTART_EPSILON_SECS: f32 = 0.05;
+
 /// Minimum separation enforced between Stage 1 (`pressure_click_threshold`) and Stage 2
 /// (`charge_pressure_threshold`) so Stage 2 never fires before Stage 1.
 pub const MIN_STAGE2_PRESSURE_GAP: f32 = 0.05;
@@ -865,6 +872,7 @@ pub struct CastStateMachine {
 #[derive(Debug, Clone, Copy, Default)]
 struct ChargeProgressTracker {
     has_telemetry: bool,
+    ready_for_cast_start: bool,
     start_anim_id: i32,
     start_play_time: f32,
     start_stay_state: bool,
@@ -883,6 +891,9 @@ impl ChargeProgressTracker {
         match telemetry {
             Some(snap) => Self {
                 has_telemetry: true,
+                ready_for_cast_start: snap.stay_state
+                    || snap.anim_id <= 0
+                    || snap.recovery_cancel_open,
                 start_anim_id: snap.anim_id,
                 start_play_time: sanitize_non_neg(snap.play_time),
                 start_stay_state: snap.stay_state,
@@ -902,13 +913,25 @@ impl ChargeProgressTracker {
             if snap.stay_state || snap.anim_id <= 0 {
                 // Idle (or finished a preceding buffered animation into idle): ready for the next
                 // non-stay animation to be recognized as the cast.
+                self.ready_for_cast_start = true;
                 self.start_stay_state = true;
                 self.start_anim_id = 0;
                 self.start_play_time = 0.0;
                 self.peak_fp = snap.current_fp;
+            } else if !self.ready_for_cast_start {
+                // Still inside an uncancelable phase of a preceding action (e.g. switching spells
+                // mid-startup/mid-charge): follow that action across its own phase transitions and
+                // FP drop until its cancel window opens so we do not mistake its firing for the
+                // new spell starting.
+                self.start_anim_id = snap.anim_id;
+                self.start_play_time = play_time;
+                self.peak_fp = snap.current_fp;
+                if snap.recovery_cancel_open {
+                    self.ready_for_cast_start = true;
+                }
             } else if self.start_stay_state
                 || snap.anim_id != self.start_anim_id
-                || play_time + 0.05 < self.start_play_time
+                || play_time + PLAY_TIME_RESTART_EPSILON_SECS < self.start_play_time
             {
                 self.cast_anim_seen = true;
                 self.phase_anim_id = snap.anim_id;
@@ -917,8 +940,8 @@ impl ChargeProgressTracker {
                 self.seen_cancel_closed = !snap.recovery_cancel_open;
                 self.cast_anim_elapsed_ms = 0.0;
             } else {
-                // Still inside the preceding animation while this cast is buffered; keep updating
-                // its play_time so a fresh restart of the same anim_id is still detected.
+                // Still inside the preceding animation's recovery while this cast is buffered;
+                // keep updating its play_time so a fresh restart of the same anim_id is detected.
                 self.start_play_time = self.start_play_time.max(play_time);
                 self.peak_fp = snap.current_fp;
             }
@@ -969,7 +992,8 @@ impl ChargeProgressTracker {
         // soon as the post-fire recovery cancel window opens.
         if self.seen_cancel_closed
             && snap.recovery_cancel_open
-            && (self.phase_count >= 2 || self.cast_anim_elapsed_ms >= 300.0)
+            && (self.phase_count >= 2
+                || self.cast_anim_elapsed_ms >= MIN_RECOVERY_CANCEL_ELAPSED_MS)
         {
             self.completed = true;
             self.progress = 1.0;
@@ -6398,6 +6422,205 @@ mod tests {
         assert!(
             !still_held.is_charge_locked && !still_held.charge_lock_engaged,
             "squeezing Stage 2 after FP already dropped must not re-latch"
+        );
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn dynamic_charge_spell_switch_mid_startup_ignores_previous_spells_phase_change_and_fp_drop() {
+        let cfg = charge_cfg(0.40, 1800);
+        let wheels = plan_wheels(
+            &cfg,
+            WheelCounts {
+                spells: 4,
+                ..Default::default()
+            },
+            false,
+        );
+        let mut sm = CastStateMachine::new();
+
+        // Latch Spell A (North, slot 0) from idle and enter its startup animation (402045000).
+        let _ = step_with_telemetry(
+            &mut sm,
+            &cfg,
+            &wheels,
+            right(touch(NORTH).p(0.70)),
+            20.0,
+            idle_telemetry(150),
+        );
+        let spell_a_startup = ChargeAnimSnapshot {
+            current_fp: 150,
+            anim_id: 402045000,
+            play_time: 0.2,
+            anim_length: 0.8,
+            stay_state: false,
+            recovery_cancel_open: false,
+        };
+        assert!(
+            step_with_telemetry(&mut sm, &cfg, &wheels, lifted(), 20.0, spell_a_startup)
+                .is_some_and(|i| i.target == Spell(0) && i.is_charge_locked)
+        );
+
+        // Hard-press Spell B (East, slot 1) during Spell A's startup -> 1 release-gap frame, then
+        // Spell B latches while Spell A is still in startup (`recovery_cancel_open == false`).
+        assert_eq!(
+            step_with_telemetry(
+                &mut sm,
+                &cfg,
+                &wheels,
+                right(touch(EAST).p(0.70)),
+                20.0,
+                spell_a_startup
+            ),
+            None
+        );
+        let b_start = step_with_telemetry(&mut sm, &cfg, &wheels, lifted(), 20.0, spell_a_startup)
+            .expect("Spell B should latch on the frame after the release gap");
+        assert_eq!(b_start.target, Spell(1));
+        assert!(b_start.is_new_press && b_start.is_charge_locked && b_start.charge_lock_engaged);
+
+        // Spell A transitions to its uncharged branch (402045011) and drops FP (150 -> 126) while
+        // still uncancelable. Spell B MUST stay latched (must not mistake Spell A's firing for B).
+        let spell_a_branch = ChargeAnimSnapshot {
+            current_fp: 150,
+            anim_id: 402045011,
+            play_time: 0.0,
+            anim_length: 1.5,
+            stay_state: false,
+            recovery_cancel_open: false,
+        };
+        assert!(
+            step_with_telemetry(&mut sm, &cfg, &wheels, lifted(), 20.0, spell_a_branch)
+                .is_some_and(|i| i.target == Spell(1) && i.is_charge_locked)
+        );
+        let spell_a_fired = ChargeAnimSnapshot {
+            current_fp: 126,
+            play_time: 0.5,
+            ..spell_a_branch
+        };
+        assert!(
+            step_with_telemetry(&mut sm, &cfg, &wheels, lifted(), 20.0, spell_a_fired)
+                .is_some_and(|i| i.target == Spell(1) && i.is_charge_locked)
+        );
+
+        // Spell A enters recovery (`recovery_cancel_open = true`), then Spell B's startup begins
+        // (520045000), charges past 1800 ms, and releases on Spell B's own FP drop (126 -> 100).
+        let spell_a_recovery = ChargeAnimSnapshot {
+            play_time: 0.9,
+            recovery_cancel_open: true,
+            ..spell_a_fired
+        };
+        assert!(
+            step_with_telemetry(&mut sm, &cfg, &wheels, lifted(), 20.0, spell_a_recovery)
+                .is_some_and(|i| i.target == Spell(1) && i.is_charge_locked)
+        );
+        for step in 0..105 {
+            let snap = ChargeAnimSnapshot {
+                current_fp: 126,
+                anim_id: if step < 45 { 520045000 } else { 520045010 },
+                play_time: if step < 45 {
+                    step as f32 * 0.02
+                } else {
+                    (step - 45) as f32 * 0.02
+                },
+                anim_length: 3.1,
+                stay_state: false,
+                recovery_cancel_open: false,
+            };
+            assert!(
+                step_with_telemetry(&mut sm, &cfg, &wheels, lifted(), 20.0, snap)
+                    .is_some_and(|i| i.target == Spell(1) && i.is_charge_locked)
+            );
+        }
+        let spell_b_fired = ChargeAnimSnapshot {
+            current_fp: 100,
+            anim_id: 520045010,
+            play_time: 1.24,
+            anim_length: 3.1,
+            stay_state: false,
+            recovery_cancel_open: false,
+        };
+        assert_eq!(
+            step_with_telemetry(&mut sm, &cfg, &wheels, lifted(), 20.0, spell_b_fired),
+            None
+        );
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn dynamic_charge_respects_safety_ceiling_and_unseen_cast_fallback() {
+        let cfg = charge_cfg(0.40, 1000);
+        let wheels = plan_wheels(
+            &cfg,
+            WheelCounts {
+                spells: 4,
+                ..Default::default()
+            },
+            false,
+        );
+        let mut sm = CastStateMachine::new();
+
+        // 1. Telemetry present, cast animation never starts (stays idle): expires at fallback
+        //    `full_charge_hold_ms` (1000 ms) with progress capped at <= 0.25.
+        let _ = step_with_telemetry(
+            &mut sm,
+            &cfg,
+            &wheels,
+            right(touch(NORTH).p(0.70)),
+            100.0,
+            idle_telemetry(150),
+        );
+        for _ in 0..9 {
+            assert!(
+                step_with_telemetry(&mut sm, &cfg, &wheels, lifted(), 100.0, idle_telemetry(150))
+                    .is_some_and(|i| i.is_charge_locked)
+            );
+            assert!(sm.active_charge_progress() <= 0.25 + 1e-6);
+        }
+        assert_eq!(
+            step_with_telemetry(&mut sm, &cfg, &wheels, lifted(), 100.0, idle_telemetry(150)),
+            None
+        );
+
+        // 2. Cast animation starts, FP never drops, cancels never open: releases at the 6000 ms
+        //    `DYNAMIC_CHARGE_MAX_HOLD_MS` safety ceiling.
+        let _ = step_with_telemetry(
+            &mut sm,
+            &cfg,
+            &wheels,
+            right(touch(NORTH).p(0.70)),
+            100.0,
+            idle_telemetry(150),
+        );
+        let stuck_cast = ChargeAnimSnapshot {
+            current_fp: 150,
+            anim_id: 402045010,
+            play_time: 0.1,
+            anim_length: 10.0,
+            stay_state: false,
+            recovery_cancel_open: false,
+        };
+        // First observation marks `cast_anim_seen = true` (`cast_anim_elapsed_ms = 0`), then 59
+        // steps of 100 ms reach 5900 ms (still locked), and step 60 hits 6000 ms (released).
+        for step in 0..60 {
+            let snap = ChargeAnimSnapshot {
+                play_time: step as f32 * 0.1,
+                ..stuck_cast
+            };
+            assert!(
+                step_with_telemetry(&mut sm, &cfg, &wheels, lifted(), 100.0, snap)
+                    .is_some_and(|i| i.is_charge_locked),
+                "should remain latched before 6000 ms ceiling (step {step})"
+            );
+        }
+        let at_ceiling = ChargeAnimSnapshot {
+            play_time: 6.0,
+            ..stuck_cast
+        };
+        assert_eq!(
+            step_with_telemetry(&mut sm, &cfg, &wheels, lifted(), 100.0, at_ceiling),
+            None,
+            "should release at DYNAMIC_CHARGE_MAX_HOLD_MS ceiling"
         );
     }
 }
