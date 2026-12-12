@@ -100,7 +100,10 @@ pub fn inject_digital_key(pad: &mut CSPad, key: UserInputKey) -> bool {
 }
 
 /// Writes a non-negative analog deflection (`0.0..=1.0`) to `key`'s active stick binding on `pad`
-/// for this frame, keeping whichever of the existing physical stick value and `value` is larger.
+/// for this frame, applying the sign Elden Ring's `DLVirtualInputData` expects for that half-axis
+/// (positive `0.0..=1.0` for forward/right/up, negative `-1.0..=0.0` for backward/left/down; each
+/// direction resolves to its own virtual analog slot) and keeping whichever of the physical stick
+/// value and `value` reaches further in that direction.
 /// Returns false when `value` is not positive or `key` has no usable stick binding.
 pub fn inject_analog_key(pad: &mut CSPad, key: UserInputKey, value: f32) -> bool {
     if !value.is_finite() || value <= 0.0 {
@@ -116,11 +119,27 @@ pub fn inject_analog_key(pad: &mut CSPad, key: UserInputKey, value: f32) -> bool
     else {
         return false;
     };
-    let clamped = value.clamp(0.0, 1.0);
+    let signed = value.clamp(0.0, 1.0) * analog_key_sign(key);
     let multi_device = unsafe { pad.pad_device.as_mut().virtual_multi_device.as_mut() };
     let current = multi_device.get_virtual_analog_state(vidx);
-    multi_device.set_virtual_analog_state(vidx, current.max(clamped));
+    let merged = if signed > 0.0 {
+        current.max(signed)
+    } else {
+        current.min(signed)
+    };
+    multi_device.set_virtual_analog_state(vidx, merged);
     true
+}
+
+/// Sign expected in `DLVirtualInputData::analog_key_info` for each dedicated half-axis key.
+fn analog_key_sign(key: UserInputKey) -> f32 {
+    match key {
+        UserInputKey::MoveBackwards
+        | UserInputKey::MoveLeft
+        | UserInputKey::MoveCameraDown
+        | UserInputKey::MoveCameraLeft => -1.0,
+        _ => 1.0,
+    }
 }
 
 /// Releases every active key-down and stick binding of `key` on `pad`, including the mouse
