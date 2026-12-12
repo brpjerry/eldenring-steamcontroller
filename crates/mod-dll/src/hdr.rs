@@ -124,10 +124,11 @@ impl ColorOutput {
         match self.mode {
             HdrOutputMode::Sdr => srgb_tint,
             HdrOutputMode::Hdr10Pq => {
-                // Uploaded PQ icons are encoded at `uploaded_pq_nits` (matching
-                // `self.paper_white_nits` once settled, so a neutral `[1, 1, 1]` tint evaluates
-                // to exact `1.0` with zero PQ tone distortion). While the user drags the brightness
-                // slider before re-upload settles, scale in PQ space relative to `uploaded_pq_nits`.
+                // Uploaded PQ icons are encoded at `uploaded_pq_nits` (locked per `TextureHeap`
+                // lifetime, so matching `self.paper_white_nits` makes a neutral `[1, 1, 1]` tint
+                // evaluate to exact `1.0` with zero PQ tone distortion). Lowering the brightness
+                // slider scales down live in PQ space relative to `uploaded_pq_nits`; raising
+                // above `uploaded_pq_nits` clamps at `1.0` until the next renderer reset.
                 let src_nits = sanitize_paper_white_nits(uploaded_pq_nits);
                 let ref_src = PQ_TINT_REF_LUMINANCE * (src_nits / PQ_MAX_NITS);
                 let ref_dst = PQ_TINT_REF_LUMINANCE * (self.paper_white_nits / PQ_MAX_NITS);
