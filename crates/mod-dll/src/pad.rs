@@ -99,14 +99,14 @@ pub fn inject_digital_key(pad: &mut CSPad, key: UserInputKey) -> bool {
     true
 }
 
-/// Writes a signed analog deflection (`-1.0..=1.0`, non-zero) to `key`'s active stick binding on
-/// `pad` for this frame, keeping whichever of the existing physical stick value and `value` has
-/// the greater magnitude in that direction. Elden Ring's `DLVirtualInputData` stores positive
-/// floats (`0.0..=1.0`) for forward/right/up half-axes and negative floats (`-1.0..=0.0`) for
-/// backward/left/down half-axes.
-/// Returns false when `value` is zero/non-finite or `key` has no usable stick binding.
+/// Writes a non-negative analog deflection (`0.0..=1.0`) to `key`'s active stick binding on `pad`
+/// for this frame, applying the sign Elden Ring's `DLVirtualInputData` expects for that half-axis
+/// (positive `0.0..=1.0` for forward/right/up, negative `-1.0..=0.0` for backward/left/down; each
+/// direction resolves to its own virtual analog slot) and keeping whichever of the physical stick
+/// value and `value` reaches further in that direction.
+/// Returns false when `value` is not positive or `key` has no usable stick binding.
 pub fn inject_analog_key(pad: &mut CSPad, key: UserInputKey, value: f32) -> bool {
-    if !value.is_finite() || value == 0.0 {
+    if !value.is_finite() || value <= 0.0 {
         return false;
     }
     let analog_cap = {
@@ -119,21 +119,26 @@ pub fn inject_analog_key(pad: &mut CSPad, key: UserInputKey, value: f32) -> bool
     else {
         return false;
     };
-    let clamped = value.clamp(-1.0, 1.0);
+    let signed = value.clamp(0.0, 1.0) * analog_key_sign(key);
     let multi_device = unsafe { pad.pad_device.as_mut().virtual_multi_device.as_mut() };
     let current = multi_device.get_virtual_analog_state(vidx);
-    let merged = merge_analog_deflection(current, clamped);
+    let merged = if signed > 0.0 {
+        current.max(signed)
+    } else {
+        current.min(signed)
+    };
     multi_device.set_virtual_analog_state(vidx, merged);
     true
 }
 
-/// Combines an existing physical half-axis value with a non-zero injected deflection on that
-/// half-axis, keeping whichever reaches further in the injected sign direction.
-fn merge_analog_deflection(current: f32, injected: f32) -> f32 {
-    if injected > 0.0 {
-        current.max(injected)
-    } else {
-        current.min(injected)
+/// Sign expected in `DLVirtualInputData::analog_key_info` for each dedicated half-axis key.
+fn analog_key_sign(key: UserInputKey) -> f32 {
+    match key {
+        UserInputKey::MoveBackwards
+        | UserInputKey::MoveLeft
+        | UserInputKey::MoveCameraDown
+        | UserInputKey::MoveCameraLeft => -1.0,
+        _ => 1.0,
     }
 }
 
