@@ -28,10 +28,10 @@ pub use roles::{
     preferred_pad_for_category,
 };
 pub use state::{
-    CastIntent, CastStateMachine, FrameHapticInput, HeavySlot2Controller, HeavySlot2Input,
-    MAX_FULL_CHARGE_HOLD_MS, MAX_PRESSURE, MIN_FULL_CHARGE_HOLD_MS, PadActionTarget,
-    PadFallbackAction, PadFallbackController, PadFallbackInput, PadRuntimeState, PadSample,
-    Slot1LockController, Slot1LockInput, SprintDodgeAction, SprintDodgeController,
+    CastIntent, CastStateMachine, ChargeAnimSnapshot, FrameHapticInput, HeavySlot2Controller,
+    HeavySlot2Input, MAX_FULL_CHARGE_HOLD_MS, MAX_PRESSURE, MIN_FULL_CHARGE_HOLD_MS,
+    PadActionTarget, PadFallbackAction, PadFallbackController, PadFallbackInput, PadRuntimeState,
+    PadSample, Slot1LockController, Slot1LockInput, SprintDodgeAction, SprintDodgeController,
     SprintDodgeInput, SprintState, StateConfig, StepInput, TouchpadState, select_frame_haptic,
 };
 pub use triton::{

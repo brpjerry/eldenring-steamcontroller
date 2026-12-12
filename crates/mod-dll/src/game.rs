@@ -16,10 +16,10 @@ use eldenring::cs::{
 };
 use eldenring::fd4::{FD4PadManager, FD4TaskData};
 use er_sc_core::{
-    CastButton, CastIntent, CastStateMachine, CatalystCapabilities, FrameHapticInput,
-    HeavySlot2Controller, HeavySlot2Input, PadActionTarget, PadCategory, PadFallback,
-    PadFallbackAction, PadFallbackController, PadFallbackInput, PadSide, PadWheel, PerPad,
-    Slot1LockController, Slot1LockInput, SprintDodgeAction, SprintDodgeController,
+    CastButton, CastIntent, CastStateMachine, CatalystCapabilities, ChargeAnimSnapshot,
+    FrameHapticInput, HeavySlot2Controller, HeavySlot2Input, PadActionTarget, PadCategory,
+    PadFallback, PadFallbackAction, PadFallbackController, PadFallbackInput, PadSide, PadWheel,
+    PerPad, Slot1LockController, Slot1LockInput, SprintDodgeAction, SprintDodgeController,
     SprintDodgeInput, SprintState, StepInput, TouchpadState, WeaponInventoryCandidate,
     WeaponStance, WheelCounts, active_cast_buttons, is_pad_wheel_available, plan_wheels,
     resolve_cast_button, resolve_heavy_slot2_cast_button, select_frame_haptic,
@@ -288,6 +288,7 @@ impl GameTickState {
             wheels: &wheels,
             actions_enabled: false,
             dt_ms: frame.dt_ms,
+            charge_telemetry: None,
         };
         let _ = self.sm.step(step, |_| false);
         self.slot1_lock.reset();
@@ -530,7 +531,7 @@ impl GameTickState {
                     spell = %spell.name,
                     raw_slot = spell.raw_slot_index,
                     button = btn,
-                    hold_ms = frame.cfg.state.full_charge_hold_ms,
+                    fallback_hold_ms = frame.cfg.state.full_charge_hold_ms,
                     "Engaged Stage 2 full-charge cast lock"
                 );
             } else {
@@ -985,12 +986,14 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
             wheels[side].clone()
         }
     });
+    let charge_telemetry = read_charge_telemetry(game.player, loadout.current_fp);
     let step = StepInput {
         samples: &local.hid_samples,
         cfg: &cfg.state,
         wheels: &sm_wheels,
         actions_enabled: pad.actions_enabled,
         dt_ms: frame.dt_ms,
+        charge_telemetry: Some(charge_telemetry),
     };
     let sm_intent = local.sm.step(step, |idx| {
         loadout
@@ -1071,6 +1074,26 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         last_action_summary: local.last_action_summary.clone(),
     };
     local.publish_hud(frame, wheels, Some(player));
+}
+
+/// Reads live cast animation and FP telemetry for dynamic Stage 2 charge completion.
+fn read_charge_telemetry(player: &PlayerIns, current_fp: u32) -> ChargeAnimSnapshot {
+    let modules = &*player.chr_ins.modules;
+    let tae_mod = &*modules.time_act;
+    let idx = (tae_mod.read_idx as usize) % tae_mod.anim_queue.len();
+    let cur_anim = &tae_mod.anim_queue[idx];
+    let cancels = modules.action_request.tae_cancels;
+    ChargeAnimSnapshot {
+        current_fp,
+        anim_id: cur_anim.anim_id,
+        play_time: cur_anim.play_time,
+        anim_length: cur_anim.anim_length,
+        stay_state: modules.action_flag.animation_action_flags.stay_state(),
+        recovery_cancel_open: cancels.action_general()
+            || cancels.rh_attack()
+            || cancels.slot_switch()
+            || cancels.movement_cancel(),
+    }
 }
 
 /// Reads the player's FP and loadout: stance and armaments, Quick Items and attuned spells. The
