@@ -35,8 +35,9 @@ use crate::hardswap::runtime::{
 };
 use crate::items::{EquippedConsumableInfo, classify_goods_state, has_enough_fp, lookup_item_name};
 use crate::pad::{
-    SettingsCursor, clear_digital_key, inject_analog_key, inject_digital_key, poll_raw_digital_key,
-    resolve_digital_vidx,
+    DPAD_DOWN_KEYS, DPAD_LEFT_KEYS, DPAD_RIGHT_KEYS, DPAD_UP_KEYS, DPadRawKeys, SettingsCursor,
+    clear_digital_key, inject_analog_key, inject_digital_key, inject_raw_digital_key,
+    poll_raw_digital_key, resolve_digital_vidx,
 };
 use crate::spells::{AttunedSpellInfo, SpellSchool, lookup_spell_name};
 use crate::state::{
@@ -141,6 +142,15 @@ impl Game {
         pad_man.get_in_game_pad()
     }
 
+    /// Whether `CSMenuViewerPad` is currently polling inputs (game window in foreground).
+    fn menu_allow_polling(&self) -> bool {
+        self.pad_man
+            .as_deref()
+            .filter(|pm| !pm.is_back_ground_window)
+            .and_then(|pm| pm.get_menu_viewer_pad())
+            .is_some_and(|pad| pad.allow_polling)
+    }
+
     fn pad_mut(&mut self) -> Option<&mut CSInGamePad> {
         self.pad_man.as_deref_mut()?.get_in_game_pad_mut()
     }
@@ -150,6 +160,27 @@ impl Game {
     fn inject(&mut self, key: UserInputKey) -> bool {
         self.pad_mut()
             .is_some_and(|pad| inject_digital_key(pad, key))
+    }
+
+    /// Presses raw key `raw_key` on whichever of `CSInGamePad` and `CSMenuViewerPad` are
+    /// currently polling, resolving each pad's own virtual bit in `virtual_multi_device`.
+    fn inject_raw_dpad(&mut self, raw_key: i32) {
+        let Some(pad_man) = self.pad_man.as_deref_mut() else {
+            return;
+        };
+        if pad_man.is_back_ground_window {
+            return;
+        }
+        if let Some(pad) = pad_man.get_in_game_pad_mut()
+            && pad.allow_polling
+        {
+            let _ = inject_raw_digital_key(pad, raw_key);
+        }
+        if let Some(pad) = pad_man.get_menu_viewer_pad_mut()
+            && pad.allow_polling
+        {
+            let _ = inject_raw_digital_key(pad, raw_key);
+        }
     }
 
     /// Deflects `key`'s analog stick binding on the in-game pad for this frame.
@@ -299,6 +330,7 @@ impl GameTickState {
             cfg: &frame.cfg.state,
             fallback_active: PerPad::default(),
             actions_enabled: false,
+            dt_ms: frame.dt_ms,
         });
         // Stepped as inactive instead of reset, so that a paddle held across a load is not a
         // new tap on the first frame with a player.
@@ -686,7 +718,9 @@ impl GameTickState {
 
     /// The Slot 1 locks of the spell and Quick Item wheels. `cast_active` / `item_active` tell
     /// each that a controller before it pressed its button this frame, so it leaves the slot
-    /// that press was written with alone.
+    /// that press was written with alone. `spell_wheel_active` / `consumable_wheel_active`
+    /// stand each lock down while every pad assigned to that category is currently in fallback.
+    #[allow(clippy::too_many_arguments)]
     fn step_slot_locks(
         &mut self,
         frame: &Frame<'_>,
@@ -695,13 +729,15 @@ impl GameTickState {
         pad: &PadReadout,
         cast_active: bool,
         item_active: bool,
+        spell_wheel_active: bool,
+        consumable_wheel_active: bool,
     ) {
         let cfg = &frame.cfg.state;
         let equipment = &mut game.data.equipment;
         apply_slot_lock(
             &mut self.slot1_lock,
             Slot1LockInput {
-                lock_enabled: cfg.lock_slot1_default_spell && cfg.has_category(PadCategory::Spells),
+                lock_enabled: cfg.lock_slot1_default_spell && spell_wheel_active,
                 trigger_mode: cfg.trigger_mode,
                 slot_count: loadout.spells.len(),
                 allow_update: pad.slot_control,
@@ -721,8 +757,7 @@ impl GameTickState {
         apply_slot_lock(
             &mut self.quick_slot1_lock,
             Slot1LockInput {
-                lock_enabled: cfg.lock_slot1_default_consumable
-                    && cfg.has_category(PadCategory::Consumables),
+                lock_enabled: cfg.lock_slot1_default_consumable && consumable_wheel_active,
                 trigger_mode: cfg.trigger_mode,
                 slot_count: loadout.consumables.len(),
                 allow_update: pad.slot_control,
@@ -1001,11 +1036,13 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
             .get(idx)
             .is_some_and(|s| s.chargeable && s.has_enough_fp)
     });
+    let fallback_enabled = (pad.allow_polling || game.menu_allow_polling()) && !frame.settings_open;
     let fallback_action = local.fallback.step(PadFallbackInput {
         samples: &local.hid_samples,
         cfg: &cfg.state,
         fallback_active,
-        actions_enabled: pad.actions_enabled,
+        actions_enabled: fallback_enabled,
+        dt_ms: frame.dt_ms,
     });
     // The state machine's action, else a running manual test pulse; the flag tells which.
     let action = sm_intent.map(|intent| (intent, true)).or_else(|| {
@@ -1018,6 +1055,11 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
     let pad_cast = acted.cast_injected;
     let r2_cast = local.step_heavy_slot2(&frame, &mut game, &loadout, &pad, heavy_button, pad_cast);
     let cast_active = pad_cast || r2_cast;
+    let has_active_wheel = |cat| {
+        PadSide::BOTH
+            .into_iter()
+            .any(|side| sm_wheels[side].as_ref().is_some_and(|w| w.category == cat))
+    };
     local.step_slot_locks(
         &frame,
         &mut game,
@@ -1025,19 +1067,22 @@ fn step_game_frame(shared: &SharedState, local: &mut GameTickState) {
         &pad,
         cast_active,
         acted.item_injected,
+        has_active_wheel(PadCategory::Spells),
+        has_active_wheel(PadCategory::Consumables),
     );
     if let Some((side, event)) = select_frame_haptic(FrameHapticInput {
         intent: sm_intent,
         cast_succeeded: acted.sm_succeeded,
         cast_blocked: acted.sm_blocked,
         primary_pad: cfg.state.priority_pad(),
+        fallback_dpad_pressed: fallback_action.dpad_pressed,
         zone_crossed: PerPad::from_fn(|side| local.sm.pads[side].zone_crossed),
         haptics_enabled: cfg.haptics_enabled,
         hover_ticks_enabled: cfg.haptic_hover_ticks,
     }) {
         shared.send_haptic(side, event, cfg.haptic_strength, Some(local.hid_generation));
     }
-    inject_fallback(&mut game, fallback_action);
+    inject_fallback(&mut game, fallback_action, pad.allow_polling);
     let sprint_state =
         local.step_sprint(&frame, &mut game, &pad, fallback_action.left_stick_moving());
 
@@ -1418,45 +1463,80 @@ fn cast_button_to_user_input_key(button: CastButton) -> UserInputKey {
     }
 }
 
-/// Injects fallback Left Stick, Right Stick, and D-pad outputs onto the in-game pad for this
-/// frame.
-fn inject_fallback(game: &mut Game, action: PadFallbackAction) {
-    let [lx, ly] = action.left_stick;
-    if ly > 0.0 {
-        let _ = game.inject_analog(UserInputKey::MoveForwards, ly);
-    } else if ly < 0.0 {
-        let _ = game.inject_analog(UserInputKey::MoveBackwards, -ly);
-    }
-    if lx > 0.0 {
-        let _ = game.inject_analog(UserInputKey::MoveRight, lx);
-    } else if lx < 0.0 {
-        let _ = game.inject_analog(UserInputKey::MoveLeft, -lx);
+/// Injects fallback Left Stick, Right Stick, and D-pad outputs onto the active game pads for this
+/// frame (sticks on `CSInGamePad` while gameplay is polling; D-pad on both `CSInGamePad` and
+/// `CSMenuViewerPad` so weapon switching, HUD spell/item cycling, pouch, and menus all work).
+fn inject_fallback(game: &mut Game, action: PadFallbackAction, in_game_polling: bool) {
+    if in_game_polling {
+        let [lx, ly] = action.left_stick;
+        if ly > 0.0 {
+            let _ = game.inject_analog(UserInputKey::MoveForwards, ly);
+        } else if ly < 0.0 {
+            let _ = game.inject_analog(UserInputKey::MoveBackwards, -ly);
+        }
+        if lx > 0.0 {
+            let _ = game.inject_analog(UserInputKey::MoveRight, lx);
+        } else if lx < 0.0 {
+            let _ = game.inject_analog(UserInputKey::MoveLeft, -lx);
+        }
+
+        let [rx, ry] = action.right_stick;
+        if ry > 0.0 {
+            let _ = game.inject_analog(UserInputKey::MoveCameraUp, ry);
+        } else if ry < 0.0 {
+            let _ = game.inject_analog(UserInputKey::MoveCameraDown, -ry);
+        }
+        if rx > 0.0 {
+            let _ = game.inject_analog(UserInputKey::MoveCameraRight, rx);
+        } else if rx < 0.0 {
+            let _ = game.inject_analog(UserInputKey::MoveCameraLeft, -rx);
+        }
     }
 
-    let [rx, ry] = action.right_stick;
-    if ry > 0.0 {
-        let _ = game.inject_analog(UserInputKey::MoveCameraUp, ry);
-    } else if ry < 0.0 {
-        let _ = game.inject_analog(UserInputKey::MoveCameraDown, -ry);
-    }
-    if rx > 0.0 {
-        let _ = game.inject_analog(UserInputKey::MoveCameraRight, rx);
-    } else if rx < 0.0 {
-        let _ = game.inject_analog(UserInputKey::MoveCameraLeft, -rx);
-    }
-
-    if action.dpad_up {
-        let _ = game.inject(UserInputKey::SwitchSpell);
-    }
-    if action.dpad_down {
-        let _ = game.inject(UserInputKey::SwitchItem);
-    }
-    if action.dpad_left {
-        let _ = game.inject(UserInputKey::SwitchleftHandArmament);
-    }
-    if action.dpad_right {
-        let _ = game.inject(UserInputKey::SwitchRightHandArmament);
-    }
+    let mut inject_dpad =
+        |keys: DPadRawKeys, held: bool, tap: bool, repeat: bool, long_hold: bool| {
+            if held {
+                game.inject_raw_dpad(keys.held);
+            }
+            if tap {
+                game.inject_raw_dpad(keys.tap);
+                game.inject_raw_dpad(keys.menu_edge);
+            }
+            if repeat {
+                game.inject_raw_dpad(keys.menu_repeat);
+            }
+            if long_hold && let Some(hold_key) = keys.long_hold {
+                game.inject_raw_dpad(hold_key);
+            }
+        };
+    inject_dpad(
+        DPAD_UP_KEYS,
+        action.dpad_up,
+        action.dpad_tap.up,
+        action.dpad_repeat.up,
+        action.dpad_long_hold.up,
+    );
+    inject_dpad(
+        DPAD_DOWN_KEYS,
+        action.dpad_down,
+        action.dpad_tap.down,
+        action.dpad_repeat.down,
+        action.dpad_long_hold.down,
+    );
+    inject_dpad(
+        DPAD_LEFT_KEYS,
+        action.dpad_left,
+        action.dpad_tap.left,
+        action.dpad_repeat.left,
+        action.dpad_long_hold.left,
+    );
+    inject_dpad(
+        DPAD_RIGHT_KEYS,
+        action.dpad_right,
+        action.dpad_tap.right,
+        action.dpad_repeat.right,
+        action.dpad_long_hold.right,
+    );
 }
 
 /// What the in-game pad reported at the start of the frame's input handling, before the mod
