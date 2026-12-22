@@ -55,6 +55,8 @@ class CommandTest(unittest.TestCase):
         )
         _, press, hold = steps[1]
         self.assertEqual((press.x, press.y, hold), (0.5, -0.8, 0.25))
+        # A state shorter than the 8 ms between reports may never reach the mod.
+        self.assertGreater(min(hold for _, _, hold in steps), 0.02)
 
     # Bugs caught: 0, False positives: 0
     def test_hover_and_dual_stay_on_the_pads(self) -> None:

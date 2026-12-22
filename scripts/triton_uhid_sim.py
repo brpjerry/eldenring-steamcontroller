@@ -15,8 +15,9 @@ Commands (X and Y run from -1.0 to 1.0, right and down positive; SIDE is left or
 
 A thumb left on a pad by hover, dual or sweep stays there until the next command.
 PRESSURE defaults to 0.12 for hover and 0.45 for click. With the mod's default settings a touch
-acts above 0.20 and charges fully above 0.40; stay clear of the exact limits, because reports round
-the value. A click acts at any pressure, so use hover to test the limits.
+acts above 0.20, and above 0.40 it fully charges a spell that can be charged. Stay clear of the
+exact limits, because reports round the value. A click acts at any pressure, so use hover to test
+the limits.
 
 Examples:
   # Wait for the mod to find the controller, preview the right wheel's top item, then press it:
@@ -288,7 +289,8 @@ def parse_command(spec: str) -> list[Step]:
                 on(side, hover, 0.05),
                 on(side, press, seconds(ms)),
                 on(side, hover, 0.05),
-                (LIFTED, LIFTED, 0.0),
+                # Long enough to be reported: in TouchRelease mode the mod acts on the lift.
+                (LIFTED, LIFTED, 0.05),
             ]
         case ["dual", left_x, left_y, right_x, right_y, ms]:
             left = thumb(left_x, left_y, HOVER_PRESSURE)

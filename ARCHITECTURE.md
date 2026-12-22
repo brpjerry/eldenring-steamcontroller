@@ -150,7 +150,7 @@ scripts/triton_uhid_sim.py --stdin
 KERNEL=="uhid", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uhid"
 ```
 
-The game also has to be able to read the new `/dev/hidrawN`. Steam's udev rules (`60-steam-input.rules`) allow that with `KERNELS=="000[356]:28DE:*"`, where `0006` is the virtual bus. Without such a rule the script stops with an error.
+The game also has to be able to read the new `/dev/hidrawN`. Steam's udev rules (`60-steam-input.rules`) allow that with `KERNELS=="000[356]:28DE:*"`, where `0006` is the virtual bus. Run the script as the user who runs the game: it stops with an error if it can't read the device itself.
 
 **What it can't show:**
 
