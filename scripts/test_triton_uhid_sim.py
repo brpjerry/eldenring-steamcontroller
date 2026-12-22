@@ -26,6 +26,18 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(report, bytes.fromhex(fixture.read_text()))
 
     # Bugs caught: 0, False positives: 0
+    def test_each_touch_and_click_has_its_own_button_bit(self) -> None:
+        touch, click = sim.PadInput(touched=True), sim.PadInput(clicked=True)
+        for left, right, buttons in [
+            (touch, sim.LIFTED, 0x0200_0000),
+            (click, sim.LIFTED, 0x0400_0000),
+            (sim.LIFTED, touch, 0x0020_0000),
+            (sim.LIFTED, click, 0x0040_0000),
+        ]:
+            report = sim.encode_triton_0x42(0, left, right)
+            self.assertEqual(struct.unpack_from("<I", report, 2)[0], buttons)
+
+    # Bugs caught: 0, False positives: 0
     def test_out_of_range_input_is_clamped(self) -> None:
         pad = sim.PadInput(touched=True, x=9.0, y=9.0, pressure=9.0)
         report = sim.encode_triton_0x42(0, pad, pad)
@@ -56,31 +68,33 @@ class CommandTest(unittest.TestCase):
         self.assertEqual(hold, 0.04)
 
     # Bugs caught: 0, False positives: 0
-    def test_sweep_runs_from_start_to_end(self) -> None:
+    def test_sweep_runs_from_start_to_end_in_the_given_time(self) -> None:
         steps = sim.parse_command("sweep:left:-1:0:1:0.5:160")
         path = [(left.x, left.y) for left, _, _ in steps]
         self.assertEqual((path[0], path[-1]), ((-1.0, 0.0), (1.0, 0.5)))
         self.assertEqual(path, sorted(path))
         self.assertTrue(all(left.touched and not left.clicked for left, _, _ in steps))
+        self.assertAlmostEqual(sum(hold for _, _, hold in steps), 0.16)
 
     # Bugs caught: 0, False positives: 0
     def test_a_malformed_command_is_rejected_before_the_device_is_opened(self) -> None:
         for command in [
+            "",
             "jump:100",
             "hover:right:0:0",
+            "hover:right:0::250:1",
             "hover:middle:0:0:100",
             "click:left:north:0:100",
             "idle:-5",
         ]:
             with (
                 self.subTest(command),
-                mock.patch.object(sim.os, "open") as open_device,
+                mock.patch.object(sim.os, "open", side_effect=AssertionError("device opened")),
                 contextlib.redirect_stderr(io.StringIO()),
             ):
                 with self.assertRaises(SystemExit) as stopped:
                     sim.main(["idle:0", command])
                 self.assertEqual(stopped.exception.code, 2)
-                open_device.assert_not_called()
 
 
 @unittest.skipUnless(hasattr(socket, "SOCK_SEQPACKET"), "needs Linux packet sockets")
@@ -98,11 +112,12 @@ class DeviceTest(unittest.TestCase):
         self.addCleanup(found.stop)
 
     def receive(self, wanted: int) -> bytes:
-        """The next event of the wanted type."""
-        while True:
+        """The next event of the wanted type, skipping a limited number of others."""
+        for _ in range(500):
             event = self.kernel.recv(sim.UHID_EVENT_SIZE)
             if struct.unpack_from("<I", event)[0] == wanted:
                 return event
+        self.fail(f"no event of type {wanted}")
 
     # Bugs caught: 0, False positives: 0
     def test_creates_the_device_streams_reports_and_removes_it(self) -> None:
@@ -146,6 +161,22 @@ class DeviceTest(unittest.TestCase):
         self.kernel.send(struct.pack("<IIBBH", sim.UHID_SET_REPORT, 8, 0x01, 0, 64) + bytes(64))
         reply = self.receive(sim.UHID_SET_REPORT_REPLY)
         self.assertEqual(struct.unpack_from("<IH", reply, 4), (8, 0))
+
+    # Bugs caught: 0, False positives: 0
+    def test_plays_nothing_when_the_game_could_not_read_the_controller(self) -> None:
+        kernel, device = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        self.addCleanup(kernel.close)
+        errors = io.StringIO()
+        with (
+            mock.patch.object(sim.os, "open", return_value=device.detach()),
+            mock.patch.object(sim.signal, "signal"),
+            mock.patch.object(sim, "HIDRAW_TIMEOUT", 0.0),
+            mock.patch.object(sim, "play") as play,
+            contextlib.redirect_stderr(errors),
+        ):
+            self.assertEqual(sim.main(["idle:0"]), 1)
+        play.assert_not_called()
+        self.assertIn("/dev/hidrawN", errors.getvalue())
 
 
 if __name__ == "__main__":

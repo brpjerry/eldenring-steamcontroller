@@ -135,14 +135,14 @@ The snapshot filename and its `source-revision` entry record the checkout's `HEA
 `scripts/triton_uhid_sim.py` creates a virtual Steam Controller 2 on Linux and plays scripted touchpad gestures on it. Use it to check wheels, casts, item use, hardswaps and connect/disconnect handling in the running game under Proton when no controller is at hand, or when a gesture has to be repeated exactly. It needs Python 3.10 or later and no extra packages.
 
 ```bash
-# Preview the top item of the right wheel, then press it
-scripts/triton_uhid_sim.py idle:500 hover:right:0:-0.8:600 click:right:0:-0.8:250 idle:500
+# Wait for the mod to find the controller, preview the right wheel's top item, then press it
+scripts/triton_uhid_sim.py idle:3000 hover:right:0:-0.8:600 click:right:0:-0.8:250 idle:500
 
 # Read commands from stdin, one per line, until "quit"
 scripts/triton_uhid_sim.py --stdin
 ```
 
-`--help` lists the commands. The controller exists while the script runs and is removed when it ends or is stopped with `Ctrl+C`. It is a real input device for the whole system, so Steam and other programs see it too.
+`--help` lists the commands. The mod looks for a new controller every 2 seconds, or every 10 seconds while another one is attached, so start with a pause that covers that. Its log says `Receiving live HID reports from Steam Controller` once it reads the controller. The controller exists while the script runs and is removed when it ends or is stopped with `Ctrl+C`. It is a real input device for the whole system, so Steam and other programs see it too.
 
 **Access:** the script opens `/dev/uhid` for reading and writing, which only root may do on most systems. Instead of running it as root, load the `uhid` kernel module and give the logged-in user access with a udev rule such as `/etc/udev/rules.d/70-uhid.rules` (any program you run can then create input devices):
 
@@ -150,7 +150,7 @@ scripts/triton_uhid_sim.py --stdin
 KERNEL=="uhid", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uhid"
 ```
 
-The game also has to be able to read the new `/dev/hidrawN`. Steam's own udev rules allow that for Valve devices, virtual ones included.
+The game also has to be able to read the new `/dev/hidrawN`. Steam's udev rules (`60-steam-input.rules`) allow that with `KERNELS=="000[356]:28DE:*"`, where `0006` is the virtual bus. Without such a rule the script stops with an error.
 
 **What it can't show:**
 

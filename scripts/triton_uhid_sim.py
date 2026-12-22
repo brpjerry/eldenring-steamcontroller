@@ -14,12 +14,13 @@ Commands (X and Y run from -1.0 to 1.0, right and down positive; SIDE is left or
   sweep:SIDE:X0:Y0:X1:Y1:MS         slide a thumb in a straight line
 
 A thumb left on a pad by hover, dual or sweep stays there until the next command.
-PRESSURE defaults to 0.12 for hover and 0.45 for click. With the mod's default settings a press
-acts from 0.20, and from 0.40 it fully charges a spell that can be charged.
+PRESSURE defaults to 0.12 for hover and 0.45 for click. With the mod's default settings a touch
+acts above 0.20 and charges fully above 0.40; stay clear of the exact limits, because reports round
+the value. A click acts at any pressure, so use hover to test the limits.
 
 Examples:
-  # Preview the top item of the right wheel, then press it:
-  scripts/triton_uhid_sim.py idle:500 hover:right:0:-0.8:600 click:right:0:-0.8:250 idle:500
+  # Wait for the mod to find the controller, preview the right wheel's top item, then press it:
+  scripts/triton_uhid_sim.py idle:3000 hover:right:0:-0.8:600 click:right:0:-0.8:250 idle:500
 
   # Read commands from stdin, one per line, until "quit" or end of input:
   scripts/triton_uhid_sim.py --stdin
@@ -88,6 +89,8 @@ TRITON_SIM_RDESC = bytes(
 SIM_NAME = "Valve Software Steam Controller (E2E Sim)"
 SIM_PHYS = "uhid-er-sc-sim/input2"
 SIM_UNIQ = "er-sc-e2e-0"
+
+HIDRAW_TIMEOUT = 3.0  # seconds
 
 HOVER_PRESSURE = 0.12
 SWEEP_PRESSURE = 0.14
@@ -190,14 +193,15 @@ class VirtualTriton:
         ]
 
     def start(self) -> str | None:
-        """Creates the device and starts streaming; returns its /dev/hidrawN path if found."""
+        """Creates the device and starts streaming; returns its /dev/hidrawN path, or None if
+        that never became readable."""
         os.write(self.fd, create_event())
         event_thread, stream_thread = self._threads
         event_thread.start()
 
         # Wait briefly for udev to create /dev/hidrawN and grant access to it.
         hidraw_path = None
-        deadline = time.monotonic() + 3.0
+        deadline = time.monotonic() + HIDRAW_TIMEOUT
         while time.monotonic() < deadline:
             found = self._find_hidraw()
             if found and os.access(found, os.R_OK):
@@ -224,22 +228,16 @@ class VirtualTriton:
             ready, _, _ = select.select([self.fd], [], [], 0.1)
             if not ready:
                 continue
-            try:
-                reply = reply_to(os.read(self.fd, UHID_EVENT_SIZE))
-                if reply is not None:
-                    os.write(self.fd, reply)
-            except OSError:
-                break
+            reply = reply_to(os.read(self.fd, UHID_EVENT_SIZE))
+            if reply is not None:
+                os.write(self.fd, reply)
 
     def _stream_loop(self) -> None:
         while not self.stop_event.is_set():
             with self.lock:
                 report = encode_triton_0x42(self.seq, self.left, self.right)
             self.seq = (self.seq + 1) & 0xFF
-            try:
-                os.write(self.fd, input_event(report))
-            except OSError:
-                break
+            os.write(self.fd, input_event(report))
             time.sleep(1.0 / self.rate_hz)
 
     def set_pads(self, left: PadInput, right: PadInput) -> None:
@@ -276,9 +274,7 @@ def parse_command(spec: str) -> list[Step]:
     def on(side: str, pad: PadInput, hold: float) -> Step:
         return (pad, LIFTED, hold) if side == "left" else (LIFTED, pad, hold)
 
-    match [part.strip() for part in spec.lower().split(":") if part.strip()]:
-        case []:
-            return []
+    match [part.strip() for part in spec.lower().split(":")]:
         case ["idle"]:
             return [(LIFTED, LIFTED, 0.2)]
         case ["idle", ms]:
@@ -305,7 +301,7 @@ def parse_command(spec: str) -> list[Step]:
             for i in range(moves + 1):
                 x = x0 + (x1 - x0) * (i / moves)
                 y = y0 + (y1 - y0) * (i / moves)
-                steps.append(on(side, thumb(x, y, SWEEP_PRESSURE), seconds(ms) / moves))
+                steps.append(on(side, thumb(x, y, SWEEP_PRESSURE), seconds(ms) / (moves + 1)))
             return steps
     raise ValueError(f"unknown or incomplete command: {spec!r}")
 
@@ -343,7 +339,10 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         hidraw = dev.start()
-        print(f"READY hidraw={hidraw or 'unknown'} phys={SIM_PHYS}", flush=True)
+        if hidraw is None:
+            print("error: no readable /dev/hidrawN appeared for the controller", file=sys.stderr)
+            return 1
+        print(f"READY hidraw={hidraw} phys={SIM_PHYS}", flush=True)
 
         for command, steps in scripted:
             print(f"EXEC {command}", flush=True)
