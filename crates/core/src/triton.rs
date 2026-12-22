@@ -515,6 +515,36 @@ mod tests {
 
     // Bugs caught: 0, False positives: 0
     #[test]
+    fn parses_the_report_of_the_virtual_controller() {
+        // `scripts/test_triton_uhid_sim.py` checks that the simulator sends exactly these bytes.
+        let hex: String = include_str!("../testdata/triton_sim_report.hex")
+            .split_whitespace()
+            .collect();
+        let report: Vec<u8> = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect();
+
+        match parse_report(PID_TRITON_WIRED, &report) {
+            ParsedReport::State(TouchpadState {
+                pads: PerPad { left, right },
+                back_paddles,
+                ..
+            }) => {
+                assert!(left.touched && !left.clicked);
+                assert!((left.x + 0.25).abs() < 1e-3 && (left.y - 0.5).abs() < 1e-3);
+                assert!((left.pressure - 0.12).abs() < 1e-3);
+                assert!(right.touched && right.clicked);
+                assert!((right.x - 0.75).abs() < 1e-3 && (right.y + 0.8).abs() < 1e-3);
+                assert!((right.pressure - 0.45).abs() < 1e-3);
+                assert_eq!(back_paddles, BackPaddles::default());
+            }
+            other => panic!("expected State, got {other:?}"),
+        }
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
     fn parses_triton_and_legacy_back_paddles_across_all_report_ids() {
         // Triton 0x42, 0x45 (BLE), and 0x47 (timestamped) all read L4/L5/R4/R5 from bytes 2..6.
         for report_id in [
