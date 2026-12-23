@@ -2,8 +2,8 @@
 """Virtual Steam Controller 2 ("Triton") for testing the mod in the running game.
 
 Creates a real /dev/hidrawN device through Linux /dev/uhid (VID 0x28DE, PID 0x1302) and
-streams touchpad state reports (Report ID 0x42) to it, which the mod reads under Proton like
-those of a wired controller. See "Testing Without a Controller" in ARCHITECTURE.md.
+streams touchpad and back paddle state reports (Report ID 0x42) to it, which the mod reads under
+Proton like those of a wired controller. See "Testing Without a Controller" in ARCHITECTURE.md.
 
 Commands (X and Y run from -1.0 to 1.0, right and down positive; SIDE is left or right):
   idle[:MS]                         lift both thumbs, for 200 ms by default
@@ -12,8 +12,10 @@ Commands (X and Y run from -1.0 to 1.0, right and down positive; SIDE is left or
   dual:LEFT_X:LEFT_Y:RIGHT_X:RIGHT_Y:MS
                                     rest a thumb on each pad
   sweep:SIDE:X0:Y0:X1:Y1:MS         slide a thumb in a straight line
+  paddle:PADDLE:down|up             hold or release a back paddle: l4, l5, r4 or r5
 
-A thumb left on a pad by hover, dual or sweep stays there until the next command.
+A thumb left on a pad by hover, dual or sweep stays there until the next command for the pads.
+A paddle stays down while other commands play, until it is released or the script ends.
 PRESSURE defaults to 0.12 for hover and 0.45 for click. With the mod's default settings a touch
 acts above 0.20, and above 0.40 it fully charges a spell that can be charged. Stay clear of the
 exact limits, because reports round the value. A click acts at any pressure, so use hover to test
@@ -22,6 +24,9 @@ the limits.
 Examples:
   # Wait for the mod to find the controller, preview the right wheel's top item, then press it:
   scripts/triton_uhid_sim.py idle:3000 hover:right:0:-0.8:600 click:right:0:-0.8:250 idle:500
+
+  # Hold R5, the default sprint paddle of Split Sprint, for 5 seconds:
+  scripts/triton_uhid_sim.py idle:3000 paddle:r5:down idle:5000 paddle:r5:up
 
   # Read commands from stdin, one per line, until "quit" or end of input:
   scripts/triton_uhid_sim.py --stdin
@@ -38,6 +43,7 @@ import struct
 import sys
 import threading
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass
 
 # Linux <linux/uhid.h> constants
@@ -61,6 +67,12 @@ TRITON_RIGHT_TOUCHPAD_TOUCH = 0x0020_0000
 TRITON_RIGHT_TOUCHPAD_CLICK = 0x0040_0000
 TRITON_LEFT_TOUCHPAD_TOUCH = 0x0200_0000
 TRITON_LEFT_TOUCHPAD_CLICK = 0x0400_0000
+TRITON_PADDLES = {
+    "l4": 0x0002_0000,
+    "l5": 0x0004_0000,
+    "r4": 0x0000_0080,
+    "r5": 0x0000_0100,
+}
 
 # Vendor-defined (0xFF00) HID descriptor:
 # - Report ID 0x42: 53 data bytes (54 bytes total with Report ID)
@@ -97,6 +109,10 @@ HOVER_PRESSURE = 0.12
 SWEEP_PRESSURE = 0.14
 CLICK_PRESSURE = 0.45
 
+# How long a state that a command passes through lasts, in seconds. Reports are 8 ms apart, and
+# a shorter state may never be sent.
+BRIEF = 0.05
+
 
 @dataclass(frozen=True)
 class PadInput:
@@ -110,16 +126,29 @@ class PadInput:
 LIFTED = PadInput()
 
 # Left pad, right pad, and how many seconds to hold them.
-Step = tuple[PadInput, PadInput, float]
+PadStep = tuple[PadInput, PadInput, float]
+
+
+@dataclass(frozen=True)
+class PaddleStep:
+    paddle: str  # a key of TRITON_PADDLES
+    down: bool
+
+
+Step = PadStep | PaddleStep
 
 
 def clamp(val: float, lo: float, hi: float) -> float:
     return max(lo, min(hi, val))
 
 
-def encode_triton_0x42(seq: int, left: PadInput, right: PadInput) -> bytes:
+def encode_triton_0x42(
+    seq: int, left: PadInput, right: PadInput, paddles: Iterable[str] = ()
+) -> bytes:
     """Builds a 54-byte Triton 0x42 input report matching SDL3's TritonMTUFull_t."""
     buttons = 0
+    for paddle in paddles:
+        buttons |= TRITON_PADDLES[paddle]
     if left.touched:
         buttons |= TRITON_LEFT_TOUCHPAD_TOUCH
     if left.clicked:
@@ -188,6 +217,7 @@ class VirtualTriton:
         self.lock = threading.Lock()
         self.left = LIFTED
         self.right = LIFTED
+        self.paddles: set[str] = set()
         self._threads = [
             threading.Thread(target=self._handle_kernel_events, daemon=True),
             threading.Thread(target=self._stream_loop, daemon=True),
@@ -236,7 +266,7 @@ class VirtualTriton:
     def _stream_loop(self) -> None:
         while not self.stop_event.is_set():
             with self.lock:
-                report = encode_triton_0x42(self.seq, self.left, self.right)
+                report = encode_triton_0x42(self.seq, self.left, self.right, self.paddles)
             self.seq = (self.seq + 1) & 0xFF
             os.write(self.fd, input_event(report))
             time.sleep(1.0 / self.rate_hz)
@@ -246,8 +276,15 @@ class VirtualTriton:
             self.left = left
             self.right = right
 
+    def set_paddle(self, paddle: str, down: bool) -> None:
+        with self.lock:
+            if down:
+                self.paddles.add(paddle)
+            else:
+                self.paddles.discard(paddle)
+
     def close(self) -> None:
-        """Stops streaming and removes the device."""
+        """Stops streaming, releases the paddles and removes the device."""
         if self.stop_event.is_set():
             return
         self.stop_event.set()
@@ -255,6 +292,9 @@ class VirtualTriton:
             if thread.is_alive():
                 thread.join(timeout=1.0)
         try:
+            if self.paddles:
+                released = encode_triton_0x42(self.seq, self.left, self.right)
+                os.write(self.fd, input_event(released))
             os.write(self.fd, struct.pack("<I", UHID_DESTROY))
         except OSError:
             pass
@@ -262,7 +302,7 @@ class VirtualTriton:
 
 
 def parse_command(spec: str) -> list[Step]:
-    """Turns one command into the pad states it plays; raises ValueError if it is malformed."""
+    """Turns one command into the states it plays; raises ValueError if it is malformed."""
 
     def seconds(ms: str) -> float:
         if int(ms) < 0:
@@ -272,7 +312,7 @@ def parse_command(spec: str) -> list[Step]:
     def thumb(x, y, pressure, click: bool = False) -> PadInput:
         return PadInput(True, click, float(x), float(y), float(pressure))
 
-    def on(side: str, pad: PadInput, hold: float) -> Step:
+    def on(side: str, pad: PadInput, hold: float) -> PadStep:
         return (pad, LIFTED, hold) if side == "left" else (LIFTED, pad, hold)
 
     match [part.strip() for part in spec.lower().split(":")]:
@@ -286,11 +326,11 @@ def parse_command(spec: str) -> list[Step]:
             hover = thumb(x, y, HOVER_PRESSURE)
             press = thumb(x, y, *rest or [CLICK_PRESSURE], click=True)
             return [
-                on(side, hover, 0.05),
+                on(side, hover, BRIEF),
                 on(side, press, seconds(ms)),
-                on(side, hover, 0.05),
+                on(side, hover, BRIEF),
                 # Long enough to be reported: in TouchRelease mode the mod acts on the lift.
-                (LIFTED, LIFTED, 0.05),
+                (LIFTED, LIFTED, BRIEF),
             ]
         case ["dual", left_x, left_y, right_x, right_y, ms]:
             left = thumb(left_x, left_y, HOVER_PRESSURE)
@@ -305,13 +345,20 @@ def parse_command(spec: str) -> list[Step]:
                 y = y0 + (y1 - y0) * (i / moves)
                 steps.append(on(side, thumb(x, y, SWEEP_PRESSURE), seconds(ms) / (moves + 1)))
             return steps
+        case ["paddle", paddle, ("down" | "up") as move] if paddle in TRITON_PADDLES:
+            return [PaddleStep(paddle, move == "down")]
     raise ValueError(f"unknown or incomplete command: {spec!r}")
 
 
 def play(dev: VirtualTriton, steps: list[Step]) -> None:
-    for left, right, hold in steps:
-        dev.set_pads(left, right)
-        time.sleep(hold)
+    for step in steps:
+        if isinstance(step, PaddleStep):
+            dev.set_paddle(step.paddle, step.down)
+            time.sleep(BRIEF)
+        else:
+            left, right, hold = step
+            dev.set_pads(left, right)
+            time.sleep(hold)
 
 
 def main(argv: list[str] | None = None) -> int:

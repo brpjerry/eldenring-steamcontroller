@@ -513,17 +513,20 @@ mod tests {
         }
     }
 
+    /// The bytes of a report in `testdata`, written in hex. `scripts/test_triton_uhid_sim.py`
+    /// checks that the simulator sends exactly these bytes.
+    fn simulator_report(hex: &str) -> Vec<u8> {
+        let hex: String = hex.split_whitespace().collect();
+        (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
     // Bugs caught: 0, False positives: 0
     #[test]
     fn parses_the_report_of_the_virtual_controller() {
-        // `scripts/test_triton_uhid_sim.py` checks that the simulator sends exactly these bytes.
-        let hex: String = include_str!("../testdata/triton_sim_report.hex")
-            .split_whitespace()
-            .collect();
-        let report: Vec<u8> = (0..hex.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
-            .collect();
+        let report = simulator_report(include_str!("../testdata/triton_sim_report.hex"));
 
         match parse_report(PID_TRITON_WIRED, &report) {
             ParsedReport::State(TouchpadState {
@@ -541,6 +544,38 @@ mod tests {
             }
             other => panic!("expected State, got {other:?}"),
         }
+    }
+
+    // Bugs caught: 0, False positives: 0
+    #[test]
+    fn parses_the_back_paddles_of_the_virtual_controller() {
+        let mut lines = include_str!("../testdata/triton_sim_paddles.txt").lines();
+        for (name, pressed) in [
+            ("l4", BackPaddle::L4),
+            ("l5", BackPaddle::L5),
+            ("r4", BackPaddle::R4),
+            ("r5", BackPaddle::R5),
+        ] {
+            let (paddle, report) = lines.next().unwrap().split_once(' ').unwrap();
+            assert_eq!(paddle, name);
+            match parse_report(PID_TRITON_WIRED, &simulator_report(report)) {
+                ParsedReport::State(TouchpadState {
+                    pads, back_paddles, ..
+                }) => {
+                    for paddle in BackPaddle::ALL {
+                        assert_eq!(
+                            paddle.is_pressed(back_paddles),
+                            paddle == pressed,
+                            "{paddle:?} in the report of {name}"
+                        );
+                    }
+                    assert!(!pads.left.touched && !pads.left.clicked);
+                    assert!(!pads.right.touched && !pads.right.clicked);
+                }
+                other => panic!("expected State for {name}, got {other:?}"),
+            }
+        }
+        assert_eq!(lines.next(), None);
     }
 
     // Bugs caught: 0, False positives: 0

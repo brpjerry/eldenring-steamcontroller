@@ -38,6 +38,16 @@ class ReportTest(unittest.TestCase):
             self.assertEqual(struct.unpack_from("<I", report, 2)[0], buttons)
 
     # Bugs caught: 0, False positives: 0
+    def test_paddle_reports_are_the_ones_the_mod_parser_is_tested_with(self) -> None:
+        fixture = REPO / "crates/core/testdata/triton_sim_paddles.txt"
+        reports = dict(line.split(maxsplit=1) for line in fixture.read_text().splitlines())
+        self.assertEqual(set(reports), set(sim.TRITON_PADDLES))
+        for paddle, report in reports.items():
+            with self.subTest(paddle):
+                encoded = sim.encode_triton_0x42(0, sim.LIFTED, sim.LIFTED, [paddle])
+                self.assertEqual(encoded, bytes.fromhex(report))
+
+    # Bugs caught: 0, False positives: 0
     def test_out_of_range_input_is_clamped(self) -> None:
         pad = sim.PadInput(touched=True, x=9.0, y=9.0, pressure=9.0)
         report = sim.encode_triton_0x42(0, pad, pad)
@@ -88,6 +98,9 @@ class CommandTest(unittest.TestCase):
             "hover:middle:0:0:100",
             "click:left:north:0:100",
             "idle:-5",
+            "paddle:r5",
+            "paddle:r6:down",
+            "paddle:l4:press",
         ]:
             with (
                 self.subTest(command),
@@ -150,6 +163,47 @@ class DeviceTest(unittest.TestCase):
         self.dev.close()
         self.receive(sim.UHID_DESTROY)
         self.assertEqual(self.kernel.recv(sim.UHID_EVENT_SIZE), b"")
+
+    def report_after(self, *commands: str) -> bytes:
+        """What the controller reports once the commands were played."""
+        for command in commands:
+            sim.play(self.dev, sim.parse_command(command))
+        # Skip the reports sent while the commands were playing, and one that may have been on its
+        # way when the last one changed something.
+        self.kernel.setblocking(False)
+        with contextlib.suppress(BlockingIOError):
+            while True:
+                self.kernel.recv(sim.UHID_EVENT_SIZE)
+        self.kernel.settimeout(5)
+        self.receive(sim.UHID_INPUT2)
+        return self.receive(sim.UHID_INPUT2)[8:60]
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_paddle_stays_down_while_the_pads_are_used(self) -> None:
+        pad = sim.PadInput(touched=True, x=0.5, pressure=sim.HOVER_PRESSURE)
+
+        def report(pad: sim.PadInput, *paddles: str) -> bytes:
+            return sim.encode_triton_0x42(0, sim.LIFTED, pad, paddles)[2:]
+
+        self.dev.start()
+        self.assertEqual(
+            self.report_after("paddle:R5:down", "hover:right:0.5:0:0"), report(pad, "r5")
+        )
+        self.assertEqual(self.report_after("paddle:l4:down"), report(pad, "l4", "r5"))
+        self.assertEqual(self.report_after("paddle:r5:up"), report(pad, "l4"))
+        self.assertEqual(self.report_after("idle:0"), report(sim.LIFTED, "l4"))
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_held_paddle_is_released_before_the_controller_goes(self) -> None:
+        self.dev.start()
+        self.report_after("paddle:r5:down")
+        self.dev.close()
+        events = []
+        while event := self.kernel.recv(sim.UHID_EVENT_SIZE):
+            events.append(event)
+        self.assertEqual(struct.unpack_from("<I", events[-1])[0], sim.UHID_DESTROY)
+        self.assertEqual(struct.unpack_from("<I", events[-2])[0], sim.UHID_INPUT2)
+        self.assertEqual(struct.unpack_from("<I", events[-2], 8)[0], 0)
 
     # Bugs caught: 0, False positives: 0
     def test_answers_feature_report_requests(self) -> None:
