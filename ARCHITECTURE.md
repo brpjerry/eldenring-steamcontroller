@@ -132,17 +132,22 @@ The snapshot filename and its `source-revision` entry record the checkout's `HEA
 
 ## Testing Without a Controller
 
-`scripts/triton_uhid_sim.py` creates a virtual Steam Controller 2 on Linux and plays scripted touchpad gestures on it. Use it to check wheels, casts, item use, hardswaps and connect/disconnect handling in the running game under Proton when no controller is at hand, or when a gesture has to be repeated exactly. It needs Python 3.10 or later and no extra packages.
+`scripts/triton_uhid_sim.py` creates a virtual Steam Controller 2 on Linux and plays scripted touchpad gestures and back paddle presses on it. Use it to check wheels, casts, item use, hardswaps, Split Sprint, Toggle Sprint and connect/disconnect handling in the running game under Proton when no controller is at hand, or when a gesture has to be repeated exactly. It needs Python 3.10 or later and no extra packages.
 
 ```bash
 # Wait for the mod to find the controller, preview the right wheel's top item, then press it
 scripts/triton_uhid_sim.py idle:3000 hover:right:0:-0.8:600 click:right:0:-0.8:250 idle:500
+
+# Hold the R5 paddle for 5 seconds
+scripts/triton_uhid_sim.py idle:3000 paddle:r5:down idle:5000 paddle:r5:up
 
 # Read commands from stdin, one per line, until "quit"
 scripts/triton_uhid_sim.py --stdin
 ```
 
 `--help` lists the commands. The mod looks for a new controller every 2 seconds, or every 10 seconds while another one is attached, so start with a pause that covers that. Its log says `Receiving live HID reports from Steam Controller` once it reads the controller. The controller exists while the script runs and is removed when it ends or is stopped with `Ctrl+C`. It is a real input device for the whole system, so Steam and other programs see it too.
+
+A paddle stays down while other commands play, until it is released or the script ends. To check Split Sprint, hold the sprint paddle that way and move the character with the keyboard or another controller, because the simulator can't move a stick.
 
 **Access:** the script opens `/dev/uhid` for reading and writing, which only root may do on most systems. Instead of running it as root, load the `uhid` kernel module and give the logged-in user access with a udev rule such as `/etc/udev/rules.d/70-uhid.rules` (any program you run can then create input devices):
 
@@ -155,12 +160,12 @@ The game also has to be able to read the new `/dev/hidrawN`. Steam's udev rules 
 **What it can't show:**
 
 - How a real controller behaves while idle. The simulator sends 125 reports per second without a pause; whether a real one keeps sending when nobody touches it has to be checked on hardware.
-- Buttons, sticks, triggers, back paddles and motion, which are always sent as released or zero. Split Sprint and Toggle Sprint need a real controller.
+- All other buttons, sticks, triggers and motion, which are always sent as released or zero.
 - Haptics: the script ignores what the mod sends to the controller.
 - Bluetooth, the wireless Puck and legacy controllers. It acts as one wired controller that sends report `0x42`.
 - The native Windows HID path, because `/dev/uhid` exists only on Linux.
 
-Its tests create no device: `python3 scripts/test_triton_uhid_sim.py`. They and the parser tests in `crates/core` share `crates/core/testdata/triton_sim_report.hex`, so a layout change on either side fails a test. CI runs both.
+Its tests create no device: `python3 scripts/test_triton_uhid_sim.py`. They and the parser tests in `crates/core` share the reports in `crates/core/testdata/triton_sim_*`, so a layout change on either side fails a test. CI runs both.
 
 ## CI and Releases
 
