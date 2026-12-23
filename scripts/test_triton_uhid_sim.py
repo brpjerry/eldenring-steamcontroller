@@ -199,13 +199,13 @@ class DeviceTest(unittest.TestCase):
         self.dev.start()
         for command in ["paddle:r5:down", "paddle:r5:up"]:
             sim.play(self.dev, sim.parse_command(command))
-        self.dev.close()
-        buttons = []
-        while event := self.kernel.recv(sim.UHID_EVENT_SIZE):
-            if struct.unpack_from("<I", event)[0] == sim.UHID_INPUT2:
-                buttons.append(struct.unpack_from("<I", event, 8)[0])
-        self.assertIn(sim.TRITON_PADDLES["r5"], buttons)
-        self.assertEqual(buttons[-1], 0)
+        # In the order they were sent, read while the controller is there: unread reports would
+        # block it, and close() with it, once the socket is full.
+        buttons = (
+            struct.unpack_from("<I", self.receive(sim.UHID_INPUT2), 8)[0] for _ in range(125)
+        )
+        self.assertIn(sim.TRITON_PADDLES["r5"], buttons, "never reported as pressed")
+        self.assertIn(0, buttons, "never reported as released")
 
     # Bugs caught: 0, False positives: 0
     def test_a_held_paddle_is_released_before_the_controller_goes(self) -> None:
