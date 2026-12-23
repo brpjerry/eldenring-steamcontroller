@@ -172,8 +172,8 @@ class DeviceTest(unittest.TestCase):
         # way when the last one changed something.
         self.kernel.setblocking(False)
         with contextlib.suppress(BlockingIOError):
-            while True:
-                self.kernel.recv(sim.UHID_EVENT_SIZE)
+            while self.kernel.recv(sim.UHID_EVENT_SIZE):
+                pass
         self.kernel.settimeout(5)
         self.receive(sim.UHID_INPUT2)
         return self.receive(sim.UHID_INPUT2)[8:60]
@@ -192,6 +192,20 @@ class DeviceTest(unittest.TestCase):
         self.assertEqual(self.report_after("paddle:l4:down"), report(pad, "l4", "r5"))
         self.assertEqual(self.report_after("paddle:r5:up"), report(pad, "l4"))
         self.assertEqual(self.report_after("idle:0"), report(sim.LIFTED, "l4"))
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_quick_tap_of_a_paddle_is_reported(self) -> None:
+        self.dev.rate_hz = 125  # as often as the simulator really reports
+        self.dev.start()
+        for command in ["paddle:r5:down", "paddle:r5:up"]:
+            sim.play(self.dev, sim.parse_command(command))
+        self.dev.close()
+        buttons = []
+        while event := self.kernel.recv(sim.UHID_EVENT_SIZE):
+            if struct.unpack_from("<I", event)[0] == sim.UHID_INPUT2:
+                buttons.append(struct.unpack_from("<I", event, 8)[0])
+        self.assertIn(sim.TRITON_PADDLES["r5"], buttons)
+        self.assertEqual(buttons[-1], 0)
 
     # Bugs caught: 0, False positives: 0
     def test_a_held_paddle_is_released_before_the_controller_goes(self) -> None:

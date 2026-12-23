@@ -160,7 +160,7 @@ The game also has to be able to read the new `/dev/hidrawN`. Steam's udev rules 
 **What it can't show:**
 
 - How a real controller behaves while idle. The simulator sends 125 reports per second without a pause; whether a real one keeps sending when nobody touches it has to be checked on hardware.
-- Face buttons, sticks, triggers and motion, which are always sent as released or zero.
+- All other buttons, sticks, triggers and motion, which are always sent as released or zero.
 - Haptics: the script ignores what the mod sends to the controller.
 - Bluetooth, the wireless Puck and legacy controllers. It acts as one wired controller that sends report `0x42`.
 - The native Windows HID path, because `/dev/uhid` exists only on Linux.
