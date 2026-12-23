@@ -160,11 +160,11 @@ The game also has to be able to read the new `/dev/hidrawN`. Steam's udev rules 
 - Bluetooth, the wireless Puck and legacy controllers. It acts as one wired controller that sends report `0x42`.
 - The native Windows HID path, because `/dev/uhid` exists only on Linux.
 
-Its tests create no device: `python3 scripts/test_triton_uhid_sim.py`. They and the parser tests in `crates/core` share `crates/core/testdata/triton_sim_report.hex`, so a layout change on either side fails a test. CI runs only the Rust side.
+Its tests create no device: `python3 scripts/test_triton_uhid_sim.py`. They and the parser tests in `crates/core` share `crates/core/testdata/triton_sim_report.hex`, so a layout change on either side fails a test. CI runs both.
 
 ## CI and Releases
 
-- **CI (`.github/workflows/ci.yml`):** Runs rustfmt, unit tests, and clippy on Windows for every push to `main` and every pull request, and builds the packaged zip as a workflow artifact. `cargo fmt` does not see modules declared through `shared_modules!`, so CI also runs `rustfmt --edition 2024 --check` on every file under `crates/`; run the same locally before pushing.
+- **CI (`.github/workflows/ci.yml`):** Runs rustfmt, unit tests, and clippy on Windows and the controller simulator's tests on Linux for every push to `main` and every pull request, and builds the packaged zip as a workflow artifact. `cargo fmt` does not see modules declared through `shared_modules!`, so CI also runs `rustfmt --edition 2024 --check` on every file under `crates/`; run the same locally before pushing.
 - **Releases (`.github/workflows/release.yml`):** Publishes a GitHub Release with `er-steamcontroller-<version>-windows-x64.zip` and `SHA256SUMS`, using the shared preflight/publish workflows in [`brpjerry/workflows`](https://github.com/brpjerry/workflows).
   1. Bump `version` in the root `Cargo.toml` and run `cargo update --workspace`.
   2. Commit both `Cargo.toml` and `Cargo.lock` and merge to `main`.
