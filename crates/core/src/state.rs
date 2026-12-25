@@ -1650,8 +1650,9 @@ pub struct SprintDodgeAction {
     pub trigger_instant_dodge: bool,
     /// True while dedicated back-paddle sprint is active on foot, Torrent, or a ladder.
     pub sprint_active: bool,
-    /// True while on-foot back-paddle sprint is active (`movement_request_flags.dash = true` on
-    /// `ChrIns_PreBehaviorSafe` with zero accidental dodge roll on early release).
+    /// True while on-foot back-paddle sprint should drive the game's own dash. Off on the press
+    /// and release frames of an instant dodge, because the game does not roll out of a dash that
+    /// is still being requested.
     pub set_on_foot_dash: bool,
     /// True while sprinting on Torrent or a ladder where native `UserInputKey::Backstep` hold
     /// drives Torrent boost/gallop or fast ladder climb/slide.
@@ -1670,8 +1671,8 @@ pub struct SprintDodgeAction {
 ///   suppression so dodges fire immediately on press without waiting for release and holding `B`
 ///   never triggers sprinting.
 /// - Holding (or toggling, when `toggle_sprint = true`) the configured back paddle drives native
-///   sprinting (`movement_request_flags.dash` on foot; `Backstep` hold on Torrent/ladders) with
-///   zero accidental roll when released early.
+///   sprinting (the game's own dash on foot; `Backstep` hold on Torrent/ladders) with zero
+///   accidental roll when released early.
 /// - Whenever `allow_gameplay` is false (the game not polling the pad, or the settings panel
 ///   open) or `enabled` is false (Steam Controller disconnected), toggled sprint cancels cleanly
 ///   and all inputs pass through untouched, with one exception the caller must still apply: if
@@ -1692,6 +1693,8 @@ pub struct SprintDodgeController {
     sprint_toggled: bool,
     idle_elapsed_ms: f32,
     prev_injected_backstep: bool,
+    /// The previous frame was the press frame of an instant dodge, so the game rolls on this one.
+    prev_triggered_dodge: bool,
 }
 
 impl SprintDodgeController {
@@ -1725,6 +1728,7 @@ impl SprintDodgeController {
         self.sprint_toggled = false;
         self.idle_elapsed_ms = 0.0;
         self.prev_injected_backstep = false;
+        self.prev_triggered_dodge = false;
         SprintDodgeAction {
             suppress_sp_move,
             ..SprintDodgeAction::default()
@@ -1823,9 +1827,16 @@ impl SprintDodgeController {
             }
         };
 
-        // Only set on-foot `movement_request_flags.dash` while actually moving (so a standstill
-        // Toggle tap during the 150 ms grace window does not force `dash` while stationary).
-        let set_on_foot_dash = sprint_active && !on_mount_or_ladder && input.is_moving;
+        // Only drive the on-foot dash while actually moving (so a standstill Toggle tap during the
+        // 150 ms grace window does not force it while stationary), and pause it for the two frames
+        // of an instant dodge: the game takes a running dash for a long press and would not roll.
+        let dodge_releases =
+            std::mem::replace(&mut self.prev_triggered_dodge, trigger_instant_dodge);
+        let set_on_foot_dash = sprint_active
+            && !on_mount_or_ladder
+            && input.is_moving
+            && !trigger_instant_dodge
+            && !dodge_releases;
         let inject_backstep_for_mount_or_ladder = sprint_active && on_mount_or_ladder;
         // Suppress accidental `sp_move` (ladder drop-off or post-dismount/ladder-exit roll) while
         // injecting `Backstep` for mount/ladder AND on the transition frame when that injection ends.
@@ -5040,31 +5051,44 @@ mod tests {
 
     // Bugs caught: 0, False positives: 0
     #[test]
-    fn dodging_out_of_hold_sprint_fires_at_once_and_releasing_returns_to_idle() {
+    fn dodging_out_of_hold_sprint_pauses_the_dash_for_the_press_and_release_frames() {
         let base = sprint_input(false);
-        let mut ctrl = sprint_ctrl_in_gameplay(base);
         let r5 = SprintDodgeInput {
             sprint_paddle_held: true,
             ..base
         };
-        assert!(ctrl.step(r5).sprint_active);
-
-        // Rolling out of sprint: pressing B while holding R5 fires instant dodge cleanly!
-        let roll_out = ctrl.step(SprintDodgeInput {
+        let r5_and_b = SprintDodgeInput {
             physical_face_dodge_held: true,
             ..r5
-        });
-        assert!(roll_out.trigger_instant_dodge);
-        assert!(!roll_out.suppress_face_backstep_hold);
-        assert!(roll_out.sprint_active);
-        assert!(roll_out.set_on_foot_dash);
+        };
 
-        // Releasing R5 cleanly returns to Idle with zero dodge trigger.
-        let rel = ctrl.step(base);
-        assert!(!rel.sprint_active);
-        assert!(!rel.set_on_foot_dash);
-        assert!(!rel.trigger_instant_dodge);
-        assert_eq!(rel.sprint_state, SprintState::Idle);
+        // The game rolls on the first frame without the dodge button after a short press, and
+        // reads a running dash as a long press. So the dash stays off for both frames, whether
+        // B is held on (the controller clears it) or was let go after one frame.
+        for after_press in [r5_and_b, r5] {
+            let mut ctrl = sprint_ctrl_in_gameplay(base);
+            assert!(ctrl.step(r5).set_on_foot_dash);
+
+            let press = ctrl.step(r5_and_b);
+            assert!(press.trigger_instant_dodge);
+            assert!(!press.suppress_face_backstep_hold);
+            assert!(press.sprint_active);
+            assert!(!press.set_on_foot_dash);
+
+            let release = ctrl.step(after_press);
+            assert!(!release.trigger_instant_dodge);
+            assert!(!release.set_on_foot_dash);
+
+            // The paddle is still held, so the sprint carries on after the roll.
+            assert!(ctrl.step(after_press).set_on_foot_dash);
+
+            // Releasing R5 cleanly returns to Idle with zero dodge trigger.
+            let rel = ctrl.step(base);
+            assert!(!rel.sprint_active);
+            assert!(!rel.set_on_foot_dash);
+            assert!(!rel.trigger_instant_dodge);
+            assert_eq!(rel.sprint_state, SprintState::Idle);
+        }
     }
 
     // Bugs caught: 0, False positives: 0

@@ -25,7 +25,8 @@ use er_sc_core::{
     is_pad_wheel_available, plan_wheels, resolve_cast_button, resolve_heavy_slot2_cast_button,
     select_frame_haptic, select_hardswap_weapons,
 };
-use fromsoftware_shared::{FromStatic, SharedTaskImpExt};
+use fromsoftware_shared::program::Program;
+use fromsoftware_shared::{FromStatic, SharedTaskImpExt, vftable_classname};
 use tracing::{debug, info, warn};
 
 use crate::config::ModConfig;
@@ -60,6 +61,15 @@ const UNKNOWN_GOODS_MAX_NUM: i16 = 99;
 /// `5 = riding`, `7 = dismounting`); checked alongside `ride.is_mounted` during transitions.
 const RIDE_STATE_RIDING: u32 = 5;
 
+/// `CS::PadManipulator`: how long the dodge button has been held, in seconds (`f32`). Every frame
+/// the game first clears `movement_request_flags`, then sets `dash` if this is above 0.4, then
+/// picks the movement speed from `dash`, all in one call. A `dash` written from a task is
+/// therefore always cleared unread, and this timer is what a sprint has to go through.
+const PAD_MANIPULATOR_DODGE_HELD_SECS: usize = 0x120;
+
+/// Written to that timer to sprint: anything above the game's 0.4 s limit.
+const SPRINT_DODGE_HELD_SECS: f32 = 1.0;
+
 /// Per-frame state of the game task, owned by its closure.
 #[derive(Default)]
 struct GameTickState {
@@ -71,6 +81,9 @@ struct GameTickState {
     fallback: PadFallbackController,
     /// The sprint state last logged (`log_sprint_state`).
     sprint_state: SprintState,
+    /// The vftable of the player's manipulator as last seen, and whether it is a
+    /// `CS::PadManipulator` (`drive_on_foot_dash`).
+    manipulator_type: (usize, bool),
     /// `LiveHidState::owner_generation` as of the previous frame (`LiveHidState::drain_frame_inputs`).
     hid_generation: u64,
     /// Ordered HID samples drained for the current game frame (reused across frames).
@@ -306,7 +319,7 @@ impl GameTickState {
     }
 
     /// A frame with no player (or no `GameDataMan` yet): takes every controller out of action,
-    /// clears the sprint flags read by the `ChrIns_PreBehaviorSafe` task, drops pending test
+    /// clears the sprint flag read by the `ChrIns_PreBehaviorSafe` task, drops pending test
     /// actions and publishes a snapshot without player data, so nothing keeps stale in-game
     /// values.
     fn idle_frame(&mut self, frame: Frame<'_>) {
@@ -345,7 +358,6 @@ impl GameTickState {
         });
         self.log_sprint_state(SprintState::Idle);
         let shared = frame.shared;
-        shared.sprint_dash_active.store(false, Ordering::Release);
         shared
             .sprint_suppress_sp_move
             .store(false, Ordering::Release);
@@ -780,8 +792,40 @@ impl GameTickState {
         );
     }
 
-    /// Split Sprint / Dodge: steps the sprint controller, hands its dash and roll-suppression
-    /// flags to the `ChrIns_PreBehaviorSafe` task, and presses or releases Backstep on the pad.
+    /// Makes the game sprint this frame: puts its dodge button timer past the point where a hold
+    /// becomes a dash, just before it reads that timer. The button itself stays up, so the game
+    /// resets the timer in the same frame and never rolls when the sprint ends.
+    fn drive_on_foot_dash(&mut self, player: &PlayerIns) {
+        let manipulator = player.chr_ins.chr_ctrl.manipulator;
+        if manipulator == 0 {
+            return;
+        }
+        // SAFETY: a live manipulator of the player; every manipulator starts with its vftable.
+        let vftable = unsafe { *(manipulator as *const usize) };
+        if self.manipulator_type.0 != vftable {
+            let class = vftable_classname(&Program::current(), vftable);
+            let is_pad = class.as_deref() == Some("CS::PadManipulator");
+            if !is_pad {
+                warn!(
+                    ?class,
+                    "The player is not controlled by the pad; cannot sprint"
+                );
+            }
+            self.manipulator_type = (vftable, is_pad);
+        }
+        if self.manipulator_type.1 {
+            // SAFETY: a `CS::PadManipulator` (checked above), written on the game thread before
+            // the character update that reads it.
+            unsafe {
+                *((manipulator + PAD_MANIPULATOR_DODGE_HELD_SECS) as *mut f32) =
+                    SPRINT_DODGE_HELD_SECS;
+            }
+        }
+    }
+
+    /// Split Sprint / Dodge: steps the sprint controller, drives the on-foot dash, hands the
+    /// roll-suppression flag to the `ChrIns_PreBehaviorSafe` task, and presses or releases
+    /// Backstep on the pad.
     /// Returns the sprint state for Diagnostics.
     fn step_sprint(
         &mut self,
@@ -820,11 +864,11 @@ impl GameTickState {
             debug!("Requested an instant dodge on the dodge button press");
         }
         self.log_sprint_state(action.sprint_state);
-        let shared = frame.shared;
-        shared
-            .sprint_dash_active
-            .store(action.set_on_foot_dash, Ordering::Release);
-        shared
+        if action.set_on_foot_dash {
+            self.drive_on_foot_dash(game.player);
+        }
+        frame
+            .shared
             .sprint_suppress_sp_move
             .store(action.suppress_sp_move, Ordering::Release);
         if action.inject_backstep_for_mount_or_ladder {
@@ -900,23 +944,16 @@ pub fn register_game_task(cs_task: &CSTaskImp, shared: Arc<SharedState>) {
 
     std::mem::forget(cs_task.run_recurring(
         move |_: &FD4TaskData| {
-            let dash = shared.sprint_dash_active.load(Ordering::Acquire);
-            let suppress_sp = shared.sprint_suppress_sp_move.load(Ordering::Acquire);
-            if !dash && !suppress_sp {
+            if !shared.sprint_suppress_sp_move.load(Ordering::Acquire) {
                 return;
             }
             if let Ok(world_chr) = unsafe { WorldChrMan::instance_mut() }
                 && let Some(player) = world_chr.main_player.as_deref_mut()
             {
                 let req = &mut *player.chr_ins.modules.action_request;
-                if dash {
-                    req.movement_request_flags.set_dash(true);
-                }
-                if suppress_sp {
-                    req.new_action_presses.set_sp_move(false);
-                    req.new_action_presses.set_backstep(false);
-                    req.new_action_presses.set_rolling(false);
-                }
+                req.new_action_presses.set_sp_move(false);
+                req.new_action_presses.set_backstep(false);
+                req.new_action_presses.set_rolling(false);
             }
         },
         CSTaskGroupIndex::ChrIns_PreBehaviorSafe,
