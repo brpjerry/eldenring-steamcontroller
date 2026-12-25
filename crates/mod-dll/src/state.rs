@@ -788,9 +788,6 @@ pub struct SharedState {
     pub manual_test: Mutex<Option<ManualTest>>,
     /// One-shot flag set from Page Up settings to clear peak pressure calibration readouts.
     pub reset_peak_pressure: AtomicBool,
-    /// Set by `GameFlowStep` and consumed by `ChrIns_PreBehaviorSafe` to drive native sprinting
-    /// (`movement_request_flags.dash`) without holding `UserInputKey::Backstep` on foot.
-    pub sprint_dash_active: AtomicBool,
     /// Set by `GameFlowStep` and consumed by `ChrIns_PreBehaviorSafe` while injecting `Backstep`
     /// for Torrent/ladders (and on the transition frame it ends) so releasing the back paddle,
     /// dismounting, or leaving a ladder never triggers an accidental drop-off or dodge roll.
@@ -819,7 +816,6 @@ impl SharedState {
             settings_open: AtomicBool::new(false),
             manual_test: Mutex::new(None),
             reset_peak_pressure: AtomicBool::new(false),
-            sprint_dash_active: AtomicBool::new(false),
             sprint_suppress_sp_move: AtomicBool::new(false),
             haptic_tx,
             haptic_rx: Mutex::new(Some(haptic_rx)),

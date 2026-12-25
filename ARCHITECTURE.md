@@ -26,7 +26,7 @@ Everything runs inside a single 64-bit Windows DLL (`er_steamcontroller.dll`) bu
     - Hooks `CSTaskGroupIndex::GameFlowStep` (immediately after `PadStep` and before `ChrIns_PreBehavior`) and `CSTaskGroupIndex::ChrIns_PreBehaviorSafe` to read `EquipMagicData`, `EquipItemData`, `EquipInventoryData`, `SoloParamRepository` (`Magic`, `EquipParamGoods`, & `EquipParamWeapon`), `ChrAsm` weapon stance, and `FD4PadManager`.
     - Selecting a spell or Quick Item writes `selected_slot` / `selected_quick_slot` directly and injects the matching native virtual digital press (`R1` / `R2` / `L1` / `L2` / `X`) into `CSInGamePad` (supporting **hold-to-charge** on chargeable spells and normal animation input buffering).
     - Hardswaps invoke Elden Ring's native `EquipGear` routine while respecting vanilla menu-swap lockouts.
-    - Split Sprint / Dodge drives `CSChrActionRequestModule` dash flags directly from the rear paddle while suppressing hold-to-sprint on `B`/Circle.
+    - Split Sprint / Dodge makes the game sprint on foot from the rear paddle by setting the game's own dodge button timer (`CS::PadManipulator`) past its 0.4 s hold limit just before the character update reads it, while suppressing hold-to-sprint on `B`/Circle. Writing the `dash` flag of `CSChrActionRequestModule` from a task does nothing: the game clears, sets and reads that flag within one call.
   - **Native Icon & FMG Name Pipeline (`bhd.rs`, `game_files.rs`, `icons.rs`, `names.rs`):**
     - Loads Elden Ring's own spell, item, and weapon icons (`menu/{low,hi}/00_solo.tpfbhd` plus optional `<dll_dir>/icons/<icon_id>.{dds,png}` overrides) and native `GoodsName` / `WeaponName` FMG display strings at runtime from the local game archives on background worker threads, with zero bundled game assets or keys.
     - Spell names come from `GoodsName` as well (a spell's `EquipParamGoods` row has the same ID as its `Magic` row): a `[custom_spell_names]` entry wins, then the loaded `GoodsName` entry, and `Spell #<id>` is the fallback.
@@ -147,7 +147,7 @@ scripts/triton_uhid_sim.py --stdin
 
 `--help` lists the commands. The mod looks for a new controller every 2 seconds, or every 10 seconds while another one is attached, so start with a pause that covers that. Its log says `Receiving live HID reports from Steam Controller` once it reads the controller. The controller exists while the script runs and is removed when it ends or is stopped with `Ctrl+C`. It is a real input device for the whole system, so Steam and other programs see it too.
 
-A paddle stays down while other commands play, until it is released or the script ends. To check Split Sprint, hold the sprint paddle that way and move the character with the keyboard or another controller, because the simulator can't move a stick.
+A paddle stays down while other commands play, until it is released or the script ends. To check Split Sprint, hold the sprint paddle that way and move the character with the keyboard or another controller, because the simulator can't move a stick. Watch the character speed up: the log line `Sprint state changed` only shows what the mod asked for, not what the game did.
 
 **Access:** the script opens `/dev/uhid` for reading and writing, which only root may do on most systems. Instead of running it as root, load the `uhid` kernel module and give the logged-in user access with a udev rule such as `/etc/udev/rules.d/70-uhid.rules` (any program you run can then create input devices):
 
