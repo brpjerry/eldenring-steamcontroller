@@ -789,8 +789,8 @@ pub struct SharedState {
     /// One-shot flag set from Page Up settings to clear peak pressure calibration readouts.
     pub reset_peak_pressure: AtomicBool,
     /// Set by `GameFlowStep` and consumed by `ChrIns_PreBehaviorSafe` while injecting `Backstep`
-    /// for Torrent/ladders (and on the transition frame it ends) so releasing the back paddle,
-    /// dismounting, or leaving a ladder never triggers an accidental drop-off or dodge roll.
+    /// for a ladder (and on the transition frame it ends) so releasing the back paddle or leaving
+    /// the ladder never triggers an accidental drop-off or dodge roll.
     pub sprint_suppress_sp_move: AtomicBool,
     haptic_tx: SyncSender<HapticMessage>,
     haptic_rx: Mutex<Option<Receiver<HapticMessage>>>,

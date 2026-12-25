@@ -7,7 +7,7 @@ A standalone single-DLL Elden Ring mod for the **Steam Controller (2026 / Triton
 - **Spell Casting:** Touch a trackpad to preview your attuned spells in a native-styled overlay; press lightly to cast (and hold to charge) or press harder to latch a full charge. By default, Slot 1 stays pinned to `R1`/`L1`, Slot 2 is cast with pure-catalyst `R2`, and remaining spells map to the right pad (overflowing to the left pad past 4).
 - **Consumables (Quick Items):** Assign a pad to Quick Items to use flasks and items immediately, with live quantities and FP/empty dimming. Quick Slot 1 stays pinned to `X`/Square by default.
 - **Weapon Hardswaps:** Assign a pad to Hardswaps to swap armaments from the start of your **Order of Acquisition (Ascending)** inventory straight into your active Right or Left hand, preserving upgrades, affinity, and Ashes of War.
-- **Split Sprint / Instant Dodge (Opt-In):** Bind sprint (plus Torrent gallop and fast ladder climbing) to a rear paddle (default `R5`, with optional **Toggle Sprint**) so `B`/Circle dodges immediately on press without hold-to-sprint lag.
+- **Split Sprint / Instant Dodge (Opt-In):** Bind sprint (plus fast ladder climbing) to a rear paddle (default `R5`, with optional **Toggle Sprint**) so `B`/Circle dodges immediately on press without hold-to-sprint lag. On Torrent, keep using `B`/Circle.
 - **Native HUD Feel & Aligned Haptics:** Compact, transparent-center wheels aligned over Elden Ring's bottom-left HUD using the game's own icons and names, paired with Triton haptics aligned to casts, charge locks, zone crossings, and blocked actions.
 
 ## Setup
