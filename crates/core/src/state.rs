@@ -1801,19 +1801,20 @@ impl SprintDodgeController {
         // running dash for a long press and would not roll.
         let dodge_releases =
             std::mem::replace(&mut self.prev_triggered_dodge, trigger_instant_dodge);
-        let dodging = trigger_instant_dodge || dodge_releases;
-        let set_on_foot_dash = sprint_active && !input.on_ladder && input.is_moving && !dodging;
-        // Holding the dodge button slides down a ladder without any movement input, so a toggled
-        // sprint only holds it while the player climbs, and lets go for an instant dodge so `B`
-        // can still drop off.
+        let set_on_foot_dash = sprint_active
+            && !input.on_ladder
+            && input.is_moving
+            && !trigger_instant_dodge
+            && !dodge_releases;
+        // The game drops off a ladder only when `B` is tapped with the stick neutral and the dodge
+        // button was up before it, so a toggled sprint lets go once the player stops climbing.
         let toggled_hold_paused =
-            sprint_state == SprintState::ToggledSprint && (self.move_grace_ms <= 0.0 || dodging);
+            sprint_state == SprintState::ToggledSprint && self.move_grace_ms <= 0.0;
         let inject_backstep_for_ladder = sprint_active && input.on_ladder && !toggled_hold_paused;
         // Suppress accidental `sp_move` (ladder drop-off or ladder-exit roll) while
         // injecting `Backstep` for a ladder AND on the transition frame when that injection ends.
-        // Note: while `inject_backstep_for_ladder` is true in Hold mode, `Backstep`
-        // injection takes precedence in `game.rs`, so dropping off a ladder with B requires
-        // releasing the paddle first; in Toggle mode, pressing B pauses the injection.
+        // Note: `Backstep` injection takes precedence over `B` in `game.rs`, so dropping off a
+        // ladder with `B` requires releasing the paddle first, or with a toggled sprint, stopping.
         let suppress_sp_move = (inject_backstep_for_ladder || self.prev_injected_backstep)
             && !trigger_instant_dodge
             && !suppress_face_backstep_hold;
@@ -5120,10 +5121,13 @@ mod tests {
             // A tap on Torrent did not toggle the sprint on for the dismount.
             assert_eq!(ctrl.step(base), SprintDodgeAction::default());
 
-            // A sprint from before mounting pauses for the ride and carries on after it.
+            // A sprint from before mounting pauses for the ride and carries on after it, also when
+            // the paddle was pressed again on the way.
             let mut ctrl = sprint_ctrl_in_gameplay(base);
             assert!(ctrl.step(paddle(base)).set_on_foot_dash);
-            assert_eq!(ctrl.step(paddle(on_torrent)), SprintDodgeAction::default());
+            for input in [paddle(on_torrent), on_torrent, paddle(on_torrent)] {
+                assert_eq!(ctrl.step(input), SprintDodgeAction::default());
+            }
             assert!(ctrl.step(paddle(base)).set_on_foot_dash);
         }
     }
@@ -5358,7 +5362,7 @@ mod tests {
 
     // Bugs caught: 0, False positives: 0
     #[test]
-    fn toggle_sprint_climbs_ladders_fast_and_never_slides_without_input() {
+    fn toggle_sprint_climbs_ladders_fast_and_lets_go_at_a_stop() {
         let (mut ctrl, base) = toggled_sprint_ctrl();
         let climbing = SprintDodgeInput {
             on_ladder: true,
@@ -5395,27 +5399,43 @@ mod tests {
 
     // Bugs caught: 0, False positives: 0
     #[test]
-    fn toggle_sprint_lets_go_of_the_dodge_button_for_a_b_press_on_a_ladder() {
+    fn toggle_sprint_leaves_b_free_to_drop_off_a_ladder_once_the_player_stops() {
         let (mut ctrl, base) = toggled_sprint_ctrl();
         let climbing = SprintDodgeInput {
             on_ladder: true,
             ..base
         };
-        assert!(ctrl.step(climbing).inject_backstep_for_ladder);
-
-        // `B` drops off the ladder: its press and release must reach the game.
-        let press = ctrl.step(SprintDodgeInput {
+        let with_b = |i: SprintDodgeInput| SprintDodgeInput {
             physical_face_dodge_held: true,
+            ..i
+        };
+
+        // `B` can't drop off while the player steers, so holding it doesn't slow the fast climb.
+        assert!(ctrl.step(climbing).inject_backstep_for_ladder);
+        for _ in 0..5 {
+            assert!(ctrl.step(with_b(climbing)).inject_backstep_for_ladder);
+        }
+
+        // Once stopped, the dodge button is up and a normal `B` tap of several frames reaches the
+        // game as one short press.
+        let hanging = SprintDodgeInput {
+            is_moving: false,
             ..climbing
-        });
+        };
+        for _ in 0..4 {
+            let _ = ctrl.step(hanging);
+        }
+        let press = ctrl.step(with_b(hanging));
         assert!(press.trigger_instant_dodge);
         assert!(!press.inject_backstep_for_ladder);
+        assert!(!press.suppress_face_backstep_hold);
         assert!(!press.suppress_sp_move);
-        let release = ctrl.step(climbing);
-        assert!(!release.inject_backstep_for_ladder);
-        assert!(!release.suppress_sp_move);
-
-        assert!(ctrl.step(climbing).inject_backstep_for_ladder);
+        for _ in 0..5 {
+            let held = ctrl.step(with_b(hanging));
+            assert!(held.suppress_face_backstep_hold);
+            assert!(!held.inject_backstep_for_ladder);
+            assert!(!held.suppress_sp_move);
+        }
     }
 
     // Bugs caught: 0, False positives: 0
