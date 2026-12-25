@@ -845,7 +845,6 @@ impl GameTickState {
                 // controller also steps under it.
                 allow_gameplay: pad.actions_enabled,
                 physical_face_dodge_held: pad.face_dodge_held,
-                crouch_pressed: pad.crouch_pressed,
                 sprint_paddle_held: input.connected
                     && cfg.sprint_back_paddle.is_pressed(input.back_paddles),
                 is_moving: pad.moving
@@ -871,7 +870,7 @@ impl GameTickState {
             .shared
             .sprint_suppress_sp_move
             .store(action.suppress_sp_move, Ordering::Release);
-        if action.inject_backstep_for_mount_or_ladder {
+        if action.inject_backstep_for_ladder {
             let _ = game.inject(UserInputKey::Backstep);
         } else if action.suppress_face_backstep_hold {
             game.clear(UserInputKey::Backstep);
@@ -1606,8 +1605,6 @@ struct PadReadout {
     use_item_held: bool,
     /// Split Sprint / Dodge only: the dodge button is physically held, even in a menu.
     face_dodge_held: bool,
-    /// Toggle Sprint only.
-    crouch_pressed: bool,
     /// Split Sprint / Dodge only: a movement input is held.
     moving: bool,
     vidx: InputIndices,
@@ -1644,7 +1641,6 @@ fn read_pad(
         use_item_held: held(UserInputKey::UseItem),
         face_dodge_held: cfg.split_sprint_dodge
             && poll_raw_digital_key(pad, UserInputKey::Backstep),
-        crouch_pressed: cfg.split_sprint_dodge && cfg.toggle_sprint && held(UserInputKey::Crouch),
         moving: cfg.split_sprint_dodge
             && (held(UserInputKey::MoveForwards)
                 || held(UserInputKey::MoveBackwards)
